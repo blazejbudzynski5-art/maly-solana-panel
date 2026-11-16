@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+import csv
+from telegram_status import get_telegram_status
+from network_status import get_network_status
+from network_history import zapisz_stan, pobierz_historie
+import json
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = Path("/home/maly/trading-bots/solana-scanner")
+HOST = "127.0.0.1"
+PORT = 8766
+
+SERVICES = {
+    "Scanner V2": "solana-v2.service",
+    "Monitor V4": "solana-v4.service",
+    "Telegram": "solana-telegram.service",
+}
+
+def read_csv(filename, limit=100):
+    path = BASE / filename
+    if not path.is_file():
+        return []
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        return rows[-limit:]
+    except (OSError, csv.Error, UnicodeError):
+        return []
+
+def service_status(name):
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", name],
+            capture_output=True, text=True, timeout=5
+        )
+        return result.stdout.strip() or "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+def get_data():
+    v2 = read_csv("wyniki.csv", 100)
+    history = read_csv("monitor_v4_history.csv", 300)
+    top10 = [r for r in history if r.get("typ") == "TOP10"]
+    latest_scan = max(
+        (int(r.get("skan", 0)) for r in top10
+         if r.get("skan", "").isdigit()),
+        default=0
+    )
+    ranking = [
+        r for r in top10
+        if r.get("skan") == str(latest_scan)
+    ]
+    ranking.sort(key=lambda r: int(r.get("pozycja") or 999))
+    events = [r for r in history if r.get("typ") != "TOP10"]
+    network = get_network_status()
+    network_history = []
+    try:
+        zapisz_stan(network)
+        network_history = pobierz_historie(20)[::-1]
+    except OSError:
+        pass
+    return {
+        "telegram": get_telegram_status(),
+        "network": network,
+        "network_history": network_history,
+        "services": {
+            label: service_status(service)
+            for label, service in SERVICES.items()
+        },
+        "v2": v2[-30:],
+        "ranking": ranking[:10],
+        "events": events[-30:][::-1],
+        "latest_scan": latest_scan,
+        "v2_time": v2[-1].get("czas_utc", "") if v2 else "",
+        "v4_time": ranking[0].get("czas_utc", "") if ranking else "",
+        "updated": datetime.now(timezone.utc).isoformat(),
+    }
+
+HTML = r"""<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MALY SOLANA CONTROL PANEL</title>
+<style>
+body{margin:0;background:#0b1220;color:#e5edf8;
+font:15px Arial,sans-serif}
+main{max-width:1200px;margin:auto;padding:24px}
+h1{color:#6ee7b7;margin-bottom:4px}
+h2{font-size:19px;margin-top:30px}
+small,.muted{color:#94a3b8}
+.cards{display:grid;grid-template-columns:
+repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:24px 0}
+.card{background:#172337;border:1px solid #304158;
+border-radius:12px;padding:18px}
+.status{font-size:22px;font-weight:bold;margin-top:12px}
+.active{color:#4ade80}.inactive{color:#fb7185}
+table{width:100%;border-collapse:collapse;min-width:680px}
+th,td{text-align:left;padding:10px;border-bottom:1px solid #304158}
+th{color:#93c5fd}td{font-size:13px}
+.scroll{overflow-x:auto;background:#172337;border-radius:12px}
+.pill{display:inline-block;background:#164e3b;color:#86efac;
+padding:6px 10px;border-radius:20px}
+
+.net-ok {
+  color: #4ade80;
+  border-color: #22c55e;
+}
+.net-warning {
+  color: #facc15;
+  border-color: #eab308;
+}
+.net-error {
+  color: #fb7185;
+  border-color: #ef4444;
+}
+footer{margin:30px 0;color:#94a3b8}
+</style>
+</head>
+<body>
+<main>
+<h1>MALY SOLANA</h1>
+<div class="muted">CONTROL PANEL • Linux Mint • tylko odczyt</div>
+<p><span class="pill">DRY_RUN — panel bez zleceń</span></p>
+<div class="cards" id="services"></div>
+<h2>Scanner V2 — ostatnie tokeny</h2>
+<p class="muted" id="v2time"></p>
+<div class="scroll"><table>
+<thead><tr><th>Token</th><th>Cena USD</th>
+<th>Płynność USD</th><th>Wolumen 24h USD</th></tr></thead>
+<tbody id="v2"></tbody></table></div>
+<h2>Monitor V4 — ranking TOP 10</h2>
+<p class="muted" id="v4time"></p>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Para</th><th>DEX</th>
+<th>Score</th><th>Płynność USD</th></tr></thead>
+<tbody id="ranking"></tbody></table></div>
+<h2>Historia zdarzeń V4</h2>
+<div class="scroll"><table>
+<thead><tr><th>Czas UTC</th><th>Typ</th>
+<th>Para</th><th>Zmiana</th></tr></thead>
+<tbody id="events"></tbody></table></div>
+<h2>Internet i API — diagnostyka</h2>
+<div class="card" id="network-status">
+  Sprawdzanie internetu, DNS i DexScreener...
+</div>
+<h2>Historia awarii sieci</h2>
+<p class="muted">Zmiany stanu DNS / DexScreener (tylko gdy coś się zmienia)</p>
+<div class="scroll"><table>
+<thead><tr><th>Czas UTC</th><th>Stan</th>
+<th>DNS</th><th>API</th><th>HTTP</th><th>Błąd</th></tr></thead>
+<tbody id="network-history"></tbody></table></div>
+<h2>Telegram — diagnostyka</h2>
+<div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
+<footer id="footer">Ładowanie danych...</footer>
+</main>
+<script>
+function cell(row,value){
+ const td=document.createElement("td");
+ td.textContent=value ?? "";
+ row.appendChild(td);
+}
+function renderTable(id,rows,keys){
+ const body=document.getElementById(id);
+ body.replaceChildren();
+ for(const item of rows){
+  const tr=document.createElement("tr");
+  for(const key of keys)cell(tr,item[key]);
+  body.appendChild(tr);
+ }
+ if(!rows.length){
+  const tr=document.createElement("tr");
+  const td=document.createElement("td");
+  td.colSpan=keys.length;
+  td.textContent="Brak danych";
+  tr.appendChild(td);body.appendChild(tr);
+ }
+}
+async function refresh(){
+ try{
+  const response=await fetch("/api/data",{cache:"no-store"});
+  if(!response.ok)throw new Error("HTTP "+response.status);
+  const data=await response.json();
+  const cards=document.getElementById("services");
+  cards.replaceChildren();
+  for(const [name,status] of Object.entries(data.services)){
+   const box=document.createElement("div");
+   box.className="card";
+   const title=document.createElement("strong");
+   title.textContent=name;
+   const state=document.createElement("div");
+   state.className="status "+(status==="active"?"active":"inactive");
+   state.textContent=status.toUpperCase();
+   box.append(title,state);cards.appendChild(box);
+  }
+  renderTable("v2",data.v2,
+   ["token","cena_usd","plynnosc_usd","wolumen_24h_usd"]);
+  renderTable("ranking",data.ranking,
+   ["pozycja","para","dex","score","plynnosc_usd"]);
+  renderTable("events",data.events,
+   ["czas_utc","typ","para","zmiana"]);
+
+  const net = data.network || {};
+  const networkBox = document.getElementById("network-status");
+  if (networkBox) {
+      const ms = Number(net.czas_ms);
+    const apiOK = net.api === "OK" && net.dns === "OK";
+    const kolor = !apiOK || (net.czas_ms != null && ms > 3000)
+      ? "net-error"
+      : net.czas_ms != null && ms >= 1000
+        ? "net-warning"
+        : "net-ok";
+
+    networkBox.classList.remove("net-ok", "net-warning", "net-error");
+    networkBox.classList.add(kolor);
+  networkBox.textContent =
+      "Internet: " + (net.internet || "BRAK DANYCH") +
+      " | DNS: " + (net.dns || "BRAK DANYCH") +
+      " | DexScreener API: " + (net.api || "BRAK DANYCH") +
+      " | HTTP: " + (net.http ?? "brak") +
+      " | Czas: " + (net.czas_ms ?? "brak") + " ms" +
+      " | Błąd: " + (net.blad || "brak");
+  }
+
+  renderTable("network-history", data.network_history || [],
+   ["czas_utc","stan","dns","api","http","blad"]);
+
+  const tg = data.telegram || {};
+  const telegramBox = document.getElementById("telegram-status");
+  if (telegramBox) {
+    telegramBox.textContent =
+      "Status: " + (tg.status || "BRAK DANYCH") +
+      " | Ostatni przebieg: " + (tg.ostatni_przebieg || "brak") +
+      " | Wysłane: " + (tg.wyslane ?? 0) +
+      " | Błędy: " + (tg.bledy ?? 0) +
+      " | Ostrzeżenie: " + (tg.ostatnie_ostrzezenie || "brak");
+  }
+  function freshness(timestamp){
+   if(!timestamp)return "BRAK DANYCH";
+   const time=Date.parse(timestamp);
+   if(!Number.isFinite(time))return "NIEZNANY CZAS";
+   const minutes=(Date.now()-time)/60000;
+   if(minutes<0)return "SPRAWDŹ ZEGAR";
+   if(minutes<=5)return "🟢 ŚWIEŻE";
+   if(minutes<=10)return "🟡 OPÓŹNIONE";
+   return "🔴 NIEAKTUALNE";
+  }
+  document.getElementById("v2time").textContent=
+   "Ostatni zapis V2 (UTC): "+(data.v2_time||"brak")+
+   " | "+freshness(data.v2_time);
+  document.getElementById("v4time").textContent=
+   "Skan #"+data.latest_scan+" • "+
+   (data.v4_time||"brak danych")+
+   " | "+freshness(data.v4_time);
+  document.getElementById("footer").textContent=
+   "Ostatnie odświeżenie: "+new Date().toLocaleTimeString("pl-PL")+
+   " • Automatycznie co 30 sekund";
+ }catch(error){
+  document.getElementById("footer").textContent=
+   "Błąd odczytu: "+error.message;
+ }
+}
+refresh();
+setInterval(refresh,30000);
+</script>
+</body></html>"""
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            body = HTML.encode("utf-8")
+            content_type = "text/html; charset=utf-8"
+        elif self.path == "/api/data":
+            body = json.dumps(get_data(), ensure_ascii=False).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+if __name__ == "__main__":
+    print(f"MALY SOLANA PANEL: http://{HOST}:{PORT}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
