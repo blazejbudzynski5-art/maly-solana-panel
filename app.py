@@ -3,6 +3,7 @@ import csv
 from telegram_status import get_telegram_status
 from network_status import get_network_status
 from network_history import zapisz_stan, pobierz_historie
+from network_alert import obsluz_alert_sieci
 import json
 import subprocess
 from datetime import datetime, timezone
@@ -59,6 +60,10 @@ def get_data():
     network_history = []
     try:
         zapisz_stan(network)
+        try:
+            obsluz_alert_sieci(network)
+        except Exception:
+            pass
         network_history = pobierz_historie(20)[::-1]
     except OSError:
         pass
