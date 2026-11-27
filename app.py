@@ -5,14 +5,34 @@ from network_status import get_network_status
 from network_history import zapisz_stan, pobierz_historie
 from network_alert import obsluz_alert_sieci
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BASE = Path("/home/maly/trading-bots/solana-scanner")
-HOST = "127.0.0.1"
-PORT = 8766
+
+def _from_env(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def _port_from_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    port = int(raw.strip())
+    if port < 1 or port > 65535:
+        raise ValueError(f"{name} poza zakresem 1-65535")
+    return port
+
+
+BASE = Path(_from_env("PANEL_BASE_DIR", "/home/maly/trading-bots/solana-scanner"))
+HOST = _from_env("PANEL_HOST", "127.0.0.1")
+PORT = _port_from_env("PANEL_PORT", 8766)
 
 SERVICES = {
     "Scanner V2": "solana-v2.service",

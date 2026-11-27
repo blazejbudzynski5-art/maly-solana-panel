@@ -1,13 +1,15 @@
 """Alerty Telegram przy awarii sieci (OK <-> AWARIA).
 
-Token i chat id: ten sam plik co solana-telegram.service
-(/home/maly/trading-bots/solana-scanner/telegram.env).
+Token i chat id: plik telegram.env poza repozytorium.
+Domyślnie /home/maly/trading-bots/solana-scanner/telegram.env
+(nadpisanie: PANEL_TELEGRAM_ENV).
 Token nigdy nie jest logowany ani zapisywany w kodzie.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,21 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-TELEGRAM_ENV = Path("/home/maly/trading-bots/solana-scanner/telegram.env")
+
+def _from_env(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+TELEGRAM_ENV = Path(
+    _from_env(
+        "PANEL_TELEGRAM_ENV",
+        "/home/maly/trading-bots/solana-scanner/telegram.env",
+    )
+)
 STAN_PLIK = Path.home() / "maly-solana-panel/historia/alert_sieci.json"
 WARSAW = ZoneInfo("Europe/Warsaw")
 AWARIA_TRWA_PO_S = 120
