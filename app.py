@@ -4,6 +4,7 @@ from telegram_status import get_telegram_status
 from network_status import get_network_status
 from network_history import zapisz_stan, pobierz_historie
 from network_alert import obsluz_alert_sieci
+from stanowisko import snapshot, start, zablokuj_wyplate
 import json
 import os
 import subprocess
@@ -142,6 +143,8 @@ padding:6px 10px;border-radius:20px}
   color: #fb7185;
   border-color: #ef4444;
 }
+.wait{color:#facc15}
+.wrap{white-space:normal;min-width:280px;max-width:520px}
 footer{margin:30px 0;color:#94a3b8}
 </style>
 </head>
@@ -180,6 +183,27 @@ footer{margin:30px 0;color:#94a3b8}
 <tbody id="network-history"></tbody></table></div>
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
+<h2>Stanowisko transakcyjne</h2>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar co 400 ms bierze cenę SOL z Jupitera i porównuje ją z Binance, OKX i Kraken. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
+<div class="cards" id="agenci"></div>
+<div class="card" id="werdykt">Ładowanie stanowiska...</div>
+<h2>Cena SOL</h2>
+<div class="scroll"><table>
+<thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
+<tbody id="ceny"></tbody></table></div>
+<h2>Ocena monet</h2>
+<p class="muted" id="ocena-czas">Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.</p>
+<div class="scroll"><table>
+<thead><tr><th>Moneta</th><th>Luki</th><th>Płynność</th><th>Dynamika</th><th>Przepływy</th><th>Hype</th>
+<th>Emisja</th><th>LP zablok.</th><th>Największy posiadacz</th><th>Honeypot</th><th>Shield</th></tr></thead>
+<tbody id="monety"></tbody></table></div>
+<h2>Dziennik uzasadnień</h2>
+<p class="muted">Każda zatwierdzona albo odrzucona decyzja ma uzasadnienie. Zlecenie zostaje w dzienniku. Wypłata środków jest zablokowana.</p>
+<div class="scroll"><table>
+<thead><tr><th>Czas UTC</th><th>Moneta</th><th>Akcja</th><th>Udział</th><th>Kwota USD</th>
+<th>Poślizg</th><th>Stop</th><th>Status</th><th>Uzasadnienie</th></tr></thead>
+<tbody id="dziennik"></tbody></table></div>
 <footer id="footer">Ładowanie danych...</footer>
 </main>
 <script>
@@ -288,30 +312,214 @@ async function refresh(){
    "Błąd odczytu: "+error.message;
  }
 }
+function plNum(value, digits){
+ if(value == null || value === "" || Number.isNaN(Number(value))) return "brak";
+ return Number(value).toLocaleString("pl-PL", {
+  minimumFractionDigits: digits,
+  maximumFractionDigits: digits
+ });
+}
+function plPct(fraction){
+ if(fraction == null || fraction === "" || Number.isNaN(Number(fraction))) return "brak";
+ return plNum(Number(fraction) * 100, 2) + "%";
+}
+function krotko(adres){
+ if(!adres) return "brak";
+ const text = String(adres);
+ if(text.length < 12) return text;
+ return text.slice(0, 4) + "…" + text.slice(-4);
+}
+function renderAgenci(list){
+ const cards = document.getElementById("agenci");
+ cards.replaceChildren();
+ for(const agent of list || []){
+  const box = document.createElement("div");
+  box.className = "card";
+  const title = document.createElement("strong");
+  title.textContent = agent.nazwa || "";
+  const state = document.createElement("div");
+  const stan = agent.stan || "CZEKA";
+  state.className = "status " + (stan === "AKTYWNY" ? "active" : stan === "CZEKA" ? "wait" : "inactive");
+  state.textContent = stan;
+  const text = document.createElement("p");
+  text.className = "muted";
+  text.textContent = agent.tekst || "";
+  box.append(title, state, text);
+  cards.appendChild(box);
+ }
+}
+function renderCeny(radar){
+ const body = document.getElementById("ceny");
+ body.replaceChildren();
+ const rows = [{
+  zrodlo: "Jupiter",
+  cena: radar.jupiter,
+  luka: null,
+  wiek_ms: radar.jupiter_wiek_ms,
+  swieza: radar.jupiter_swieza,
+  blad: radar.jupiter_blad,
+  baza: true
+ }].concat(radar.zrodla || []);
+ if(!radar.jupiter && !(radar.zrodla || []).length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 5;
+  td.textContent = "Brak kwotowań";
+  tr.appendChild(td);
+  body.appendChild(tr);
+  return;
+ }
+ for(const item of rows){
+  const tr = document.createElement("tr");
+  cell(tr, item.zrodlo);
+  cell(tr, plNum(item.cena, 4));
+  cell(tr, item.baza ? "baza" : plPct(item.luka));
+  cell(tr, item.wiek_ms == null ? "brak" : item.wiek_ms + " ms");
+  const stan = item.blad ? item.blad : item.swieza ? "świeże" : "nieświeże";
+  cell(tr, stan);
+  body.appendChild(tr);
+ }
+}
+function renderMonety(rows){
+ const body = document.getElementById("monety");
+ body.replaceChildren();
+ if(!rows || !rows.length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 11;
+  td.textContent = "Shield jeszcze liczy pierwszą ocenę albo skaner nie ma listy monet.";
+  tr.appendChild(td);
+  body.appendChild(tr);
+  return;
+ }
+ for(const item of rows){
+  const tr = document.createElement("tr");
+  const w = item.wymiary || {};
+  const s = item.shield || {};
+  const top = (s.top || [])[0] || {};
+  const posiadacz = top.udzial == null
+   ? "brak"
+   : plPct(top.udzial) + " · " + krotko(top.wlasciciel || top.konto);
+  cell(tr, item.nazwa);
+  cell(tr, plNum(w.luki, 0));
+  cell(tr, plNum(w.plynnosc, 0));
+  cell(tr, plNum(w.dynamika, 0));
+  cell(tr, plNum(w.przeplywy, 0));
+  cell(tr, plNum(w.hype, 0));
+  cell(tr, s.emisja || "brak");
+  cell(tr, s.lp_opis || (s.lp_zablokowana_pct == null ? "brak" : plNum(s.lp_zablokowana_pct, 1) + "%"));
+  const posiadaczBazowy = item.bazowy && top.udzial == null ? "nie dotyczy" : posiadacz;
+  cell(tr, posiadaczBazowy);
+  cell(tr, s.honeypot ? "TAK" : "nie");
+  cell(tr, s.werdykt || "brak");
+  body.appendChild(tr);
+ }
+}
+function renderDziennik(rows){
+ const body = document.getElementById("dziennik");
+ body.replaceChildren();
+ if(!rows || !rows.length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 9;
+  td.textContent = "Brak decyzji. Luka SOL poniżej progu albo monety nie dają sygnału.";
+  tr.appendChild(td);
+  body.appendChild(tr);
+  return;
+ }
+ for(const item of rows){
+  const tr = document.createElement("tr");
+  cell(tr, item.czas_utc);
+  cell(tr, item.moneta);
+  cell(tr, item.akcja);
+  cell(tr, plPct(item.udzial_kapitalu));
+  cell(tr, plNum(item.kwota_usd, 2));
+  cell(tr, item.poslizg_max === "" || item.poslizg_max == null ? "—" : plPct(item.poslizg_max));
+  cell(tr, item.stop_loss === "" || item.stop_loss == null ? "—" : plPct(item.stop_loss));
+  cell(tr, item.status);
+  const td = document.createElement("td");
+  td.className = "wrap";
+  td.textContent = item.uzasadnienie || "";
+  tr.appendChild(td);
+  body.appendChild(tr);
+ }
+}
+let deskBusy = false;
+async function refreshDesk(){
+ if(deskBusy) return;
+ deskBusy = true;
+ try{
+  const response = await fetch("/api/stanowisko", {cache: "no-store"});
+  if(!response.ok) throw new Error("HTTP " + response.status);
+  const data = await response.json();
+  renderAgenci(data.agenci);
+  renderCeny(data.radar || {});
+  renderMonety(data.monety);
+  renderDziennik(data.dziennik);
+  const limity = data.limity || {};
+  const box = document.getElementById("werdykt");
+  box.textContent =
+   (data.werdykt || "brak werdyktu") +
+   " | cykl " + (data.cykl ?? 0) +
+   " | takt " + (data.cykl_ms ?? "brak") + " ms" +
+   " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
+   " | wypłaty " + (limity.wyplaty || "ZAKAZANE");
+  const ocena = document.getElementById("ocena-czas");
+  ocena.textContent =
+   "Ostatnia ocena monet: " + (data.ostatnia_ocena || "jeszcze trwa") +
+   (data.blad_oceny ? " | błąd: " + data.blad_oceny : "") +
+   ". Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.";
+ }catch(error){
+  document.getElementById("werdykt").textContent = "Błąd stanowiska: " + error.message;
+ }finally{
+  deskBusy = false;
+ }
+}
 refresh();
 setInterval(refresh,30000);
+refreshDesk();
+setInterval(refreshDesk,400);
 </script>
 </body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/":
-            body = HTML.encode("utf-8")
-            content_type = "text/html; charset=utf-8"
-        elif self.path == "/api/data":
-            body = json.dumps(get_data(), ensure_ascii=False).encode("utf-8")
-            content_type = "application/json; charset=utf-8"
-        else:
-            self.send_error(404)
-            return
-        self.send_response(200)
+    def _write(self, code, body, content_type):
+        self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._write(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/data":
+            body = json.dumps(get_data(), ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+        elif path == "/api/stanowisko":
+            body = json.dumps(snapshot(), ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        raw_length = self.headers.get("Content-Length")
+        if raw_length and raw_length.isdigit():
+            length = min(int(raw_length), 4096)
+            if length:
+                self.rfile.read(length)
+        path = self.path.split("?", 1)[0].rstrip("/").lower()
+        if any(fragment in path for fragment in ("wyplat", "withdraw", "transfer", "przelew")):
+            wiersz = zablokuj_wyplate(path or "POST")
+            body = json.dumps(wiersz, ensure_ascii=False).encode("utf-8")
+            self._write(403, body, "application/json; charset=utf-8")
+            return
+        self.send_error(404)
+
 if __name__ == "__main__":
+    start()
     print(f"MALY SOLANA PANEL: http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 

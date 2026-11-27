@@ -1,0 +1,1573 @@
+"""Stanowisko transakcyjne panelu MALY SOLANA.
+
+Osiem agentów porównuje cenę SOL i ocenia monety. Tripwire przepuszcza
+wyłącznie KUP albo SPRZEDAJ w limitach: 35% kapitału, poślizg 1,5%,
+stop-loss −5%. Każda taka decyzja ląduje w dzienniku z uzasadnieniem.
+
+Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
+przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
+Panel nie podpisuje i nie wysyła transakcji on-chain.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+
+INTERWAL_S = 0.4
+MAX_UDZIAL = 0.35
+MAX_POSLIZG = 0.015
+STOP_LOSS = -0.05
+PROG_LUKI = 0.004
+OCENA_CO_S = 15.0
+SWIEZOSC_S = 2.5
+KAPITAL_DOMYSLNY = 1000.0
+SOL_MINT = "So11111111111111111111111111111111111111112"
+WYSLANO_ON_CHAIN = "nie"
+
+ZAKAZANE_AKCJE = frozenset({
+    "WYPLATA",
+    "WYPŁATA",
+    "WITHDRAW",
+    "TRANSFER",
+    "PRZELEW",
+    "SEND",
+    "DRAIN",
+})
+AKCJE_HANDLOWE = frozenset({"KUP", "SPRZEDAJ"})
+WERDYKTY_DO_HANDLU = frozenset({"CZYSTO", "OSTRZEZENIE", "BAZOWY"})
+
+POLA_DZIENNIKA = [
+    "czas_utc",
+    "moneta",
+    "akcja",
+    "udzial_kapitalu",
+    "kwota_usd",
+    "poslizg_max",
+    "stop_loss",
+    "status",
+    "wyslano_on_chain",
+    "uzasadnienie",
+]
+
+AGENCI = (
+    "Radar",
+    "Shield",
+    "Trigger",
+    "Orca",
+    "Tripwire",
+    "Harvest",
+    "Pulse",
+    "Conductor",
+)
+
+_JUPITER = (
+    "https://lite-api.jup.ag/price/v3?ids=" + SOL_MINT
+)
+_BINANCE = (
+    "https://data-api.binance.vision/api/v3/ticker/price?symbol=SOLUSDT",
+    "https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT",
+)
+_OKX = "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT"
+_KRAKEN = "https://api.kraken.com/0/public/Ticker?pair=SOLUSD"
+_DEX = "https://api.dexscreener.com/latest/dex/tokens/"
+_RUG = "https://api.rugcheck.xyz/v1/tokens/"
+_RPC = "https://api.mainnet-beta.solana.com"
+
+SPECYFIKACJE = (
+    ("Jupiter", _JUPITER, "parsuj_jupiter"),
+    ("Binance", _BINANCE, "parsuj_binance"),
+    ("OKX", _OKX, "parsuj_okx"),
+    ("Kraken", _KRAKEN, "parsuj_kraken"),
+)
+
+_lock = threading.RLock()
+_stop = threading.Event()
+_start_lock = threading.Lock()
+_started = False
+_threads: list[threading.Thread] = []
+_pool: ThreadPoolExecutor | None = None
+_inflight: set[str] = set()
+_nastepne: dict[str, float] = {}
+_udane_url: dict[str, str] = {}
+_cache: dict[str, dict] = {}
+_dziennik: list[dict] = []
+_dziennik_gotowy = False
+_cooldown: dict[tuple[str, str], float] = {}
+_stany_kont: dict[str, dict[str, float]] = {}
+_state: dict = {
+    "cykl": 0,
+    "cykl_ms": None,
+    "radar": {},
+    "monety": [],
+    "werdykt": "Conductor czeka na pierwsze porównanie cen.",
+    "agenci": {
+        nazwa: {"nazwa": nazwa, "stan": "CZEKA", "tekst": "Start stanowiska."}
+        for nazwa in AGENCI
+    },
+    "ostatnia_ocena": None,
+    "blad_oceny": "",
+}
+
+
+def _from_env(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def sciezka_dziennika() -> Path:
+    return Path(
+        _from_env(
+            "PANEL_DZIENNIK",
+            str(Path.home() / "maly-solana-panel/historia/uzasadnienia.csv"),
+        )
+    )
+
+
+def katalog_skanera() -> Path:
+    return Path(_from_env("PANEL_BASE_DIR", "/home/maly/trading-bots/solana-scanner"))
+
+
+def kapital_usd() -> float:
+    raw = os.environ.get("PANEL_KAPITAL_USD", "").strip()
+    try:
+        value = float(raw) if raw else KAPITAL_DOMYSLNY
+    except ValueError:
+        value = KAPITAL_DOMYSLNY
+    if value <= 0:
+        return KAPITAL_DOMYSLNY
+    return value
+
+
+def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, value))
+
+
+def _liczba(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(str(value).replace(" ", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def wynik_luki(luka: float | None) -> float:
+    """0 przy braku luki, 100 przy luce 1% albo większej."""
+    if luka is None:
+        return 0.0
+    return _clamp(abs(luka) / 0.01 * 100.0)
+
+
+def wynik_plynnosci(usd: float | None) -> float:
+    """Skala logarytmiczna: 1 tys. USD → 0, 10 mln USD → 100."""
+    if usd is None or usd <= 0:
+        return 0.0
+    rzad = math.log10(usd)
+    return _clamp((rzad - 3.0) / 4.0 * 100.0)
+
+
+def wynik_dynamiki(zmiana_h1_pct: float | None) -> float:
+    """DexScreener podaje zmianę w punktach procentowych. 5% → 100."""
+    if zmiana_h1_pct is None:
+        return 0.0
+    return _clamp(abs(zmiana_h1_pct) / 5.0 * 100.0)
+
+
+def wynik_przeplywu(buys, sells) -> float:
+    """50 to równowaga. Powyżej 50 przeważa kupno, poniżej sprzedaż."""
+    try:
+        kupna = float(buys or 0)
+        sprzedaz = float(sells or 0)
+    except (TypeError, ValueError):
+        return 50.0
+    razem = kupna + sprzedaz
+    if razem <= 0:
+        return 50.0
+    return _clamp(50.0 + 50.0 * (kupna - sprzedaz) / razem)
+
+
+def wynik_hype(volume_h1, plynnosc_usd, txns_h1) -> float:
+    """Obrót godzinowy wobec płynności plus liczba transakcji."""
+    plynnosc = _liczba(plynnosc_usd) or 0.0
+    volume = _liczba(volume_h1) or 0.0
+    txns = _liczba(txns_h1) or 0.0
+    if plynnosc <= 0 or volume <= 0:
+        obrot = 0.0
+    else:
+        obrot = volume / plynnosc
+    bazowy = _clamp(obrot / 0.5 * 100.0)
+    txn = _clamp(txns / 400.0 * 100.0)
+    if volume <= 0 and txns <= 0:
+        return 0.0
+    return _clamp(0.65 * bazowy + 0.35 * txn)
+
+
+def dobierz_udzial(sila: float) -> float:
+    """Od 5% do 35% kapitału. Powyżej 35% funkcja nie wychodzi."""
+    try:
+        sila_f = float(sila)
+    except (TypeError, ValueError):
+        sila_f = 0.0
+    sila_f = max(0.0, min(1.0, sila_f))
+    return min(MAX_UDZIAL, 0.05 + sila_f * 0.30)
+
+
+def parsuj_jupiter(payload: dict) -> float:
+    for value in payload.values():
+        if isinstance(value, dict) and "usdPrice" in value:
+            return float(value["usdPrice"])
+    raise ValueError("brak usdPrice")
+
+
+def parsuj_binance(payload: dict) -> float:
+    return float(payload["price"])
+
+
+def parsuj_okx(payload: dict) -> float:
+    return float(payload["data"][0]["last"])
+
+
+def parsuj_kraken(payload: dict) -> float:
+    wynik = payload["result"]
+    pierwszy = next(iter(wynik.values()))
+    return float(pierwszy["c"][0])
+
+
+_PARSERY = {
+    "parsuj_jupiter": parsuj_jupiter,
+    "parsuj_binance": parsuj_binance,
+    "parsuj_okx": parsuj_okx,
+    "parsuj_kraken": parsuj_kraken,
+}
+
+
+def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
+    headers = {
+        "User-Agent": "MalyPanel/1.0",
+        "Accept": "application/json",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = Request(url, data=data, headers=headers)
+    with urlopen(request, timeout=timeout) as response:
+        raw = response.read(2_000_000)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _blad_pobrania(error: Exception) -> str:
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, (URLError, TimeoutError)):
+        return type(error).__name__
+    return f"{type(error).__name__}: {error}"
+
+
+def _kolejnosc_url(nazwa: str, url_lub_lista) -> list[str]:
+    urls = list(url_lub_lista if isinstance(url_lub_lista, (list, tuple)) else (url_lub_lista,))
+    preferred = _udane_url.get(nazwa)
+    if preferred in urls:
+        urls.remove(preferred)
+        urls.insert(0, preferred)
+    return urls
+
+
+def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = None) -> dict:
+    """Zostawia ostatnią dobrą cenę, dopóki mieści się w oknie świeżości."""
+    if wynik.get("cena") is not None:
+        return wynik
+    if not poprzednia or poprzednia.get("cena") is None:
+        return wynik
+    teraz = time.monotonic() if teraz is None else teraz
+    pobrano = poprzednia.get("pobrano")
+    wiek = None if pobrano is None else teraz - pobrano
+    if wiek is not None and wiek <= SWIEZOSC_S:
+        return {**poprzednia, "blad": "", "nieudane": False}
+    return {
+        **poprzednia,
+        "blad": wynik.get("blad") or "",
+        "nieudane": True,
+    }
+
+
+def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, timeout: float):
+    parser = _PARSERY[parser_nazwa]
+    urls = _kolejnosc_url(nazwa, url_lub_lista)
+    blad = "brak odpowiedzi"
+    for url in urls:
+        try:
+            dane = otwieracz(url, timeout=timeout)
+            cena = parser(dane)
+            if cena <= 0:
+                raise ValueError("cena <= 0")
+            _udane_url[nazwa] = url
+            return {
+                "zrodlo": nazwa,
+                "cena": cena,
+                "blad": "",
+                "host": urlparse(url).netloc,
+                "pobrano": time.monotonic(),
+                "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        except Exception as error:
+            blad = _blad_pobrania(error)
+            continue
+    return {
+        "zrodlo": nazwa,
+        "cena": None,
+        "blad": blad,
+        "host": urlparse(urls[0]).netloc,
+        "pobrano": time.monotonic(),
+        "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def pobierz_ceny_raz(otwieracz=None, timeout: float = 0.8) -> dict[str, dict]:
+    otwieracz = otwieracz or pobierz_json
+    with ThreadPoolExecutor(max_workers=len(SPECYFIKACJE)) as pool:
+        future = [
+            pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, timeout)
+            for nazwa, url, parser in SPECYFIKACJE
+        ]
+        wyniki = [item.result() for item in future]
+    return {item["zrodlo"]: item for item in wyniki}
+
+
+def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
+    teraz = time.monotonic() if teraz is None else teraz
+    wiersze = []
+    cex = []
+    swieze_cex = 0
+    for nazwa in ("Binance", "OKX", "Kraken"):
+        zrodlo = ceny.get(nazwa) or {}
+        cena = zrodlo.get("cena")
+        wiek = None
+        if zrodlo.get("pobrano") is not None and cena is not None:
+            wiek = teraz - zrodlo["pobrano"]
+        swieza = (
+            cena is not None
+            and wiek is not None
+            and wiek <= SWIEZOSC_S
+            and not zrodlo.get("nieudane")
+            and not zrodlo.get("blad")
+        )
+        if cena is not None:
+            cex.append(cena)
+        if swieza:
+            swieze_cex += 1
+        wiersze.append({
+            "zrodlo": nazwa,
+            "cena": cena,
+            "swieza": swieza,
+            "wiek_ms": None if wiek is None else round(wiek * 1000),
+            "blad": zrodlo.get("blad") or "",
+            "host": zrodlo.get("host") or "",
+        })
+
+    jupiter = ceny.get("Jupiter") or {}
+    jup_cena = jupiter.get("cena")
+    jup_wiek = None
+    if jupiter.get("pobrano") is not None and jup_cena is not None:
+        jup_wiek = teraz - jupiter["pobrano"]
+    jup_swieza = (
+        jup_cena is not None
+        and jup_wiek is not None
+        and jup_wiek <= SWIEZOSC_S
+        and not jupiter.get("nieudane")
+        and not jupiter.get("blad")
+    )
+    mediana = median(cex) if cex else None
+    luka = None
+    if jup_cena and mediana:
+        luka = (jup_cena - mediana) / mediana
+    for wiersz in wiersze:
+        if jup_cena and wiersz["cena"]:
+            wiersz["luka"] = (jup_cena - wiersz["cena"]) / wiersz["cena"]
+        else:
+            wiersz["luka"] = None
+    swieze = jup_swieza and swieze_cex == 3
+    return {
+        "jupiter": jup_cena,
+        "jupiter_swieza": jup_swieza,
+        "jupiter_wiek_ms": None if jup_wiek is None else round(jup_wiek * 1000),
+        "jupiter_blad": jupiter.get("blad") or "",
+        "jupiter_host": jupiter.get("host") or "",
+        "mediana_cex": mediana,
+        "luka": luka,
+        "wynik_luki": wynik_luki(luka),
+        "swieze": swieze,
+        "zrodla": wiersze,
+    }
+
+
+def luka_pul(pary: list[dict]) -> float | None:
+    ceny = [
+        p["price_usd"]
+        for p in pary
+        if p.get("plynnosc_usd", 0) >= 5000 and p.get("price_usd", 0) > 0
+    ]
+    if len(ceny) < 2:
+        return None
+    dol = min(ceny)
+    if dol <= 0:
+        return None
+    return (max(ceny) - dol) / dol
+
+
+def wymiary_z_rynku(rynek: dict, luka: float | None) -> dict:
+    return {
+        "luki": round(wynik_luki(luka), 1),
+        "plynnosc": round(wynik_plynnosci(rynek.get("plynnosc_usd")), 1),
+        "dynamika": round(wynik_dynamiki(rynek.get("zmiana_h1_pct")), 1),
+        "przeplywy": round(wynik_przeplywu(rynek.get("buys"), rynek.get("sells")), 1),
+        "hype": round(
+            wynik_hype(
+                rynek.get("volume_h1"),
+                rynek.get("plynnosc_usd"),
+                rynek.get("txns_h1"),
+            ),
+            1,
+        ),
+    }
+
+
+def ocen_shield(info: dict) -> dict:
+    bazowy = bool(info.get("bazowy"))
+    mint_auth = info.get("mint_authority")
+    freeze = info.get("freeze_authority")
+    fee_bps = int(info.get("fee_bps") or 0)
+    holders = list(info.get("holders") or [])
+    lp = None if bazowy else info.get("lp_locked_pct")
+    risks = list(info.get("risks") or [])
+    buys = info.get("buys")
+    sells = info.get("sells")
+    sprawdzono_emisje = bool(info.get("sprawdzono_emisje"))
+
+    honeypot_powody = []
+    if not bazowy and freeze:
+        honeypot_powody.append("aktywne uprawnienie do zamrożenia kont")
+    if not bazowy and fee_bps >= 500:
+        honeypot_powody.append(f"opłata transferu {fee_bps / 100:.1f}%")
+    for risk in risks:
+        nazwa = str(risk.get("name") or "")
+        poziom = str(risk.get("level") or "").lower()
+        if "honeypot" in nazwa.lower() or (
+            poziom == "danger" and "freeze" in nazwa.lower()
+        ):
+            honeypot_powody.append(nazwa)
+    if (
+        not bazowy
+        and buys is not None
+        and sells is not None
+        and int(buys) >= 20
+        and int(sells) == 0
+    ):
+        honeypot_powody.append("godzina bez sprzedaży przy wielu kupnach")
+
+    top1 = None
+    if holders and holders[0].get("udzial") is not None:
+        top1 = float(holders[0]["udzial"])
+
+    powody = []
+    if bazowy and sprawdzono_emisje and not mint_auth and not freeze:
+        werdykt = "BAZOWY"
+    elif not sprawdzono_emisje:
+        werdykt = "NIEZNANY"
+        powody.append("brak potwierdzenia uprawnień emisji")
+    else:
+        werdykt = "CZYSTO"
+        if honeypot_powody:
+            werdykt = "BLOKADA"
+            powody.extend(honeypot_powody)
+        if mint_auth:
+            werdykt = "BLOKADA"
+            powody.append("uprawnienie do emisji jest aktywne")
+        if top1 is not None and top1 >= 0.30:
+            werdykt = "BLOKADA"
+            powody.append(f"największe konto ma {top1 * 100:.1f}% podaży")
+        if werdykt != "BLOKADA":
+            if lp is not None and float(lp) < 50:
+                werdykt = "OSTRZEZENIE"
+                powody.append(f"zablokowana płynność {float(lp):.1f}%")
+            elif lp is None:
+                werdykt = "OSTRZEZENIE"
+                powody.append("brak danych o blokadzie płynności")
+            if top1 is not None and top1 >= 0.15:
+                werdykt = "OSTRZEZENIE"
+                powody.append(f"największe konto ma {top1 * 100:.1f}% podaży")
+
+    return {
+        "werdykt": werdykt,
+        "honeypot": bool(honeypot_powody) and not bazowy,
+        "emisja": (
+            "nie sprawdzono"
+            if not sprawdzono_emisje
+            else "otwarta"
+            if mint_auth
+            else "zablokowana"
+        ),
+        "freeze": (
+            "nie sprawdzono"
+            if not sprawdzono_emisje
+            else "aktywny"
+            if freeze
+            else "brak"
+        ),
+        "lp_zablokowana_pct": None if lp is None else round(float(lp), 2),
+        "lp_opis": "nie dotyczy" if bazowy else (None if lp is None else f"{float(lp):.1f}%"),
+        "top": [
+            {
+                "konto": h.get("konto"),
+                "wlasciciel": h.get("wlasciciel"),
+                "udzial": h.get("udzial"),
+            }
+            for h in holders[:5]
+        ],
+        "powody": powody,
+        "fee_bps": fee_bps,
+    }
+
+
+def tripwire(zlecenie: dict) -> dict:
+    akcja = str(zlecenie.get("akcja") or "").strip().upper()
+    if akcja in ZAKAZANE_AKCJE:
+        return {
+            "ok": False,
+            "powod": "Nigdy nie wypłacamy środków. Tej operacji nie ma w stanowisku.",
+        }
+    if akcja not in AKCJE_HANDLOWE:
+        return {"ok": False, "powod": "Dozwolone są tylko KUP i SPRZEDAJ."}
+    try:
+        udzial = float(zlecenie["udzial"])
+        poslizg = float(zlecenie["poslizg"])
+        stop = float(zlecenie["stop"])
+    except (KeyError, TypeError, ValueError):
+        return {"ok": False, "powod": "Brak udziału, poślizgu albo stop-lossu."}
+    if udzial <= 0:
+        return {"ok": False, "powod": "Rozmiar transakcji musi być dodatni."}
+    if udzial - MAX_UDZIAL > 1e-12:
+        return {"ok": False, "powod": "Transakcja przekracza 35% kapitału."}
+    if poslizg < 0:
+        return {"ok": False, "powod": "Poślizg nie może być ujemny."}
+    if poslizg - MAX_POSLIZG > 1e-12:
+        return {"ok": False, "powod": "Poślizg przekracza 1,5%."}
+    if stop >= 0:
+        return {"ok": False, "powod": "Stop-loss musi być poniżej zera."}
+    if stop < STOP_LOSS - 1e-12:
+        return {"ok": False, "powod": "Stop-loss nie może być głębszy niż −5%."}
+    return {
+        "ok": True,
+        "powod": "Limity spełnione: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%.",
+    }
+
+
+def _fmt_pct(fraction: float | None, digits: int = 2) -> str:
+    if fraction is None:
+        return "brak"
+    text = f"{fraction * 100:.{digits}f}"
+    return text.replace(".", ",") + "%"
+
+
+def _fmt_usd(value: float | None) -> str:
+    if value is None:
+        return "brak"
+    text = f"{value:,.2f}"
+    return text.replace(",", " ").replace(".", ",") + " USD"
+
+
+def _fmt_pkt(value: float | None) -> str:
+    if value is None:
+        return "brak"
+    return f"{value:.1f}".replace(".", ",")
+
+
+def zbuduj_uzasadnienie(czesci: dict) -> str:
+    luka = czesci.get("luka")
+    wymiary = czesci.get("wymiary") or {}
+    shield = czesci.get("shield") or {}
+    bramka = czesci.get("bramka") or {}
+    udzial = czesci.get("udzial")
+    kwota = czesci.get("kwota")
+    kapital = czesci.get("kapital")
+    akcja = czesci.get("akcja") or ""
+    extra = czesci.get("extra") or ""
+    przeplyw = czesci.get("przeplyw_opis") or ""
+    zdania = [
+        (
+            "Radar: Jupiter "
+            + _fmt_usd(czesci.get("jupiter"))
+            + " wobec mediany giełd "
+            + _fmt_usd(czesci.get("mediana"))
+            + ", luka "
+            + _fmt_pct(luka)
+            + f" (wynik {_fmt_pkt(wymiary.get('luki'))})."
+        ),
+        (
+            "Orca: płynność "
+            + _fmt_usd(czesci.get("plynnosc_usd"))
+            + f" (wynik {_fmt_pkt(wymiary.get('plynnosc'))})."
+        ),
+        (
+            "Pulse: dynamika 1h "
+            + (
+                "brak"
+                if czesci.get("zmiana_h1_pct") is None
+                else f"{czesci.get('zmiana_h1_pct'):.2f}".replace(".", ",") + "%"
+            )
+            + f" (wynik {_fmt_pkt(wymiary.get('dynamika'))}), przepływ "
+            f"{_fmt_pkt(wymiary.get('przeplywy'))}, hype {_fmt_pkt(wymiary.get('hype'))}."
+        ),
+    ]
+    if przeplyw:
+        zdania.append("Przepływy: " + przeplyw)
+    zdania.append(
+        "Shield: emisja "
+        + str(shield.get("emisja") or "brak")
+        + ", freeze "
+        + str(shield.get("freeze") or "brak")
+        + ", LP "
+        + (
+            "brak danych"
+            if shield.get("lp_zablokowana_pct") is None
+            else f"{shield.get('lp_zablokowana_pct'):.1f}%".replace(".", ",")
+        )
+        + ", honeypot "
+        + ("tak" if shield.get("honeypot") else "nie")
+        + ", werdykt "
+        + str(shield.get("werdykt") or "brak")
+        + "."
+    )
+    if shield.get("powody"):
+        zdania.append("Shield: " + "; ".join(shield["powody"]) + ".")
+    zdania.append(
+        f"Tripwire: {akcja or 'brak'} przy udziale {_fmt_pct(udzial)} "
+        f"({_fmt_usd(kwota)} z {_fmt_usd(kapital)}), poślizg maksymalny 1,5%, stop-loss −5%. "
+        + str(bramka.get("powod") or "")
+    )
+    if extra:
+        zdania.append(extra)
+    zdania.append(
+        "Harvest zapisuje to uzasadnienie. Conductor zostawia decyzję w dzienniku. "
+        "Wypłata środków jest zablokowana."
+    )
+    return " ".join(zdania)
+
+
+def czytaj_dziennik(sciezka: Path, limit: int = 40) -> list[dict]:
+    if not sciezka.is_file():
+        return []
+    with sciezka.open("r", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))[-limit:]
+
+
+def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
+    sciezka.parent.mkdir(parents=True, exist_ok=True)
+    nowy = not sciezka.exists() or sciezka.stat().st_size == 0
+    with sciezka.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=POLA_DZIENNIKA, extrasaction="ignore")
+        if nowy:
+            writer.writeheader()
+        writer.writerow({pole: wiersz.get(pole, "") for pole in POLA_DZIENNIKA})
+
+
+def _wiersz_decyzji(moneta, akcja, udzial, kwota, status, uzasadnienie, stop=STOP_LOSS) -> dict:
+    if akcja in ZAKAZANE_AKCJE:
+        status = "ZAKAZANA"
+        udzial = 0.0
+        kwota = 0.0
+    if status == "ZATWIERDZONA":
+        status = "ZATWIERDZONA_NIEWYSLANA"
+    return {
+        "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "moneta": moneta,
+        "akcja": akcja,
+        "udzial_kapitalu": f"{udzial:.4f}",
+        "kwota_usd": f"{kwota:.2f}",
+        "poslizg_max": f"{MAX_POSLIZG:.4f}" if akcja in AKCJE_HANDLOWE else "",
+        "stop_loss": f"{stop:.4f}" if akcja in AKCJE_HANDLOWE else "",
+        "status": status,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "uzasadnienie": uzasadnienie,
+    }
+
+
+def _zapamietaj(wiersz: dict) -> None:
+    with _lock:
+        _dziennik.append(wiersz)
+        del _dziennik[:-40]
+
+
+def zapisz_decyzje(wiersz: dict, sciezka: Path | None = None) -> dict:
+    """Zapis dziennika. Status nigdy nie oznacza wysłania środków."""
+    if wiersz.get("wyslano_on_chain") != WYSLANO_ON_CHAIN:
+        wiersz = {**wiersz, "wyslano_on_chain": WYSLANO_ON_CHAIN}
+    if wiersz.get("akcja") in ZAKAZANE_AKCJE:
+        wiersz = {**wiersz, "status": "ZAKAZANA", "udzial_kapitalu": "0", "kwota_usd": "0"}
+    dopisz_dziennik(wiersz, sciezka or sciezka_dziennika())
+    if sciezka is None:
+        _zapamietaj(wiersz)
+        with _lock:
+            _ustaw_agenta(
+                "Harvest",
+                "AKTYWNY",
+                f"Dziennik ma {len(_dziennik)} ostatnich wpisów. Ostatni status: {wiersz.get('status')}.",
+            )
+    return wiersz
+
+
+def zablokuj_wyplate(zrodlo: str, sciezka: Path | None = None) -> dict:
+    wiersz = _wiersz_decyzji(
+        moneta="",
+        akcja="WYPLATA",
+        udzial=0.0,
+        kwota=0.0,
+        status="ZAKAZANA",
+        uzasadnienie=(
+            f"Żądanie wypłaty ({zrodlo}) odrzucone. "
+            "Stanowisko nie wypłaca środków i nie ma takiej ścieżki. "
+            "Wypłata środków jest zablokowana."
+        ),
+    )
+    return zapisz_decyzje(wiersz, sciezka)
+
+
+def _laduj_dziennik() -> None:
+    global _dziennik_gotowy
+    if _dziennik_gotowy:
+        return
+    try:
+        wiersze = czytaj_dziennik(sciezka_dziennika(), 40)
+    except OSError:
+        wiersze = []
+    with _lock:
+        if not _dziennik_gotowy:
+            _dziennik[:] = wiersze
+            _dziennik_gotowy = True
+
+
+def _ustaw_agenta(nazwa: str, stan: str, tekst: str) -> None:
+    _state["agenci"][nazwa] = {"nazwa": nazwa, "stan": stan, "tekst": tekst}
+
+
+def _rezerwuj(klucz: tuple[str, str], teraz: float, przerwa: float = 120.0) -> bool:
+    with _lock:
+        if teraz - _cooldown.get(klucz, 0.0) < przerwa:
+            return False
+        _cooldown[klucz] = teraz
+        return True
+
+
+def decyzja_luki(
+    radar: dict,
+    shield: dict | None,
+    kapital: float,
+    teraz: float | None = None,
+    moneta: dict | None = None,
+) -> dict | None:
+    """Zwraca wiersz dziennika albo None, gdy nie ma nowej transakcji."""
+    teraz = time.monotonic() if teraz is None else teraz
+    luka = radar.get("luka")
+    if not radar.get("swieze") or luka is None or shield is None:
+        return None
+    if abs(luka) < PROG_LUKI:
+        return None
+    akcja = "KUP" if luka < 0 else "SPRZEDAJ"
+    if not _rezerwuj(("SOL", akcja), teraz):
+        return None
+    sila = min(1.0, (abs(luka) - PROG_LUKI) / 0.006)
+    udzial = dobierz_udzial(sila)
+    if shield.get("werdykt") == "OSTRZEZENIE":
+        udzial = min(MAX_UDZIAL, udzial * 0.5)
+    kwota = udzial * kapital
+    bramka = tripwire({
+        "akcja": akcja,
+        "udzial": udzial,
+        "poslizg": MAX_POSLIZG,
+        "stop": STOP_LOSS,
+    })
+    dozwolony = shield.get("werdykt") in WERDYKTY_DO_HANDLU and bramka["ok"]
+    status = "ZATWIERDZONA" if dozwolony else "ODRZUCONA"
+    if not dozwolony and bramka["ok"]:
+        bramka = {
+            "ok": False,
+            "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
+        }
+    rynek = (moneta or {}).get("rynek") or {}
+    wymiary = dict((moneta or {}).get("wymiary") or {})
+    wymiary["luki"] = radar.get("wynik_luki")
+    extra = (
+        "Trigger: luka SOL przekracza próg 0,40% i wszystkie cztery kwotowania są świeże."
+        if dozwolony
+        else "Trigger widzi lukę, ale bramka ją zatrzymuje."
+    )
+    if not dozwolony:
+        extra += " Rozważany udział " + _fmt_pct(udzial) + " nie został przyznany."
+    uzasadnienie = zbuduj_uzasadnienie({
+        "luka": luka,
+        "jupiter": radar.get("jupiter"),
+        "mediana": radar.get("mediana_cex"),
+        "wymiary": wymiary,
+        "plynnosc_usd": rynek.get("plynnosc_usd"),
+        "zmiana_h1_pct": rynek.get("zmiana_h1_pct"),
+        "shield": shield,
+        "bramka": bramka,
+        "udzial": udzial if dozwolony else 0.0,
+        "kwota": kwota if dozwolony else 0.0,
+        "kapital": kapital,
+        "akcja": akcja,
+        "przeplyw_opis": (moneta or {}).get("przeplyw_opis"),
+        "extra": extra,
+    })
+    wiersz = _wiersz_decyzji(
+        "SOL",
+        akcja,
+        udzial if dozwolony else 0.0,
+        kwota if dozwolony else 0.0,
+        status,
+        uzasadnienie,
+    )
+    return wiersz
+
+
+def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> dict | None:
+    teraz = time.monotonic() if teraz is None else teraz
+    if moneta.get("bazowy"):
+        return None
+    shield = moneta.get("shield") or {}
+    wymiary = moneta.get("wymiary") or {}
+    rynek = moneta.get("rynek") or {}
+    luka = moneta.get("luka")
+    dynamika = rynek.get("zmiana_h1_pct")
+    przeplyw = wymiary.get("przeplywy")
+    hype = wymiary.get("hype") or 0
+    plynnosc = rynek.get("plynnosc_usd") or 0
+    sygnal = None
+    if luka is not None and abs(luka) >= 0.01 and plynnosc >= 25000:
+        sygnal = "KUP" if luka < 0 else "SPRZEDAJ"
+        sila = min(1.0, abs(luka) / 0.02)
+        opis = "Trigger: luka między pulami DEX wynosi " + _fmt_pct(luka) + "."
+    elif (
+        plynnosc >= 25000
+        and dynamika is not None
+        and przeplyw is not None
+        and (hype >= 60 or abs(dynamika) >= 3)
+    ):
+        if przeplyw >= 62 and dynamika > 0:
+            sygnal = "KUP"
+            sila = min(1.0, (przeplyw - 50) / 50)
+            opis = "Trigger: przewaga kupna i dodatnia dynamika."
+        elif przeplyw <= 38 and dynamika < 0:
+            sygnal = "SPRZEDAJ"
+            sila = min(1.0, (50 - przeplyw) / 50)
+            opis = "Trigger: przewaga sprzedaży i ujemna dynamika."
+        else:
+            return None
+    else:
+        return None
+
+    klucz = (moneta.get("nazwa") or moneta.get("mint") or "?", sygnal)
+    if not _rezerwuj(klucz, teraz):
+        return None
+    udzial = dobierz_udzial(sila)
+    if shield.get("werdykt") == "OSTRZEZENIE":
+        udzial *= 0.5
+    udzial = min(MAX_UDZIAL, udzial)
+    bramka = tripwire({
+        "akcja": sygnal,
+        "udzial": udzial,
+        "poslizg": MAX_POSLIZG,
+        "stop": STOP_LOSS,
+    })
+    dozwolony = shield.get("werdykt") in WERDYKTY_DO_HANDLU and bramka["ok"] and bool(moneta.get("mint"))
+    if not moneta.get("mint"):
+        bramka = {
+            "ok": False,
+            "powod": "Brak adresu mint. Bez kontroli emisji, LP, posiadaczy i honeypotu transakcja stoi.",
+        }
+        dozwolony = False
+    elif shield.get("werdykt") not in WERDYKTY_DO_HANDLU and bramka["ok"]:
+        bramka = {
+            "ok": False,
+            "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
+        }
+        dozwolony = False
+    kwota = udzial * kapital if dozwolony else 0.0
+    uzasadnienie = zbuduj_uzasadnienie({
+        "luka": luka,
+        "jupiter": None,
+        "mediana": None,
+        "wymiary": wymiary,
+        "plynnosc_usd": plynnosc,
+        "zmiana_h1_pct": dynamika,
+        "shield": shield,
+        "bramka": bramka,
+        "udzial": udzial if dozwolony else 0.0,
+        "kwota": kwota,
+        "kapital": kapital,
+        "akcja": sygnal,
+        "przeplyw_opis": moneta.get("przeplyw_opis"),
+        "extra": opis if dozwolony else opis + " Rozważany udział " + _fmt_pct(udzial) + " nie został przyznany.",
+    })
+    return _wiersz_decyzji(
+        moneta.get("nazwa") or "?",
+        sygnal,
+        udzial if dozwolony else 0.0,
+        kwota,
+        "ZATWIERDZONA" if dozwolony else "ODRZUCONA",
+        uzasadnienie,
+    )
+
+
+def _wyglada_jak_mint(value: str) -> bool:
+    if not value or not (32 <= len(value) <= 44):
+        return False
+    alfabet = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+    return all(znak in alfabet for znak in value)
+
+
+def monety_ze_skanera(base: Path | None = None) -> list[dict]:
+    base = base or katalog_skanera()
+    znalezione = []
+    widziane = set()
+    for nazwa_pliku, limit in (("wyniki.csv", 30), ("monitor_v4_history.csv", 80)):
+        path = base / nazwa_pliku
+        if not path.is_file():
+            continue
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                wiersze = list(csv.DictReader(handle))[-limit:]
+        except (OSError, csv.Error, UnicodeError):
+            continue
+        for wiersz in wiersze:
+            mint = ""
+            for klucz in ("mint", "adres", "address", "token_address", "token"):
+                kandydat = (wiersz.get(klucz) or "").strip()
+                if _wyglada_jak_mint(kandydat):
+                    mint = kandydat
+                    break
+            etykieta = (
+                wiersz.get("para")
+                or wiersz.get("token")
+                or wiersz.get("symbol")
+                or mint
+                or ""
+            ).strip()
+            if not etykieta or etykieta in widziane or mint == SOL_MINT:
+                continue
+            widziane.add(etykieta)
+            znalezione.append({
+                "nazwa": etykieta,
+                "mint": mint,
+                "plynnosc_usd": _liczba(wiersz.get("plynnosc_usd")),
+                "wolumen_24h_usd": _liczba(wiersz.get("wolumen_24h_usd")),
+                "cena_usd": _liczba(wiersz.get("cena_usd")),
+            })
+    return znalezione[:8]
+
+
+def parsuj_rynek_dex(payload: dict, mint: str) -> list[dict]:
+    pary = []
+    for pair in payload.get("pairs") or []:
+        if pair.get("chainId") not in (None, "solana"):
+            continue
+        base = (pair.get("baseToken") or {}).get("address")
+        if base != mint:
+            continue
+        tx = (pair.get("txns") or {}).get("h1") or {}
+        try:
+            buys = int(tx.get("buys") or 0)
+            sells = int(tx.get("sells") or 0)
+        except (TypeError, ValueError):
+            buys, sells = 0, 0
+        price = _liczba(pair.get("priceUsd")) or 0.0
+        liq = _liczba((pair.get("liquidity") or {}).get("usd")) or 0.0
+        volume = _liczba((pair.get("volume") or {}).get("h1")) or 0.0
+        change = _liczba((pair.get("priceChange") or {}).get("h1"))
+        symbol = (pair.get("baseToken") or {}).get("symbol") or ""
+        quote = (pair.get("quoteToken") or {}).get("symbol") or ""
+        pary.append({
+            "dex": pair.get("dexId") or "",
+            "para": f"{symbol}/{quote}".strip("/"),
+            "plynnosc_usd": liq,
+            "price_usd": price,
+            "buys": buys,
+            "sells": sells,
+            "volume_h1": volume,
+            "zmiana_h1_pct": change,
+            "txns_h1": buys + sells,
+        })
+    pary.sort(key=lambda item: item["plynnosc_usd"], reverse=True)
+    return pary
+
+
+def parsuj_mint_rpc(payload: dict) -> dict:
+    info = payload["result"]["value"]["data"]["parsed"]["info"]
+    fee = 0
+    for ext in info.get("extensions") or []:
+        if ext.get("extension") == "transferFeeConfig":
+            newer = (ext.get("state") or {}).get("newerTransferFee") or {}
+            fee = int(newer.get("transferFeeBasisPoints") or 0)
+    return {
+        "mint_authority": info.get("mintAuthority"),
+        "freeze_authority": info.get("freezeAuthority"),
+        "supply": int(info.get("supply") or 0),
+        "decimals": int(info.get("decimals") or 0),
+        "fee_bps": fee,
+    }
+
+
+def parsuj_najwieksze(payload: dict, supply: int) -> list[dict]:
+    out = []
+    for row in (payload.get("result") or {}).get("value") or []:
+        amount = int(row.get("amount") or 0)
+        udzial = (amount / supply) if supply else None
+        ui = row.get("uiAmount")
+        out.append({
+            "konto": row.get("address"),
+            "wlasciciel": None,
+            "udzial": udzial,
+            "ilosc": float(ui) if ui is not None else None,
+        })
+        if len(out) >= 5:
+            break
+    return out
+
+
+def uzupelnij_wlascicieli(konta: list[dict], payload: dict) -> None:
+    values = (payload.get("result") or {}).get("value") or []
+    for konto, value in zip(konta, values):
+        try:
+            konto["wlasciciel"] = value["data"]["parsed"]["info"]["owner"]
+        except (TypeError, KeyError):
+            continue
+
+
+def parsuj_rugcheck(payload: dict) -> dict:
+    lp = payload.get("lpLockedPct")
+    return {
+        "risks": list(payload.get("risks") or []),
+        "lp_locked_pct": None if lp is None else float(lp),
+    }
+
+
+def _rpc(method: str, params: list, otwieracz) -> dict:
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }).encode("utf-8")
+    return otwieracz(_RPC, data=body, timeout=5)
+
+
+def _opisz_przeplyw(mint: str, rynek: dict, holders: list[dict]) -> str:
+    kupna = rynek.get("buys")
+    sprzedaz = rynek.get("sells")
+    tekst = (
+        f"na największej parze DEX w ostatniej godzinie kupna {kupna if kupna is not None else 'brak'}, "
+        f"sprzedaż {sprzedaz if sprzedaz is not None else 'brak'}."
+    )
+    poprzednie = _stany_kont.get(mint, {})
+    zmiany = []
+    for holder in holders:
+        adres = holder.get("wlasciciel") or holder.get("konto")
+        ilosc = holder.get("ilosc")
+        if not adres or ilosc is None or adres not in poprzednie:
+            continue
+        delta = ilosc - poprzednie[adres]
+        if abs(delta) > 0:
+            zmiany.append((delta, adres))
+    _stany_kont[mint] = {
+        (h.get("wlasciciel") or h.get("konto")): h["ilosc"]
+        for h in holders
+        if (h.get("wlasciciel") or h.get("konto")) and h.get("ilosc") is not None
+    }
+    if not holders:
+        return tekst + " Najwięksi posiadacze: brak odczytu kont."
+    if not zmiany:
+        return (
+            tekst
+            + " Zmiana sald największych kont od poprzedniego odczytu: brak albo pierwszy odczyt. "
+            "To nie jest pełny graf przelewów, tylko te konta i nierównowaga kupna/sprzedaży."
+        )
+    zmiany.sort(key=lambda item: abs(item[0]), reverse=True)
+    delta, adres = zmiany[0]
+    kierunek = "zwiększyło stan" if delta > 0 else "zmniejszyło stan"
+    return (
+        tekst
+        + f" Największa zmiana wśród czołowych kont: {adres[:4]}…{adres[-4:]} {kierunek} "
+        f"o {abs(delta):.4g}. To różnica sald między odczytami, nie pełny graf portfeli."
+    )
+
+
+def zbuduj_monete(nazwa: str, mint: str, rynek: dict, shield: dict, luka: float | None, bazowy: bool, przeplyw_opis: str) -> dict:
+    return {
+        "nazwa": nazwa,
+        "mint": mint,
+        "bazowy": bazowy,
+        "luka": luka,
+        "wymiary": wymiary_z_rynku(rynek, luka),
+        "rynek": {
+            "plynnosc_usd": rynek.get("plynnosc_usd"),
+            "zmiana_h1_pct": rynek.get("zmiana_h1_pct"),
+            "buys": rynek.get("buys"),
+            "sells": rynek.get("sells"),
+            "volume_h1": rynek.get("volume_h1"),
+            "para": rynek.get("para") or "",
+            "dex": rynek.get("dex") or "",
+            "price_usd": rynek.get("price_usd"),
+        },
+        "shield": shield,
+        "przeplyw_opis": przeplyw_opis,
+    }
+
+
+def _rynek_sol_z_dex(pary: list[dict], radar: dict) -> tuple[dict, float | None]:
+    najlepsza = pary[0] if pary else {}
+    rynek = {
+        "plynnosc_usd": najlepsza.get("plynnosc_usd"),
+        "zmiana_h1_pct": najlepsza.get("zmiana_h1_pct"),
+        "buys": najlepsza.get("buys"),
+        "sells": najlepsza.get("sells"),
+        "volume_h1": najlepsza.get("volume_h1"),
+        "txns_h1": najlepsza.get("txns_h1"),
+        "para": najlepsza.get("para") or "SOL",
+        "dex": najlepsza.get("dex") or "",
+        "price_usd": radar.get("jupiter") or najlepsza.get("price_usd"),
+    }
+    return rynek, radar.get("luka")
+
+
+def _pobierz_shield(mint: str, bazowy: bool, rynek: dict, otwieracz) -> tuple[dict, list[dict]]:
+    mint_info = None
+    holders: list[dict] = []
+    lp = None
+    risks = []
+    try:
+        mint_info = parsuj_mint_rpc(
+            _rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}], otwieracz)
+        )
+    except Exception:
+        mint_info = None
+    if mint_info and not bazowy and mint_info["supply"] > 0:
+        try:
+            holders = parsuj_najwieksze(
+                _rpc("getTokenLargestAccounts", [mint], otwieracz),
+                mint_info["supply"],
+            )
+            adresy = [h["konto"] for h in holders if h.get("konto")]
+            if adresy:
+                uzupelnij_wlascicieli(
+                    holders,
+                    _rpc(
+                        "getMultipleAccounts",
+                        [adresy, {"encoding": "jsonParsed"}],
+                        otwieracz,
+                    ),
+                )
+        except Exception:
+            pass
+    try:
+        raport = parsuj_rugcheck(otwieracz(_RUG + mint + "/report/summary", timeout=5))
+        lp = raport["lp_locked_pct"]
+        risks = raport["risks"]
+    except Exception:
+        pass
+    info = {
+        "bazowy": bazowy,
+        "sprawdzono_emisje": mint_info is not None,
+        "mint_authority": None if mint_info is None else mint_info["mint_authority"],
+        "freeze_authority": None if mint_info is None else mint_info["freeze_authority"],
+        "fee_bps": 0 if mint_info is None else mint_info["fee_bps"],
+        "holders": holders,
+        "lp_locked_pct": lp,
+        "risks": risks,
+        "buys": rynek.get("buys"),
+        "sells": rynek.get("sells"),
+    }
+    return ocen_shield(info), holders
+
+
+def ocen_uniwersum(radar: dict, otwieracz=None, base: Path | None = None) -> list[dict]:
+    otwieracz = otwieracz or pobierz_json
+    monety = []
+    try:
+        dex = parsuj_rynek_dex(otwieracz(_DEX + SOL_MINT, timeout=5), SOL_MINT)
+    except Exception:
+        dex = []
+    rynek, luka = _rynek_sol_z_dex(dex, radar)
+    shield, holders = _pobierz_shield(SOL_MINT, True, rynek, otwieracz)
+    opis_sol = _opisz_przeplyw(SOL_MINT, rynek, holders)
+    if not holders:
+        opis_sol = opis_sol.replace(
+            "Najwięksi posiadacze: brak odczytu kont.",
+            "Najwięksi posiadacze SOL nie wchodzą do werdyktu: to aktywo bazowe.",
+        )
+    monety.append(
+        zbuduj_monete(
+            "SOL",
+            SOL_MINT,
+            rynek,
+            shield,
+            luka,
+            True,
+            opis_sol,
+        )
+    )
+    for pozycja in monety_ze_skanera(base):
+        mint = pozycja["mint"]
+        pary = []
+        if mint:
+            try:
+                pary = parsuj_rynek_dex(otwieracz(_DEX + mint, timeout=5), mint)
+            except Exception:
+                pary = []
+        if pary:
+            rynek = dict(pary[0])
+            luka_pary = luka_pul(pary)
+        else:
+            rynek = {
+                "plynnosc_usd": pozycja.get("plynnosc_usd"),
+                "zmiana_h1_pct": None,
+                "buys": None,
+                "sells": None,
+                "volume_h1": None,
+                "txns_h1": None,
+                "para": pozycja["nazwa"],
+                "dex": "",
+                "price_usd": pozycja.get("cena_usd"),
+            }
+            luka_pary = None
+        if mint:
+            shield, holders = _pobierz_shield(mint, False, rynek, otwieracz)
+        else:
+            shield = ocen_shield({
+                "bazowy": False,
+                "sprawdzono_emisje": False,
+                "buys": rynek.get("buys"),
+                "sells": rynek.get("sells"),
+            })
+            holders = []
+        monety.append(
+            zbuduj_monete(
+                pozycja["nazwa"],
+                mint,
+                rynek,
+                shield,
+                luka_pary,
+                False,
+                _opisz_przeplyw(mint or pozycja["nazwa"], rynek, holders),
+            )
+        )
+    return monety
+
+
+def _tekst_radaru(radar: dict) -> str:
+    if radar.get("luka") is None:
+        return "Czekam na komplet cen Jupiter, Binance, OKX i Kraken."
+    swiezosc = "kwotowania świeże" if radar.get("swieze") else "część kwotowań nieświeża albo z błędem"
+    return (
+        f"Luka Jupiter wobec mediany giełd {_fmt_pct(radar.get('luka'))}. "
+        f"Wynik luk { _fmt_pkt(radar.get('wynik_luki')) }. {swiezosc}."
+    )
+
+
+def _przelicz_werdykt(radar: dict) -> str:
+    if not radar:
+        return "Conductor czeka na pierwsze porównanie cen."
+    if radar.get("luka") is None:
+        return "Conductor nie porównuje: brak ceny Jupiter albo mediany giełd."
+    if not radar.get("swieze"):
+        return (
+            "Conductor wstrzymuje transakcję SOL. Porównanie idzie co 400 ms, "
+            "ale nie każde z czterech kwotowań jest świeże."
+        )
+    luka = radar["luka"]
+    if abs(luka) < PROG_LUKI:
+        return (
+            f"Conductor: obserwacja. Luka {_fmt_pct(luka)} jest węższa niż próg 0,40%. "
+            "Brak transakcji. Wypłata środków jest zablokowana."
+        )
+    kierunek = "kupna na Jupiterze" if luka < 0 else "sprzedaży na Jupiterze"
+    return (
+        f"Conductor: luka {_fmt_pct(luka)} przekracza próg. Kierunek {kierunek} "
+        "przechodzi przez Shield i Tripwire. Wypłata środków jest zablokowana."
+    )
+
+
+def _start_due(otwieracz) -> None:
+    now = time.monotonic()
+    due = []
+    with _lock:
+        for nazwa, url, parser in SPECYFIKACJE:
+            if nazwa in _inflight:
+                continue
+            if now < _nastepne.get(nazwa, 0.0):
+                continue
+            _inflight.add(nazwa)
+            _nastepne[nazwa] = now + INTERWAL_S
+            due.append((nazwa, url, parser))
+    for nazwa, url, parser in due:
+        future = _pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, 0.9)
+        future.add_done_callback(lambda item, name=nazwa: _po_pobraniu(name, item))
+
+
+def _po_pobraniu(nazwa: str, future) -> None:
+    try:
+        wynik = future.result()
+    except Exception as error:
+        wynik = {
+            "zrodlo": nazwa,
+            "cena": None,
+            "blad": _blad_pobrania(error),
+            "host": "",
+            "pobrano": time.monotonic(),
+            "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    with _lock:
+        _inflight.discard(nazwa)
+        if str(wynik.get("blad", "")).startswith("HTTP 429"):
+            _nastepne[nazwa] = time.monotonic() + 1.2
+        _cache[nazwa] = scal_kwotowanie(_cache.get(nazwa), wynik)
+
+
+def _cykl_cen() -> dict | None:
+    decyzja = None
+    with _lock:
+        t0 = time.monotonic()
+        radar = ocen_radar(_cache, teraz=t0)
+        _state["radar"] = radar
+        _state["cykl"] += 1
+        _state["werdykt"] = _przelicz_werdykt(radar)
+        _ustaw_agenta("Radar", "AKTYWNY" if radar.get("jupiter") else "CZEKA", _tekst_radaru(radar))
+        shield = None
+        for moneta in _state["monety"]:
+            if moneta.get("bazowy"):
+                shield = moneta.get("shield")
+                break
+        sol = next((moneta for moneta in _state["monety"] if moneta.get("bazowy")), None)
+        if radar.get("swieze") and radar.get("luka") is not None and abs(radar["luka"]) >= PROG_LUKI:
+            if shield is None:
+                _ustaw_agenta("Trigger", "CZEKA", "Luka przekracza próg. Czekam na werdykt Shield dla SOL.")
+            else:
+                decyzja = decyzja_luki(radar, shield, kapital_usd(), teraz=t0, moneta=sol)
+                if decyzja is None:
+                    _ustaw_agenta("Trigger", "AKTYWNY", "Luka nadal poza progiem. Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL.")
+                elif decyzja["status"] == "ZATWIERDZONA_NIEWYSLANA":
+                    _ustaw_agenta("Trigger", "AKTYWNY", "Próg luki SOL przekroczony. Tripwire przepuścił decyzję do dziennika.")
+                    _ustaw_agenta("Tripwire", "AKTYWNY", "Limity 35% / 1,5% / −5% spełnione. Wypłata zablokowana.")
+                else:
+                    _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
+                    _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
+        else:
+            _ustaw_agenta(
+                "Trigger",
+                "AKTYWNY",
+                "Brak wejścia. Próg luki SOL to 0,40% przy świeżych cenach Jupiter, Binance, OKX i Kraken.",
+            )
+            _ustaw_agenta(
+                "Tripwire",
+                "AKTYWNY",
+                "Czuwa. Maksimum 35% kapitału, poślizg 1,5%, stop-loss −5%. Wypłata zablokowana.",
+            )
+        _ustaw_agenta("Conductor", "AKTYWNY", _state["werdykt"])
+        _state["cykl_ms"] = round((time.monotonic() - t0) * 1000, 1)
+    return decyzja
+
+
+def _cykl_oceny() -> None:
+    with _lock:
+        radar = dict(_state.get("radar") or {})
+    monety = ocen_uniwersum(radar)
+    decyzje = []
+    kapital = kapital_usd()
+    for moneta in monety:
+        if moneta.get("bazowy"):
+            continue
+        decyzja = decyzja_monety(moneta, kapital)
+        if decyzja is not None:
+            decyzje.append(decyzja)
+    with _lock:
+        _state["monety"] = monety
+        _state["ostatnia_ocena"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _state["blad_oceny"] = ""
+        sol = monety[0] if monety else None
+        if sol:
+            shield = sol["shield"]
+            _ustaw_agenta(
+                "Shield",
+                "AKTYWNY" if shield["werdykt"] != "BLOKADA" else "BLOKADA",
+                "SOL: emisja "
+                + shield["emisja"]
+                + ", honeypot "
+                + ("tak" if shield["honeypot"] else "nie")
+                + ", werdykt "
+                + shield["werdykt"]
+                + ".",
+            )
+            _ustaw_agenta(
+                "Orca",
+                "AKTYWNY",
+                "Płynność SOL "
+                + _fmt_usd((sol.get("rynek") or {}).get("plynnosc_usd"))
+                + f", wynik {_fmt_pkt((sol.get('wymiary') or {}).get('plynnosc'))}.",
+            )
+            wymiary = sol.get("wymiary") or {}
+            _ustaw_agenta(
+                "Pulse",
+                "AKTYWNY",
+                "Dynamika "
+                + _fmt_pkt(wymiary.get("dynamika"))
+                + ", przepływy "
+                + _fmt_pkt(wymiary.get("przeplywy"))
+                + ", hype "
+                + _fmt_pkt(wymiary.get("hype"))
+                + ".",
+            )
+        _ustaw_agenta(
+            "Harvest",
+            "AKTYWNY",
+            f"Dziennik ma {len(_dziennik)} ostatnich wpisów. Każda decyzja ma uzasadnienie.",
+        )
+    for decyzja in decyzje:
+        try:
+            zapisz_decyzje(decyzja)
+        except OSError as error:
+            with _lock:
+                _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
+
+
+def _petla_cen(otwieracz) -> None:
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            _start_due(otwieracz)
+            decyzja = _cykl_cen()
+        except Exception as error:
+            decyzja = None
+            with _lock:
+                _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
+        if decyzja is not None:
+            try:
+                zapisz_decyzje(decyzja)
+                with _lock:
+                    _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
+            except OSError as error:
+                with _lock:
+                    _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
+        zostalo = INTERWAL_S - (time.monotonic() - t0)
+        if zostalo > 0 and _stop.wait(zostalo):
+            return
+
+
+def _petla_oceny() -> None:
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            _cykl_oceny()
+        except Exception as error:
+            with _lock:
+                _state["blad_oceny"] = _blad_pobrania(error)
+                _ustaw_agenta("Shield", "BLAD", _state["blad_oceny"])
+        oczekiwanie = OCENA_CO_S - (time.monotonic() - t0)
+        if oczekiwanie > 0 and _stop.wait(oczekiwanie):
+            return
+
+
+def start(otwieracz=None, oceny: bool = True) -> None:
+    global _started, _pool
+    with _start_lock:
+        if _started:
+            return
+        _stop.clear()
+        _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ceny")
+        _started = True
+        _laduj_dziennik()
+        ceny = threading.Thread(
+            target=_petla_cen,
+            args=(otwieracz or pobierz_json,),
+            name="stanowisko-ceny",
+            daemon=True,
+        )
+        ceny.start()
+        _threads.append(ceny)
+        if oceny and otwieracz is None:
+            ocena = threading.Thread(
+                target=_petla_oceny,
+                name="stanowisko-ocena",
+                daemon=True,
+            )
+            ocena.start()
+            _threads.append(ocena)
+
+
+def stop() -> None:
+    global _pool
+    _stop.set()
+    for watek in list(_threads):
+        watek.join(timeout=2)
+    pool = _pool
+    _pool = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def snapshot() -> dict:
+    _laduj_dziennik()
+    with _lock:
+        radar = _state.get("radar") or {}
+        agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
+        monety = [dict(item) for item in (_state.get("monety") or [])]
+        dziennik = list(_dziennik[-20:])
+        if monety and monety[0].get("bazowy") and radar.get("luka") is not None:
+            wymiary = dict(monety[0].get("wymiary") or {})
+            wymiary["luki"] = round(radar.get("wynik_luki") or 0, 1)
+            monety[0]["wymiary"] = wymiary
+            monety[0]["luka"] = radar.get("luka")
+        cykl = _state.get("cykl") or 0
+        cykl_ms = _state.get("cykl_ms")
+        werdykt = _state.get("werdykt") or ""
+        ostatnia_ocena = _state.get("ostatnia_ocena")
+        blad_oceny = _state.get("blad_oceny") or ""
+    kapital = kapital_usd()
+    return {
+        "interwal_ms": int(INTERWAL_S * 1000),
+        "kapital_usd": kapital,
+        "limity": {
+            "udzial_max": MAX_UDZIAL,
+            "poslizg_max": MAX_POSLIZG,
+            "stop_loss": STOP_LOSS,
+            "prog_luki": PROG_LUKI,
+            "wyplaty": "ZAKAZANE",
+            "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        },
+        "cykl": cykl,
+        "cykl_ms": cykl_ms,
+        "werdykt": werdykt,
+        "radar": radar,
+        "agenci": agenci,
+        "monety": monety,
+        "dziennik": dziennik,
+        "ostatnia_ocena": ostatnia_ocena,
+        "blad_oceny": blad_oceny,
+        "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+if __name__ == "__main__":
+    print(json.dumps(ocen_radar(pobierz_ceny_raz()), ensure_ascii=False, indent=2))
