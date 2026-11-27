@@ -7,13 +7,44 @@ Lokalny panel WWW statusu sieci skanera Solana: status usług, historia i alerty
 - Python 3.10 lub nowszy
 - wyłącznie biblioteka standardowa (bez dodatkowych pakietów)
 
-## Uruchomienie
+## Uruchomienie na Linux Mint
+
+W terminalu wejdź do katalogu, w którym leży `app.py`, i uruchom panel. Nasłuch jest tylko na tym komputerze.
 
 ```bash
+cd /home/maly/maly-solana-panel
 python3 app.py
 ```
 
-Panel otwiera się pod adresem http://127.0.0.1:8766.
+Jeśli repozytorium leży gdzie indziej, zamiast tej ścieżki podaj katalog z plikiem `app.py`. W przeglądarce na tym samym laptopie otwórz:
+
+http://127.0.0.1:8766
+
+## Jedno zlecenie próbne
+
+Przy włączonym panelu, w drugim terminalu:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8766/api/zlecenie-probne \
+  -H 'Content-Type: application/json' \
+  -d '{"akcja":"KUP","udzial":0.05}'
+```
+
+To zapis DRY_RUN: 5% kapitału, poślizg maksymalny 1,5%, stop-loss −5%. Odpowiedź ma `wyslano_on_chain` równe `nie` i status `ZATWIERDZONA_NIEWYSLANA`. Panel nie przyjmuje klucza i nie wysyła transakcji.
+
+Historia tego wpisu:
+
+```bash
+tail -n 5 "$HOME/maly-solana-panel/historia/uzasadnienia.csv"
+```
+
+Ten sam wiersz widać w przeglądarce w sekcji „Dziennik uzasadnień”. Wypłata nadal jest odrzucana:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8766/api/wyplata
+```
+
+Odpowiedź to `403`.
 
 ## Stanowisko transakcyjne
 

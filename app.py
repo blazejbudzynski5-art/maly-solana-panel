@@ -4,7 +4,7 @@ from telegram_status import get_telegram_status
 from network_status import get_network_status
 from network_history import zapisz_stan, pobierz_historie
 from network_alert import obsluz_alert_sieci
-from stanowisko import snapshot, start, zablokuj_wyplate
+from stanowisko import snapshot, start, zablokuj_wyplate, zlecenie_probne
 import json
 import os
 import subprocess
@@ -152,7 +152,7 @@ footer{margin:30px 0;color:#94a3b8}
 <main>
 <h1>MALY SOLANA</h1>
 <div class="muted">CONTROL PANEL • Linux Mint • tylko odczyt</div>
-<p><span class="pill">DRY_RUN — panel bez zleceń</span></p>
+<p><span class="pill">DRY_RUN — zapis próbny, bez wysyłki na sieć</span></p>
 <div class="cards" id="services"></div>
 <h2>Scanner V2 — ostatnie tokeny</h2>
 <p class="muted" id="v2time"></p>
@@ -199,7 +199,7 @@ footer{margin:30px 0;color:#94a3b8}
 <th>Emisja</th><th>LP zablok.</th><th>Największy posiadacz</th><th>Honeypot</th><th>Shield</th></tr></thead>
 <tbody id="monety"></tbody></table></div>
 <h2>Dziennik uzasadnień</h2>
-<p class="muted">Każda zatwierdzona albo odrzucona decyzja ma uzasadnienie. Zlecenie zostaje w dzienniku. Wypłata środków jest zablokowana.</p>
+<p class="muted">Każda zatwierdzona albo odrzucona decyzja ma uzasadnienie. Zlecenie próbne zostaje w dzienniku ze statusem niewysłanym. Wypłata środków jest zablokowana.</p>
 <div class="scroll"><table>
 <thead><tr><th>Czas UTC</th><th>Moneta</th><th>Akcja</th><th>Udział</th><th>Kwota USD</th>
 <th>Poślizg</th><th>Stop</th><th>Status</th><th>Uzasadnienie</th></tr></thead>
@@ -504,13 +504,35 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def do_POST(self):
+    def _czytaj_json(self):
         raw_length = self.headers.get("Content-Length")
-        if raw_length and raw_length.isdigit():
-            length = min(int(raw_length), 4096)
-            if length:
-                self.rfile.read(length)
+        if not raw_length or not raw_length.isdigit():
+            return {}
+        length = min(int(raw_length), 4096)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            dane = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return {}
+        return dane if isinstance(dane, dict) else {}
+
+    def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/").lower()
+        dane = self._czytaj_json()
+        if path == "/api/zlecenie-probne":
+            akcja = str(dane.get("akcja") or "KUP")
+            if akcja.strip().upper() in ("WYPLATA", "WYPŁATA", "WITHDRAW", "TRANSFER", "PRZELEW"):
+                wiersz = zablokuj_wyplate(path)
+                body = json.dumps(wiersz, ensure_ascii=False).encode("utf-8")
+                self._write(403, body, "application/json; charset=utf-8")
+                return
+            udzial = dane.get("udzial", 0.05)
+            wiersz = zlecenie_probne(akcja=akcja, udzial=udzial)
+            body = json.dumps(wiersz, ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+            return
         if any(fragment in path for fragment in ("wyplat", "withdraw", "transfer", "przelew")):
             wiersz = zablokuj_wyplate(path or "POST")
             body = json.dumps(wiersz, ensure_ascii=False).encode("utf-8")

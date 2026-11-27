@@ -642,7 +642,9 @@ def zbuduj_uzasadnienie(czesci: dict) -> str:
         + str(shield.get("freeze") or "brak")
         + ", LP "
         + (
-            "brak danych"
+            str(shield.get("lp_opis"))
+            if shield.get("lp_opis")
+            else "brak danych"
             if shield.get("lp_zablokowana_pct") is None
             else f"{shield.get('lp_zablokowana_pct'):.1f}%".replace(".", ",")
         )
@@ -728,6 +730,106 @@ def zapisz_decyzje(wiersz: dict, sciezka: Path | None = None) -> dict:
                 f"Dziennik ma {len(_dziennik)} ostatnich wpisów. Ostatni status: {wiersz.get('status')}.",
             )
     return wiersz
+
+
+def _moneta_sol() -> dict:
+    with _lock:
+        for moneta in _state.get("monety") or []:
+            if moneta.get("bazowy"):
+                shield = moneta.get("shield")
+                rynek = moneta.get("rynek")
+                wymiary = moneta.get("wymiary")
+                return {
+                    "shield": dict(shield) if isinstance(shield, dict) else None,
+                    "rynek": dict(rynek) if isinstance(rynek, dict) else {},
+                    "wymiary": dict(wymiary) if isinstance(wymiary, dict) else {},
+                }
+    return {"shield": None, "rynek": {}, "wymiary": {}}
+
+
+def _radar_sol() -> dict:
+    with _lock:
+        return dict(_state.get("radar") or {})
+
+
+def zlecenie_probne(
+    akcja: str = "KUP",
+    udzial: float = 0.05,
+    sciezka: Path | None = None,
+    shield: dict | None = None,
+    radar: dict | None = None,
+    kapital: float | None = None,
+    czytaj_stan: bool = True,
+) -> dict:
+    """Jedno zlecenie próbne. Zapis trafia do dziennika i nie wychodzi on-chain."""
+    akcja_n = str(akcja or "KUP").strip().upper()
+    if akcja_n in ZAKAZANE_AKCJE:
+        return zablokuj_wyplate("zlecenie próbne", sciezka)
+    try:
+        udzial_f = float(udzial)
+    except (TypeError, ValueError):
+        udzial_f = 0.05
+    if kapital is None:
+        kapital = kapital_usd()
+    rynek = {}
+    wymiary = {}
+    if czytaj_stan:
+        moneta = _moneta_sol()
+        if shield is None:
+            shield = moneta["shield"]
+        if radar is None:
+            radar = _radar_sol()
+        rynek = moneta["rynek"]
+        wymiary = moneta["wymiary"]
+    radar = radar or {}
+    if radar.get("wynik_luki") is not None:
+        wymiary = {**wymiary, "luki": radar.get("wynik_luki")}
+    bramka = tripwire({
+        "akcja": akcja_n,
+        "udzial": udzial_f,
+        "poslizg": MAX_POSLIZG,
+        "stop": STOP_LOSS,
+    })
+    werdykt = (shield or {}).get("werdykt")
+    dozwolony = bramka["ok"] and werdykt in WERDYKTY_DO_HANDLU
+    if bramka["ok"] and shield is None:
+        bramka = {
+            "ok": False,
+            "powod": "Shield jeszcze nie ocenił SOL. Zlecenie próbne nie dostaje zgody.",
+        }
+    elif bramka["ok"] and werdykt not in WERDYKTY_DO_HANDLU:
+        bramka = {
+            "ok": False,
+            "powod": "Shield nie przepuszcza SOL (" + str(werdykt) + ").",
+        }
+    kwota = udzial_f * kapital if dozwolony else 0.0
+    uzasadnienie = zbuduj_uzasadnienie({
+        "luka": radar.get("luka"),
+        "jupiter": radar.get("jupiter"),
+        "mediana": radar.get("mediana_cex"),
+        "wymiary": wymiary,
+        "plynnosc_usd": rynek.get("plynnosc_usd"),
+        "zmiana_h1_pct": rynek.get("zmiana_h1_pct"),
+        "shield": shield or {},
+        "bramka": bramka,
+        "udzial": udzial_f if dozwolony else 0.0,
+        "kwota": kwota,
+        "kapital": kapital,
+        "akcja": akcja_n,
+        "extra": (
+            "Zlecenie próbne DRY_RUN. Harvest zapisuje ten jeden wpis. "
+            "Panel nie wysyła go na sieć i nie używa klucza."
+        ),
+    })
+    wiersz = _wiersz_decyzji(
+        "SOL",
+        akcja_n,
+        udzial_f if dozwolony else 0.0,
+        kwota,
+        "ZATWIERDZONA" if dozwolony else "ODRZUCONA",
+        uzasadnienie,
+    )
+    return zapisz_decyzje(wiersz, sciezka)
 
 
 def zablokuj_wyplate(zrodlo: str, sciezka: Path | None = None) -> dict:

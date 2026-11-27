@@ -30,6 +30,7 @@ from stanowisko import (
     wymiary_z_rynku,
     zablokuj_wyplate,
     zbuduj_monete,
+    zlecenie_probne,
 )
 
 
@@ -114,6 +115,44 @@ class TestStanowisko(unittest.TestCase):
         self.assertFalse(tripwire({**ok, "stop": -0.06})["ok"])
         self.assertFalse(tripwire({**ok, "akcja": "WYPLATA"})["ok"])
         self.assertFalse(tripwire({**ok, "akcja": "TRANSFER"})["ok"])
+
+    def test_zlecenie_probne_zostaje_w_dzienniku(self):
+        sciezka = Path(self._tmp.name) / "probne.csv"
+        wiersz = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=_radar(100.0, (100.2, 100.2, 100.2)),
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(wiersz["akcja"], "KUP")
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertLessEqual(float(wiersz["udzial_kapitalu"]), 0.35)
+        self.assertAlmostEqual(float(wiersz["poslizg_max"]), 0.015)
+        self.assertAlmostEqual(float(wiersz["stop_loss"]), -0.05)
+        self.assertIn("DRY_RUN", wiersz["uzasadnienie"])
+        self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
+        za_duze = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.5,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=_radar(100.0, (100.2, 100.2, 100.2)),
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(za_duze["status"], "ODRZUCONA")
+        self.assertEqual(za_duze["udzial_kapitalu"], "0.0000")
+        zakaz = zlecenie_probne(akcja="WYPLATA", sciezka=sciezka, czytaj_stan=False)
+        self.assertEqual(zakaz["status"], "ZAKAZANA")
+        self.assertEqual(zakaz["wyslano_on_chain"], "nie")
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            zapis = list(csv.DictReader(handle))
+        self.assertEqual(len(zapis), 3)
+        self.assertTrue(all(wiersz["wyslano_on_chain"] == "nie" for wiersz in zapis))
 
     def test_wyplata_zawsze_zakazana_i_z_uzasadnieniem(self):
         sciezka = Path(self._tmp.name) / "wyplata.csv"
