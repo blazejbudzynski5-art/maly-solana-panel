@@ -194,6 +194,7 @@ footer{margin:30px 0;color:#94a3b8}
 <tbody id="ceny"></tbody></table></div>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
+<p class="muted" id="pomiar-przerwy"></p>
 <h2>Ocena monet</h2>
 <p class="muted" id="ocena-czas">Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.</p>
 <div class="scroll"><table>
@@ -419,6 +420,20 @@ function renderPomiar(pomiar){
   "Brak danych na starcie: " + (pomiar.oceny_start ?? 0) + " ocen, " +
   plNum(pomiar.czas_startu_s, 1) + " s. " +
   "Brak sygnału strategii przy świeżych cenach: " + (pomiar.oceny_bez_sygnalu ?? 0) + " ocen.";
+ const przerwy = document.getElementById("pomiar-przerwy");
+ if(przerwy){
+  przerwy.textContent =
+   "Według źródła: " + opisPrzerw(pomiar.wedlug_zrodla, "zrodlo") +
+   ". Według przyczyny: " + opisPrzerw(pomiar.wedlug_przyczyny, "przyczyna") +
+   ". Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie.";
+ }
+}
+function opisPrzerw(rows, pole){
+ const istotne = (rows || []).filter(item => (item.przerwy || 0) > 0 || (item.czas_s || 0) > 0);
+ if(!istotne.length) return "brak";
+ return istotne.slice(0, 6).map(item =>
+  (item[pole] || "") + ": " + (item.przerwy ?? 0) + " przerw, " + plNum(item.czas_s, 1) + " s"
+ ).join("; ");
 }
 function renderMonety(rows){
  const body = document.getElementById("monety");

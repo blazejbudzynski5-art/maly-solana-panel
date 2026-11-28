@@ -805,6 +805,130 @@ class TestStanowisko(unittest.TestCase):
         self.assertEqual(stanowisko._liczniki["pobrania"], przed)
         self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
 
+    def _radar_stan(self, swieze, luka=0.0, blady=None):
+        blady = blady or {}
+        zrodla = []
+        for nazwa in ("Binance", "OKX", "Kraken"):
+            jest = swieze[nazwa]
+            zrodla.append({
+                "zrodlo": nazwa,
+                "swieza": jest,
+                "blad": blady.get(nazwa, ""),
+                "wiek_ms": None if jest else 4000,
+                "cena": 100.0,
+            })
+        jup = swieze["Jupiter"]
+        komplet = all(swieze.values())
+        return {
+            "swieze": komplet,
+            "luka": luka if komplet else None,
+            "jupiter_swieza": jup,
+            "jupiter_blad": blady.get("Jupiter", ""),
+            "jupiter_wiek_ms": None if jup else 4000,
+            "zrodla": zrodla,
+            "powod_wstrzymania": "test",
+        }
+
+    def test_przerwy_nakladajace_sie_nie_dubluja_czasu(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.PROG_LUKI, 0.004)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertLess(stanowisko.TIMEOUT_BINANCE_S, stanowisko.SWIEZOSC_S)
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        komplet = {"Jupiter": True, "Binance": True, "OKX": True, "Kraken": True}
+
+        def krok(teraz, swieze, blady=None):
+            radar = self._radar_stan(swieze, blady=blady)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, "2026-11-28T07:00:00+00:00")
+
+        krok(0.0, {nazwa: False for nazwa in komplet})
+        krok(0.4, komplet)
+        oba = dict(komplet)
+        oba["Jupiter"] = False
+        oba["Binance"] = False
+        krok(0.8, oba)
+        tylko_binance = dict(komplet)
+        tylko_binance["Binance"] = False
+        krok(1.6, tylko_binance)
+        krok(2.0, komplet)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.0)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 1.2)
+        czasy = {item["zrodlo"]: item for item in widok["wedlug_zrodla"]}
+        self.assertEqual(czasy["Binance"]["przerwy"], 1)
+        self.assertAlmostEqual(czasy["Binance"]["czas_s"], 1.2)
+        self.assertEqual(czasy["Jupiter"]["przerwy"], 1)
+        self.assertAlmostEqual(czasy["Jupiter"]["czas_s"], 0.8)
+        self.assertEqual(czasy["OKX"]["przerwy"], 0)
+        self.assertAlmostEqual(czasy["OKX"]["czas_s"], 0.0)
+        suma = czasy["Binance"]["czas_s"] + czasy["Jupiter"]["czas_s"]
+        self.assertGreater(suma, widok["przerwy_czas_s"])
+        self.assertEqual(widok["oceny_bez_sygnalu"], 2)
+        self.assertEqual(widok["oceny_start"], 1)
+        przyczyny = {item["przyczyna"]: item for item in widok["wedlug_przyczyny"]}
+        self.assertAlmostEqual(przyczyny["Binance: nieświeża"]["czas_s"], 1.2)
+        self.assertAlmostEqual(przyczyny["Jupiter: nieświeża"]["czas_s"], 0.8)
+
+        krok(3.0, tylko_binance, {"Binance": "HTTP 451"})
+        krok(3.4, tylko_binance)
+        krok(3.8, komplet)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 3.8)
+        self.assertEqual(widok["przerwy"], 2)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 2.0)
+        czasy = {item["zrodlo"]: item for item in widok["wedlug_zrodla"]}
+        self.assertEqual(czasy["Binance"]["przerwy"], 2)
+        self.assertAlmostEqual(czasy["Binance"]["czas_s"], 2.0)
+        przyczyny = {item["przyczyna"]: item for item in widok["wedlug_przyczyny"]}
+        self.assertEqual(przyczyny["Binance: HTTP 451"]["przerwy"], 1)
+        self.assertAlmostEqual(przyczyny["Binance: HTTP 451"]["czas_s"], 0.4)
+        self.assertAlmostEqual(przyczyny["Binance: nieświeża"]["czas_s"], 1.6)
+
+    def test_martwy_adres_nie_zjada_budzetu(self):
+        proby = []
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.timeouts = []
+                self.sa = None
+                proby.append(self)
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, sa):
+                self.sa = sa
+                if sa[0] == "1.1.1.1":
+                    raise TimeoutError("martwy adres")
+
+            def close(self):
+                pass
+
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            if family == socket.AF_INET:
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", port)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("2.2.2.2", port)),
+                ]
+            raise socket.gaierror("brak")
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._ostatni_adres.pop("data-api.binance.vision", None)
+        try:
+            sock = stanowisko._gniazdo_tls("data-api.binance.vision", 443, stanowisko.TIMEOUT_BINANCE_S)
+        finally:
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+        self.assertEqual(proby[0].sa[0], "1.1.1.1")
+        self.assertLessEqual(proby[0].timeouts[0], stanowisko.LIMIT_ADRESU_S)
+        self.assertEqual(proby[1].sa[0], "2.2.2.2")
+        self.assertGreater(sock.timeouts[-1], stanowisko.LIMIT_ADRESU_S)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

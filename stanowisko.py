@@ -36,6 +36,12 @@ INTERWAL_S = 0.4
 # trwało około 600 ms, więc wychodziło około 1,5 zapytania/s. Porównanie zostaje
 # co 400 ms i nie czeka na sieć. Pobieranie HTTP ma własny takt.
 INTERWAL_POBRANIA_S = 1.0
+# 0,9 s ucina data-api.binance.vision: z dalszej sieci sam TLS i odpowiedź
+# trwają dłużej, a api.binance.com zwraca HTTP 451 i nie podaje ceny.
+# Dłuższy limit dotyczy tylko Binance. Próg świeżości zostaje 2,5 s.
+TIMEOUT_POBRANIA_S = 0.9
+TIMEOUT_BINANCE_S = 2.2
+LIMIT_ADRESU_S = 0.8
 # Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań. x-ratelimit-reset
 # jest w pełnych sekundach i przy remaining 1 bywa późniejszy niż następne
 # zapytanie co 2 s, więc start wpada w pełne okno. Zapas 1 s jest tylko na tej
@@ -293,26 +299,39 @@ def _adresy_hosta(host: str, port: int) -> list:
     return adresy
 
 
+_adres_lock = threading.Lock()
+_ostatni_adres: dict[str, tuple] = {}
+
+
 def _gniazdo_tls(host: str, port: int, timeout: float | None):
-    """OKX (www.okx.com) ogłasza AAAA przed A. Gdy IPv6 nie odpowiada, urllib
-    zużywa cały timeout na pierwszy adres i zgłasza URLError, zanim spróbuje
-    IPv4. Tu IPv4 idzie pierwsze, a certyfikat i nazwa hosta są nadal sprawdzane.
+    """OKX ogłasza AAAA przed A, więc IPv4 idzie pierwsze. Jeden martwy adres
+    dostaje co najwyżej LIMIT_ADRESU_S, a po udanym połączeniu reszta budżetu
+    zostaje na TLS i odczyt. Ostatni działający adres jest próbkowany pierwszy.
+    Certyfikat i nazwa hosta są nadal sprawdzane.
     """
     adresy = _adresy_hosta(host, port)
     if not adresy:
         raise URLError(f"brak adresu dla {host}")
+    with _adres_lock:
+        wybrany = _ostatni_adres.get(host)
+    if wybrany is not None:
+        adresy.sort(key=lambda item: 0 if item[4] == wybrany else 1)
     budzet = 10.0 if not timeout else float(timeout)
     koniec = time.monotonic() + budzet
     ostatni: Exception | None = None
     for af, socktype, proto, _canon, sa in adresy:
         pozostalo = koniec - time.monotonic()
-        if pozostalo <= 0:
+        if pozostalo <= 0.05:
             ostatni = TimeoutError(f"koniec czasu na {host}")
             break
         sock = socket.socket(af, socktype, proto)
         try:
-            sock.settimeout(pozostalo)
+            sock.settimeout(min(LIMIT_ADRESU_S, pozostalo))
             sock.connect(sa)
+            zostalo = koniec - time.monotonic()
+            sock.settimeout(zostalo if zostalo > 0.05 else 0.05)
+            with _adres_lock:
+                _ostatni_adres[host] = sa
             return sock
         except OSError as exc:
             ostatni = exc
@@ -438,6 +457,12 @@ def interwal_pobrania(nazwa: str) -> float:
     if nazwa == "Jupiter":
         return INTERWAL_JUPITER_S
     return INTERWAL_POBRANIA_S
+
+
+def timeout_pobrania(nazwa: str) -> float:
+    if nazwa == "Binance":
+        return TIMEOUT_BINANCE_S
+    return TIMEOUT_POBRANIA_S
 
 
 def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
@@ -683,7 +708,95 @@ def nowy_pomiar_swiezosci() -> dict:
         "najdluzsza_przyczyna": "",
         "otwarta_od": None,
         "otwarta_przyczyna": "",
+        "zrodla": {},
+        "przyczyny": {},
     }
+
+
+def klucz_przyczyny(nazwa: str, blad: str, wiek_ms, swieza: bool) -> str:
+    if swieza:
+        return ""
+    tekst = str(blad or "").strip()
+    if tekst.startswith("HTTP"):
+        czesci = tekst.split()
+        kod = czesci[1] if len(czesci) > 1 else tekst
+        return f"{nazwa}: HTTP {kod}"
+    if tekst.startswith("URLError"):
+        return f"{nazwa}: URLError"
+    if tekst.startswith("TimeoutError"):
+        return f"{nazwa}: TimeoutError"
+    if tekst:
+        return f"{nazwa}: {tekst.split(',')[0][:80]}"
+    if wiek_ms is None:
+        return f"{nazwa}: brak poprawnej ceny"
+    return f"{nazwa}: nieświeża"
+
+
+def _stany_zrodel(radar: dict) -> list[tuple[str, bool, str]]:
+    stany = [(
+        "Jupiter",
+        bool(radar.get("jupiter_swieza")),
+        klucz_przyczyny("Jupiter", radar.get("jupiter_blad") or "", radar.get("jupiter_wiek_ms"), bool(radar.get("jupiter_swieza"))),
+    )]
+    for wiersz in radar.get("zrodla") or []:
+        nazwa = str(wiersz.get("zrodlo") or "")
+        if not nazwa:
+            continue
+        swieza = bool(wiersz.get("swieza"))
+        stany.append((
+            nazwa,
+            swieza,
+            klucz_przyczyny(nazwa, wiersz.get("blad") or "", wiersz.get("wiek_ms"), swieza),
+        ))
+    return stany
+
+
+def _domknij_odcinek(rekord: dict, teraz: float) -> float:
+    start = rekord.get("otwarta_od")
+    if start is None:
+        return 0.0
+    czas = max(0.0, teraz - start)
+    rekord["zamkniete_czas_s"] = float(rekord.get("zamkniete_czas_s") or 0.0) + czas
+    rekord["otwarta_od"] = None
+    return czas
+
+
+def _otworz_przyczyne(pomiar: dict, klucz: str, teraz: float) -> None:
+    if not klucz:
+        return
+    przyczyny = pomiar.setdefault("przyczyny", {})
+    rekord = przyczyny.setdefault(klucz, {"przerwy": 0, "zamkniete_czas_s": 0.0, "otwarta_od": None})
+    if rekord["otwarta_od"] is None:
+        rekord["otwarta_od"] = teraz
+        rekord["przerwy"] += 1
+
+
+def _dopisz_zrodla(pomiar: dict, radar: dict, teraz: float) -> None:
+    """Czas źródła i przyczyny. Nie dodaje się do łącznego czasu niedostępności."""
+    zrodla = pomiar.setdefault("zrodla", {})
+    for nazwa, swieza, klucz in _stany_zrodel(radar):
+        rekord = zrodla.setdefault(nazwa, {
+            "przerwy": 0,
+            "zamkniete_czas_s": 0.0,
+            "otwarta_od": None,
+            "przyczyna": "",
+        })
+        if swieza:
+            if rekord["otwarta_od"] is not None:
+                _domknij_odcinek(pomiar["przyczyny"].get(rekord["przyczyna"], {}), teraz)
+                _domknij_odcinek(rekord, teraz)
+                rekord["przyczyna"] = ""
+            continue
+        if rekord["otwarta_od"] is None:
+            rekord["otwarta_od"] = teraz
+            rekord["przerwy"] += 1
+            rekord["przyczyna"] = klucz
+            _otworz_przyczyne(pomiar, klucz, teraz)
+            continue
+        if rekord["przyczyna"] != klucz:
+            _domknij_odcinek(pomiar["przyczyny"].get(rekord["przyczyna"], {}), teraz)
+            rekord["przyczyna"] = klucz
+            _otworz_przyczyne(pomiar, klucz, teraz)
 
 
 def _najdluzsza_przerwa(pomiar: dict, czas: float, przyczyna: str) -> None:
@@ -705,6 +818,7 @@ def dopisz_pomiar_swiezosci(pomiar: dict, radar: dict, teraz: float, czas_utc: s
             return
         pomiar["byl_komplet"] = True
         pomiar["koniec_startu"] = teraz
+    _dopisz_zrodla(pomiar, radar, teraz)
     if swieze:
         pomiar["oceny_swieze"] += 1
         luka = radar.get("luka")
@@ -726,6 +840,14 @@ def dopisz_pomiar_swiezosci(pomiar: dict, radar: dict, teraz: float, czas_utc: s
         pomiar["przerwy"] += 1
     pomiar["otwarta_przyczyna"] = powod
     _najdluzsza_przerwa(pomiar, teraz - pomiar["otwarta_od"], powod)
+
+
+def _czas_rekordu(rekord: dict, teraz: float | None) -> float:
+    czas = float(rekord.get("zamkniete_czas_s") or 0.0)
+    start = rekord.get("otwarta_od")
+    if start is not None and teraz is not None:
+        czas += max(0.0, teraz - start)
+    return czas
 
 
 def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
@@ -751,6 +873,23 @@ def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
     oceny = int(pomiar.get("oceny") or 0)
     swieze = int(pomiar.get("oceny_swieze") or 0)
     procent = None if oceny == 0 else round(100.0 * swieze / oceny, 1)
+    wedlug_zrodla = []
+    for nazwa in ("Jupiter", "Binance", "OKX", "Kraken"):
+        rekord = (pomiar.get("zrodla") or {}).get(nazwa) or {}
+        wedlug_zrodla.append({
+            "zrodlo": nazwa,
+            "przerwy": int(rekord.get("przerwy") or 0),
+            "czas_s": round(_czas_rekordu(rekord, teraz), 3),
+        })
+    wedlug_zrodla.sort(key=lambda item: (-item["czas_s"], item["zrodlo"]))
+    wedlug_przyczyny = []
+    for przyczyna, rekord in (pomiar.get("przyczyny") or {}).items():
+        wedlug_przyczyny.append({
+            "przyczyna": przyczyna,
+            "przerwy": int(rekord.get("przerwy") or 0),
+            "czas_s": round(_czas_rekordu(rekord, teraz), 3),
+        })
+    wedlug_przyczyny.sort(key=lambda item: (-item["czas_s"], item["przyczyna"]))
     return {
         "start_utc": pomiar.get("start_utc"),
         "prog_s": SWIEZOSC_S,
@@ -766,6 +905,8 @@ def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
         "oceny_jakosc": int(pomiar.get("oceny_jakosc") or 0),
         "oceny_bez_sygnalu": int(pomiar.get("oceny_bez_sygnalu") or 0),
         "oceny_sygnal": int(pomiar.get("oceny_sygnal") or 0),
+        "wedlug_zrodla": wedlug_zrodla,
+        "wedlug_przyczyny": wedlug_przyczyny,
     }
 
 
@@ -1781,7 +1922,7 @@ def _start_due(otwieracz) -> None:
                 _liczniki["jupiter_zapytania"] += 1
             due.append((nazwa, url, parser))
     for nazwa, url, parser in due:
-        future = _pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, 0.9)
+        future = _pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, timeout_pobrania(nazwa))
         future.add_done_callback(lambda item, name=nazwa: _po_pobraniu(name, item))
 
 
