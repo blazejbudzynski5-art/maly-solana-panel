@@ -270,7 +270,15 @@ class TestStanowisko(unittest.TestCase):
                 {"blad": "", "pozostalo": 0, "reset_za": 6},
                 0,
             ),
-            6,
+            7,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 1, "reset_za": 2.744},
+                0,
+            ),
+            3.744,
         )
         self.assertEqual(
             stanowisko.czekanie_po_odpowiedzi(
@@ -280,6 +288,8 @@ class TestStanowisko(unittest.TestCase):
             ),
             2,
         )
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
         naglowek = Message()
         naglowek["x-ratelimit-remaining"] = "0"
         naglowek["x-ratelimit-reset"] = str(time.time() + 3)

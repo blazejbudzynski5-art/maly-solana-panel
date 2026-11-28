@@ -391,7 +391,9 @@ function renderCeny(radar){
    ". Zapytania: " + (budzet.zapytania ?? 0) +
    ". Odpowiedzi 429: " + (budzet.odpowiedzi_429 ?? 0) +
    ". Kolejne ponowienie za " + za + kiedy +
-   ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") + ".";
+   ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") +
+   ". Przy ostatnim wolnym slocie czekanie obejmuje x-ratelimit-reset plus " +
+   (budzet.zapas_s ?? 1) + " s.";
  }
 }
 function renderMonety(rows){

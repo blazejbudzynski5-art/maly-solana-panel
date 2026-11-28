@@ -36,10 +36,12 @@ INTERWAL_S = 0.4
 # trwało około 600 ms, więc wychodziło około 1,5 zapytania/s. Porównanie zostaje
 # co 400 ms i nie czeka na sieć. Pobieranie HTTP ma własny takt.
 INTERWAL_POBRANIA_S = 1.0
-# Keyless GET /price/v3: 0,5 zapytania/s. Nagłówki z lite-api pokazują kubełek
-# 5 zapytań, a najstarszy slot zwalnia po około 10 s. Jupiter trzyma ten budżet.
-# Próg świeżości zostaje 2,5 s.
+# Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań. x-ratelimit-reset
+# jest w pełnych sekundach i przy remaining 1 bywa późniejszy niż następne
+# zapytanie co 2 s, więc start wpada w pełne okno. Zapas 1 s jest tylko na tej
+# granicy. Próg świeżości zostaje 2,5 s.
 INTERWAL_JUPITER_S = 2.0
+ZAPAS_OKNA_S = 1.0
 MAX_UDZIAL = 0.35
 MAX_POSLIZG = 0.015
 STOP_LOSS = -0.05
@@ -449,15 +451,15 @@ def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
     if str(wynik.get("blad") or "").startswith("HTTP 429"):
         delay = opoznienie_ponowienia(max(1, int(proba_429)), wynik.get("retry_after"))
         if reset_za is not None:
-            delay = max(delay, reset_za)
+            delay = max(delay, reset_za + ZAPAS_OKNA_S)
         return delay
     pozostalo = wynik.get("pozostalo")
     try:
         pozostalo = None if pozostalo is None else float(pozostalo)
     except (TypeError, ValueError):
         pozostalo = None
-    if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 0 and reset_za is not None:
-        return max(bazowe, reset_za)
+    if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 1 and reset_za is not None:
+        return max(bazowe, reset_za + ZAPAS_OKNA_S)
     return bazowe
 
 
@@ -1923,6 +1925,7 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
         "endpoint": "https://lite-api.jup.ag/price/v3",
         "budzet_na_s": 0.5,
         "okno": "5 zapytań na około 10 s",
+        "zapas_s": ZAPAS_OKNA_S,
         "interwal_s": INTERWAL_JUPITER_S,
         "zapytania": _liczniki.get("jupiter_zapytania", 0),
         "odpowiedzi_429": _liczniki.get("jupiter_429", 0),
