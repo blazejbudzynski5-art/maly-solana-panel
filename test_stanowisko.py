@@ -403,9 +403,13 @@ class TestStanowisko(unittest.TestCase):
 
     def test_porownanie_nie_wysyla_http(self):
         przed = stanowisko._liczniki["pobrania"]
+        przed_jup = stanowisko._liczniki["jupiter_zapytania"]
+        przed_oceny = stanowisko._pomiar["oceny"]
         stanowisko._cykl_cen()
         self.assertGreaterEqual(stanowisko._liczniki["porownania"], 1)
         self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        self.assertEqual(stanowisko._liczniki["jupiter_zapytania"], przed_jup)
+        self.assertEqual(stanowisko._pomiar["oceny"], przed_oceny + 1)
 
     def test_okx_rozwiązuje_najpierw_ipv4(self):
         wywolania = []
@@ -703,6 +707,103 @@ class TestStanowisko(unittest.TestCase):
         self.assertEqual(wiersz["wyslano_on_chain"], "nie")
         self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
         self.assertNotIn("WYPLATA", [wiersz["akcja"]])
+
+    def _ceny_wieku(self, teraz, wiek, blad="", jup=100.0, cex=(100.0, 100.0, 100.0)):
+        ceny = {}
+        for nazwa, cena in (
+            ("Jupiter", jup),
+            ("Binance", cex[0]),
+            ("OKX", cex[1]),
+            ("Kraken", cex[2]),
+        ):
+            ceny[nazwa] = {
+                "cena": None if wiek is None else cena,
+                "pobrano": None if wiek is None else teraz - wiek,
+                "blad": blad if nazwa == "OKX" else "",
+                "nieudane": bool(blad) and nazwa == "OKX",
+                "host": nazwa.lower(),
+            }
+        return ceny
+
+    def test_pomiar_progu_i_powrotu_swiezych_danych(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        start = "2026-11-28T04:35:00+00:00"
+
+        def krok(teraz, wiek, jup=100.0, cex=(100.0, 100.0, 100.0), blad=""):
+            radar = ocen_radar(self._ceny_wieku(teraz, wiek, blad, jup, cex), teraz=teraz)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, start)
+            return radar
+
+        radar = krok(0.0, None)
+        self.assertFalse(radar["swieze"])
+        krok(0.4, None)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 0.4)
+        self.assertEqual(widok["start_utc"], start)
+        self.assertEqual(widok["oceny_start"], 2)
+        self.assertEqual(widok["przerwy"], 0)
+        self.assertEqual(widok["oceny_jakosc"], 0)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 0)
+        self.assertAlmostEqual(widok["czas_startu_s"], 0.4)
+
+        radar = krok(0.8, 0.1)
+        self.assertTrue(radar["swieze"])
+        self.assertLess(abs(radar["luka"]), stanowisko.PROG_LUKI)
+        krok(1.2, 0.1, jup=100.0, cex=(102.0, 102.0, 102.0))
+        radar = krok(1.6, SWIEZOSC_S)
+        self.assertTrue(radar["swieze"])
+        self.assertEqual(pomiar["przerwy"], 0)
+
+        radar = krok(2.0, SWIEZOSC_S + 0.001)
+        self.assertFalse(radar["swieze"])
+        self.assertIn("nieświeża", radar["powod_wstrzymania"])
+        krok(2.4, SWIEZOSC_S + 0.6)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.4)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertEqual(widok["oceny_jakosc"], 2)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 2)
+        self.assertEqual(widok["oceny_sygnal"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.4)
+        self.assertIn("nieświeża", widok["najdluzsza_przyczyna"])
+
+        radar = krok(2.8, 0.1)
+        self.assertTrue(radar["swieze"])
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.8)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.8)
+        self.assertAlmostEqual(widok["najdluzsza_s"], 0.8)
+        self.assertIn("nieświeża", widok["najdluzsza_przyczyna"])
+        self.assertEqual(widok["oceny_start"], 2)
+        self.assertEqual(widok["oceny"], widok["oceny_start"] + widok["oceny_swieze"] + widok["oceny_jakosc"])
+        self.assertEqual(widok["oceny_swieze"], widok["oceny_bez_sygnalu"] + widok["oceny_sygnal"])
+        self.assertEqual(widok["procent_swieze"], round(100.0 * widok["oceny_swieze"] / widok["oceny"], 1))
+
+    def test_pomiar_oddziela_start_jakosc_i_brak_sygnalu(self):
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        przed = stanowisko._liczniki["pobrania"]
+
+        def krok(teraz, wiek, blad=""):
+            radar = ocen_radar(self._ceny_wieku(teraz, wiek, blad), teraz=teraz)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, "2026-11-28T04:36:00+00:00")
+            return radar
+
+        krok(10.0, None)
+        krok(10.4, 0.1)
+        krok(10.8, 0.1)
+        radar = krok(11.2, 0.2, blad="HTTP 429")
+        self.assertIn("HTTP 429", radar["powod_wstrzymania"])
+        krok(11.6, 0.1)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 11.6)
+        self.assertEqual(widok["oceny_start"], 1)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 3)
+        self.assertEqual(widok["oceny_sygnal"], 0)
+        self.assertEqual(widok["oceny_jakosc"], 1)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.4)
+        self.assertIn("HTTP 429", widok["najdluzsza_przyczyna"])
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
 
 
 if __name__ == "__main__":

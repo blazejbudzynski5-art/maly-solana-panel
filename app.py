@@ -193,6 +193,7 @@ footer{margin:30px 0;color:#94a3b8}
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
+<p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
 <h2>Ocena monet</h2>
 <p class="muted" id="ocena-czas">Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.</p>
 <div class="scroll"><table>
@@ -396,6 +397,29 @@ function renderCeny(radar){
    (budzet.zapas_s ?? 1) + " s.";
  }
 }
+function renderPomiar(pomiar){
+ const linia = document.getElementById("pomiar-swiezosci");
+ if(!linia) return;
+ if(!pomiar || !pomiar.start_utc){
+  linia.textContent = "Pomiar świeżości zacznie się przy pierwszym porównaniu cen.";
+  return;
+ }
+ const procent = pomiar.procent_swieze == null ? "brak" : plNum(pomiar.procent_swieze, 1) + "%";
+ const najdluzsza = pomiar.przerwy
+  ? plNum(pomiar.najdluzsza_s, 1) + " s"
+    + (pomiar.najdluzsza_przyczyna ? " — " + pomiar.najdluzsza_przyczyna : "")
+  : "brak";
+ linia.textContent =
+  "Pomiar świeżości od " + pomiar.start_utc + " UTC. Próg " + plNum(pomiar.prog_s, 1) + " s. " +
+  "Wszystkie cztery ceny świeże w " + procent + " ocen (" +
+  (pomiar.oceny_swieze ?? 0) + " z " + (pomiar.oceny ?? 0) + "). " +
+  "Przerwy przez błędne lub nieświeże dane: " + (pomiar.przerwy ?? 0) +
+  ", łącznie " + plNum(pomiar.przerwy_czas_s, 1) + " s. " +
+  "Najdłuższa: " + najdluzsza + ". " +
+  "Brak danych na starcie: " + (pomiar.oceny_start ?? 0) + " ocen, " +
+  plNum(pomiar.czas_startu_s, 1) + " s. " +
+  "Brak sygnału strategii przy świeżych cenach: " + (pomiar.oceny_bez_sygnalu ?? 0) + " ocen.";
+}
 function renderMonety(rows){
  const body = document.getElementById("monety");
  body.replaceChildren();
@@ -470,6 +494,7 @@ async function refreshDesk(){
   const data = await response.json();
   renderAgenci(data.agenci);
   renderCeny(data.radar || {});
+  renderPomiar(data.pomiar_swiezosci);
   renderMonety(data.monety);
   renderDziennik(data.dziennik);
   const limity = data.limity || {};

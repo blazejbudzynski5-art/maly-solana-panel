@@ -665,6 +665,113 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
     }
 
 
+def nowy_pomiar_swiezosci() -> dict:
+    return {
+        "start_mono": None,
+        "start_utc": None,
+        "koniec_startu": None,
+        "byl_komplet": False,
+        "oceny": 0,
+        "oceny_swieze": 0,
+        "oceny_start": 0,
+        "oceny_jakosc": 0,
+        "oceny_bez_sygnalu": 0,
+        "oceny_sygnal": 0,
+        "przerwy": 0,
+        "zamkniete_czas_s": 0.0,
+        "najdluzsza_s": 0.0,
+        "najdluzsza_przyczyna": "",
+        "otwarta_od": None,
+        "otwarta_przyczyna": "",
+    }
+
+
+def _najdluzsza_przerwa(pomiar: dict, czas: float, przyczyna: str) -> None:
+    if czas > pomiar["najdluzsza_s"] or not pomiar["najdluzsza_przyczyna"]:
+        pomiar["najdluzsza_s"] = czas
+        pomiar["najdluzsza_przyczyna"] = przyczyna
+
+
+def dopisz_pomiar_swiezosci(pomiar: dict, radar: dict, teraz: float, czas_utc: str) -> None:
+    """Jedna ocena pętli 400 ms. Nie wysyła zapytań HTTP."""
+    if pomiar["start_mono"] is None:
+        pomiar["start_mono"] = teraz
+        pomiar["start_utc"] = czas_utc
+    pomiar["oceny"] += 1
+    swieze = bool(radar.get("swieze")) and radar.get("luka") is not None
+    if not pomiar["byl_komplet"]:
+        if not swieze:
+            pomiar["oceny_start"] += 1
+            return
+        pomiar["byl_komplet"] = True
+        pomiar["koniec_startu"] = teraz
+    if swieze:
+        pomiar["oceny_swieze"] += 1
+        luka = radar.get("luka")
+        if luka is not None and abs(luka) >= PROG_LUKI:
+            pomiar["oceny_sygnal"] += 1
+        else:
+            pomiar["oceny_bez_sygnalu"] += 1
+        if pomiar["otwarta_od"] is not None:
+            czas = teraz - pomiar["otwarta_od"]
+            pomiar["zamkniete_czas_s"] += czas
+            _najdluzsza_przerwa(pomiar, czas, pomiar["otwarta_przyczyna"])
+            pomiar["otwarta_od"] = None
+            pomiar["otwarta_przyczyna"] = ""
+        return
+    pomiar["oceny_jakosc"] += 1
+    powod = radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
+    if pomiar["otwarta_od"] is None:
+        pomiar["otwarta_od"] = teraz
+        pomiar["przerwy"] += 1
+    pomiar["otwarta_przyczyna"] = powod
+    _najdluzsza_przerwa(pomiar, teraz - pomiar["otwarta_od"], powod)
+
+
+def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
+    otwarta = 0.0
+    if pomiar.get("otwarta_od") is not None and teraz is not None:
+        otwarta = max(0.0, teraz - pomiar["otwarta_od"])
+    lacznie = float(pomiar.get("zamkniete_czas_s") or 0.0) + otwarta
+    najdluzsza = float(pomiar.get("najdluzsza_s") or 0.0)
+    przyczyna = pomiar.get("najdluzsza_przyczyna") or ""
+    if otwarta > najdluzsza:
+        najdluzsza = otwarta
+        przyczyna = pomiar.get("otwarta_przyczyna") or ""
+    start_mono = pomiar.get("start_mono")
+    koniec = pomiar.get("koniec_startu")
+    if start_mono is None:
+        czas_startu = 0.0
+    elif koniec is not None:
+        czas_startu = koniec - start_mono
+    elif teraz is not None and not pomiar.get("byl_komplet"):
+        czas_startu = max(0.0, teraz - start_mono)
+    else:
+        czas_startu = 0.0
+    oceny = int(pomiar.get("oceny") or 0)
+    swieze = int(pomiar.get("oceny_swieze") or 0)
+    procent = None if oceny == 0 else round(100.0 * swieze / oceny, 1)
+    return {
+        "start_utc": pomiar.get("start_utc"),
+        "prog_s": SWIEZOSC_S,
+        "oceny": oceny,
+        "oceny_swieze": swieze,
+        "procent_swieze": procent,
+        "przerwy": int(pomiar.get("przerwy") or 0),
+        "przerwy_czas_s": round(lacznie, 3),
+        "najdluzsza_s": round(najdluzsza, 3),
+        "najdluzsza_przyczyna": przyczyna,
+        "oceny_start": int(pomiar.get("oceny_start") or 0),
+        "czas_startu_s": round(czas_startu, 3),
+        "oceny_jakosc": int(pomiar.get("oceny_jakosc") or 0),
+        "oceny_bez_sygnalu": int(pomiar.get("oceny_bez_sygnalu") or 0),
+        "oceny_sygnal": int(pomiar.get("oceny_sygnal") or 0),
+    }
+
+
+_pomiar = nowy_pomiar_swiezosci()
+
+
 def luka_pul(pary: list[dict]) -> float | None:
     ceny = [
         p["price_usd"]
@@ -1715,6 +1822,12 @@ def _cykl_cen() -> dict | None:
         t0 = time.monotonic()
         _liczniki["porownania"] += 1
         radar = ocen_radar(_cache, teraz=t0)
+        dopisz_pomiar_swiezosci(
+            _pomiar,
+            radar,
+            t0,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
         _state["radar"] = radar
         _state["cykl"] += 1
         _state["werdykt"] = _przelicz_werdykt(radar)
@@ -1956,6 +2069,7 @@ def snapshot() -> dict:
         radar["jupiter_budzet"] = budzet_jupiter()
         ostatnia_ocena = _state.get("ostatnia_ocena")
         blad_oceny = _state.get("blad_oceny") or ""
+        pomiar = widok_pomiaru_swiezosci(_pomiar, time.monotonic())
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
@@ -1981,6 +2095,7 @@ def snapshot() -> dict:
         "dziennik": dziennik,
         "ostatnia_ocena": ostatnia_ocena,
         "blad_oceny": blad_oceny,
+        "pomiar_swiezosci": pomiar,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
