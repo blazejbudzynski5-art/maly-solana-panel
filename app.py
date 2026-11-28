@@ -184,7 +184,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -192,6 +192,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="scroll"><table>
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
+<p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <h2>Ocena monet</h2>
 <p class="muted" id="ocena-czas">Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.</p>
 <div class="scroll"><table>
@@ -379,6 +380,19 @@ function renderCeny(radar){
   cell(tr, stan);
   body.appendChild(tr);
  }
+ const budzet = radar.jupiter_budzet || {};
+ const linia = document.getElementById("jupiter-budzet");
+ if(linia){
+  const za = budzet.ponowienie_za_s == null ? "brak" : budzet.ponowienie_za_s + " s";
+  const kiedy = budzet.ponowienie_utc ? " (" + budzet.ponowienie_utc + " UTC)" : "";
+  linia.textContent =
+   "Jupiter " + (budzet.endpoint || "https://lite-api.jup.ag/price/v3") +
+   " · budżet " + (budzet.budzet_na_s ?? 0.5) + "/s, " + (budzet.okno || "5 zapytań na około 10 s") +
+   ". Zapytania: " + (budzet.zapytania ?? 0) +
+   ". Odpowiedzi 429: " + (budzet.odpowiedzi_429 ?? 0) +
+   ". Kolejne ponowienie za " + za + kiedy +
+   ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") + ".";
+ }
 }
 function renderMonety(rows){
  const body = document.getElementById("monety");
@@ -462,7 +476,8 @@ async function refreshDesk(){
    (data.werdykt || "brak werdyktu") +
    " | cykl " + (data.cykl ?? 0) +
    " | porównanie " + (data.interwal_ms ?? 400) + " ms" +
-   " | HTTP " + (data.pobranie_co_ms ?? "brak") + " ms" +
+   " | giełdy " + (data.pobranie_co_ms ?? "brak") + " ms" +
+   " | Jupiter " + (data.jupiter_co_ms ?? "brak") + " ms" +
    " | takt " + (data.cykl_ms ?? "brak") + " ms" +
    " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
    " | wypłaty " + (limity.wyplaty || "ZAKAZANE");

@@ -101,6 +101,8 @@ class TestStanowisko(unittest.TestCase):
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
         self.assertEqual(MAX_UDZIAL, 0.35)
         self.assertEqual(MAX_POSLIZG, 0.015)
         self.assertEqual(STOP_LOSS, -0.05)
@@ -242,6 +244,71 @@ class TestStanowisko(unittest.TestCase):
         self.assertTrue(wynik["nieudane"])
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
         self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+
+    def test_jupiter_czeka_na_reset_i_nie_podnosi_swiezosci(self):
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "HTTP 429", "retry_after": 5, "reset_za": 1},
+                1,
+            ),
+            5,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "HTTP 429", "retry_after": None, "reset_za": 1.2},
+                3,
+            ),
+            4,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 0, "reset_za": 6},
+                0,
+            ),
+            6,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 3, "reset_za": 9},
+                0,
+            ),
+            2,
+        )
+        naglowek = Message()
+        naglowek["x-ratelimit-remaining"] = "0"
+        naglowek["x-ratelimit-reset"] = str(time.time() + 3)
+
+        def otwieracz(url, timeout=1):
+            raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "Jupiter",
+            "https://lite-api.jup.ag/price/v3?ids=sol",
+            "parsuj_jupiter",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["retry_after"])
+        self.assertEqual(wynik["pozostalo"], 0.0)
+        self.assertGreater(wynik["reset_za"], 1)
+        self.assertLess(wynik["reset_za"], 4)
+        stanowisko._liczniki["jupiter_zapytania"] = 7
+        stanowisko._liczniki["jupiter_429"] = 2
+        stanowisko._ostatnie_udane["Jupiter"] = "2026-11-28T01:00:00+00:00"
+        stanowisko._nastepne["Jupiter"] = time.monotonic() + 1.6
+        budzet = stanowisko.budzet_jupiter()
+        self.assertEqual(budzet["endpoint"], "https://lite-api.jup.ag/price/v3")
+        self.assertEqual(budzet["zapytania"], 7)
+        self.assertEqual(budzet["odpowiedzi_429"], 2)
+        self.assertEqual(budzet["ostatnie_udane_utc"], "2026-11-28T01:00:00+00:00")
+        self.assertGreater(budzet["ponowienie_za_s"], 0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
         self.assertEqual(
             stanowisko.zrodla_do_pobrania(10.0, {"Jupiter": 15.0}, set()),
             ["Binance", "OKX", "Kraken"],

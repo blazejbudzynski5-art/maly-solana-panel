@@ -21,7 +21,7 @@ import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from statistics import median
@@ -36,6 +36,10 @@ INTERWAL_S = 0.4
 # trwało około 600 ms, więc wychodziło około 1,5 zapytania/s. Porównanie zostaje
 # co 400 ms i nie czeka na sieć. Pobieranie HTTP ma własny takt.
 INTERWAL_POBRANIA_S = 1.0
+# Keyless GET /price/v3: 0,5 zapytania/s. Nagłówki z lite-api pokazują kubełek
+# 5 zapytań, a najstarszy slot zwalnia po około 10 s. Jupiter trzyma ten budżet.
+# Próg świeżości zostaje 2,5 s.
+INTERWAL_JUPITER_S = 2.0
 MAX_UDZIAL = 0.35
 MAX_POSLIZG = 0.015
 STOP_LOSS = -0.05
@@ -113,7 +117,8 @@ _nastepne: dict[str, float] = {}
 _udane_url: dict[str, str] = {}
 _serie_429: dict[str, int] = {}
 _cache: dict[str, dict] = {}
-_liczniki = {"porownania": 0, "pobrania": 0}
+_liczniki = {"porownania": 0, "pobrania": 0, "jupiter_zapytania": 0, "jupiter_429": 0}
+_ostatnie_udane: dict[str, str] = {}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
 _cooldown: dict[tuple[str, str], float] = {}
@@ -335,17 +340,33 @@ def _otwieracz_http():
     return _otwieracz_tls
 
 
-def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
+class OdpowiedzHTTP:
+    def __init__(self, dane, naglowki):
+        self.dane = dane
+        self.naglowki = naglowki
+
+
+def _zadanie(url: str, data: bytes | None) -> Request:
     headers = {
         "User-Agent": "MalyPanel/1.0",
         "Accept": "application/json",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
-    request = Request(url, data=data, headers=headers)
-    with _otwieracz_http().open(request, timeout=timeout) as response:
+    return Request(url, data=data, headers=headers)
+
+
+def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
+    with _otwieracz_http().open(_zadanie(url, data), timeout=timeout) as response:
         raw = response.read(2_000_000)
     return json.loads(raw.decode("utf-8"))
+
+
+def pobierz_z_naglowkami(url: str, data: bytes | None = None, timeout: float = 5.0):
+    with _otwieracz_http().open(_zadanie(url, data), timeout=timeout) as response:
+        raw = response.read(2_000_000)
+        naglowki = response.headers
+    return OdpowiedzHTTP(json.loads(raw.decode("utf-8")), naglowki)
 
 
 def _blad_pobrania(error: Exception) -> str:
@@ -380,6 +401,64 @@ def retry_after_z_naglowka(naglowki) -> float | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
+
+
+def _naglowek(naglowki, nazwa: str) -> str | None:
+    if naglowki is None or not hasattr(naglowki, "get"):
+        return None
+    raw = naglowki.get(nazwa)
+    if raw is None or str(raw).strip() == "":
+        return None
+    return str(raw).strip()
+
+
+def reset_za_z_naglowka(naglowki) -> float | None:
+    raw = _naglowek(naglowki, "x-ratelimit-reset")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw) - time.time())
+    except ValueError:
+        return None
+
+
+def pozostalo_z_naglowka(naglowki) -> float | None:
+    raw = _naglowek(naglowki, "x-ratelimit-remaining")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def interwal_pobrania(nazwa: str) -> float:
+    if nazwa == "Jupiter":
+        return INTERWAL_JUPITER_S
+    return INTERWAL_POBRANIA_S
+
+
+def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
+    """Kolejna próba. Przy 429 zostaje Retry-After i narastające opóźnienie."""
+    bazowe = interwal_pobrania(nazwa)
+    reset_za = wynik.get("reset_za")
+    try:
+        reset_za = None if reset_za is None else max(0.0, float(reset_za))
+    except (TypeError, ValueError):
+        reset_za = None
+    if str(wynik.get("blad") or "").startswith("HTTP 429"):
+        delay = opoznienie_ponowienia(max(1, int(proba_429)), wynik.get("retry_after"))
+        if reset_za is not None:
+            delay = max(delay, reset_za)
+        return delay
+    pozostalo = wynik.get("pozostalo")
+    try:
+        pozostalo = None if pozostalo is None else float(pozostalo)
+    except (TypeError, ValueError):
+        pozostalo = None
+    if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 0 and reset_za is not None:
+        return max(bazowe, reset_za)
+    return bazowe
 
 
 def opoznienie_ponowienia(proba: int, retry_after: float | None = None) -> float:
@@ -438,10 +517,16 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
     urls = _kolejnosc_url(nazwa, url_lub_lista)
     blad = "brak odpowiedzi"
     retry_after = None
+    reset_za = None
+    pozostalo = None
     for url in urls:
         try:
-            dane = otwieracz(url, timeout=timeout)
-            cena = parser(dane)
+            surowe = otwieracz(url, timeout=timeout)
+            naglowki = None
+            if isinstance(surowe, OdpowiedzHTTP):
+                naglowki = surowe.naglowki
+                surowe = surowe.dane
+            cena = parser(surowe)
             if cena <= 0:
                 raise ValueError("cena <= 0")
             _udane_url[nazwa] = url
@@ -454,14 +539,21 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
                 "pobrano": time.monotonic(),
                 "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "retry_after": None,
+                "reset_za": reset_za_z_naglowka(naglowki),
+                "pozostalo": pozostalo_z_naglowka(naglowki),
             }
         except HTTPError as error:
+            naglowki = getattr(error, "headers", None)
             blad = f"HTTP {error.code}"
-            retry_after = retry_after_z_naglowka(getattr(error, "headers", None)) if error.code == 429 else None
+            retry_after = retry_after_z_naglowka(naglowki) if error.code == 429 else None
+            reset_za = reset_za_z_naglowka(naglowki)
+            pozostalo = pozostalo_z_naglowka(naglowki)
             continue
         except Exception as error:
             blad = _blad_pobrania(error)
             retry_after = None
+            reset_za = None
+            pozostalo = None
             continue
     return {
         "zrodlo": nazwa,
@@ -472,6 +564,8 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
         "pobrano": None,
         "czas_utc": None,
         "retry_after": retry_after,
+        "reset_za": reset_za,
+        "pozostalo": pozostalo,
     }
 
 
@@ -1572,8 +1666,10 @@ def _start_due(otwieracz) -> None:
             url = next(item[1] for item in SPECYFIKACJE if item[0] == nazwa)
             parser = next(item[2] for item in SPECYFIKACJE if item[0] == nazwa)
             _inflight.add(nazwa)
-            _nastepne[nazwa] = now + INTERWAL_POBRANIA_S
+            _nastepne[nazwa] = now + interwal_pobrania(nazwa)
             _liczniki["pobrania"] += 1
+            if nazwa == "Jupiter":
+                _liczniki["jupiter_zapytania"] += 1
             due.append((nazwa, url, parser))
     for nazwa, url, parser in due:
         future = _pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, 0.9)
@@ -1598,10 +1694,16 @@ def _po_pobraniu(nazwa: str, future) -> None:
         blad = str(wynik.get("blad") or "")
         if wynik.get("cena") is not None and not blad:
             _serie_429[nazwa] = 0
+            _ostatnie_udane[nazwa] = wynik.get("czas_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+            przesuniecie = czekanie_po_odpowiedzi(nazwa, wynik, 0)
+            if przesuniecie > interwal_pobrania(nazwa):
+                _nastepne[nazwa] = time.monotonic() + przesuniecie
         elif blad.startswith("HTTP 429"):
             proba = _serie_429.get(nazwa, 0) + 1
             _serie_429[nazwa] = proba
-            _nastepne[nazwa] = time.monotonic() + opoznienie_ponowienia(proba, wynik.get("retry_after"))
+            if nazwa == "Jupiter":
+                _liczniki["jupiter_429"] += 1
+            _nastepne[nazwa] = time.monotonic() + czekanie_po_odpowiedzi(nazwa, wynik, proba)
         _cache[nazwa] = scal_kwotowanie(_cache.get(nazwa), wynik)
 
 
@@ -1781,7 +1883,7 @@ def start(otwieracz=None, oceny: bool = True) -> None:
         )
         http = threading.Thread(
             target=_petla_pobrania,
-            args=(otwieracz or pobierz_json,),
+            args=(otwieracz or pobierz_z_naglowkami,),
             name="stanowisko-http",
             daemon=True,
         )
@@ -1810,6 +1912,26 @@ def stop() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+def budzet_jupiter(teraz_mono: float | None = None) -> dict:
+    teraz_mono = time.monotonic() if teraz_mono is None else teraz_mono
+    nastepne = _nastepne.get("Jupiter")
+    za = None if nastepne is None else round(max(0.0, nastepne - teraz_mono), 1)
+    ponowienie_utc = None
+    if za is not None:
+        ponowienie_utc = (datetime.now(timezone.utc) + timedelta(seconds=za)).isoformat(timespec="seconds")
+    return {
+        "endpoint": "https://lite-api.jup.ag/price/v3",
+        "budzet_na_s": 0.5,
+        "okno": "5 zapytań na około 10 s",
+        "interwal_s": INTERWAL_JUPITER_S,
+        "zapytania": _liczniki.get("jupiter_zapytania", 0),
+        "odpowiedzi_429": _liczniki.get("jupiter_429", 0),
+        "ponowienie_za_s": za,
+        "ponowienie_utc": ponowienie_utc,
+        "ostatnie_udane_utc": _ostatnie_udane.get("Jupiter"),
+    }
+
+
 def snapshot() -> dict:
     _laduj_dziennik()
     with _lock:
@@ -1827,12 +1949,15 @@ def snapshot() -> dict:
         werdykt = _state.get("werdykt") or ""
         porownania = _liczniki["porownania"]
         pobrania = _liczniki["pobrania"]
+        radar = dict(radar)
+        radar["jupiter_budzet"] = budzet_jupiter()
         ostatnia_ocena = _state.get("ostatnia_ocena")
         blad_oceny = _state.get("blad_oceny") or ""
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
         "pobranie_co_ms": int(INTERWAL_POBRANIA_S * 1000),
+        "jupiter_co_ms": int(INTERWAL_JUPITER_S * 1000),
         "porownania": porownania,
         "pobrania": pobrania,
         "kapital_usd": kapital,
