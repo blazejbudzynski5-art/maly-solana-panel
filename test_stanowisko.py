@@ -1,9 +1,13 @@
 import csv
 import os
+import socket
+import ssl
 import tempfile
 import time
 import unittest
+from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import stanowisko
 from stanowisko import (
@@ -12,7 +16,10 @@ from stanowisko import (
     MAX_UDZIAL,
     SOL_MINT,
     STOP_LOSS,
+    SWIEZOSC_S,
     ZAKAZANE_AKCJE,
+    opoznienie_ponowienia,
+    retry_after_z_naglowka,
     scal_kwotowanie,
     decyzja_luki,
     decyzja_monety,
@@ -187,7 +194,7 @@ class TestStanowisko(unittest.TestCase):
             71.93,
         )
 
-    def test_chwilowy_blad_zostawia_swieza_cene(self):
+    def test_blad_nie_odswieza_znacznika_czasu(self):
         teraz = 1000.0
         poprzednia = {
             "zrodlo": "Jupiter",
@@ -199,19 +206,150 @@ class TestStanowisko(unittest.TestCase):
         }
         utrzymana = scal_kwotowanie(
             poprzednia,
-            {"cena": None, "blad": "HTTP 429", "pobrano": teraz},
+            {"cena": None, "blad": "HTTP 429", "pobrano": teraz, "nieudane": True},
             teraz,
         )
         self.assertEqual(utrzymana["cena"], 71.8)
-        self.assertEqual(utrzymana["blad"], "")
-        self.assertFalse(utrzymana["nieudane"])
-        przedawniona = scal_kwotowanie(
-            {**poprzednia, "pobrano": teraz - 3},
-            {"cena": None, "blad": "HTTP 429", "pobrano": teraz},
+        self.assertEqual(utrzymana["pobrano"], teraz - 0.4)
+        self.assertEqual(utrzymana["blad"], "HTTP 429")
+        self.assertTrue(utrzymana["nieudane"])
+
+    def test_jupiter_429_respektuje_retry_after_i_narasta(self):
+        naglowek = Message()
+        naglowek["Retry-After"] = "5"
+        self.assertEqual(retry_after_z_naglowka(naglowek), 5.0)
+        self.assertEqual(opoznienie_ponowienia(1, None), 1.0)
+        self.assertEqual(opoznienie_ponowienia(2, None), 2.0)
+        self.assertEqual(opoznienie_ponowienia(3, None), 4.0)
+        self.assertEqual(opoznienie_ponowienia(1, 5), 5.0)
+        self.assertEqual(opoznienie_ponowienia(4, 5), 8.0)
+        self.assertEqual(opoznienie_ponowienia(10, 1), 60.0)
+
+        def otwieracz(url, timeout=1):
+            raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "Jupiter",
+            "https://lite-api.jup.ag/price/v3?ids=sol",
+            "parsuj_jupiter",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["cena"])
+        self.assertIsNone(wynik["pobrano"])
+        self.assertEqual(wynik["blad"], "HTTP 429")
+        self.assertEqual(wynik["retry_after"], 5.0)
+        self.assertTrue(wynik["nieudane"])
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(
+            stanowisko.zrodla_do_pobrania(10.0, {"Jupiter": 15.0}, set()),
+            ["Binance", "OKX", "Kraken"],
+        )
+
+    def test_urlerror_polaczenia_nie_wchodzi_do_sygnalu(self):
+        def otwieracz(url, timeout=1):
+            raise URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "OKX",
+            "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT",
+            "parsuj_okx",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["pobrano"])
+        self.assertIn("URLError", wynik["blad"])
+        self.assertIn("Connection reset", wynik["blad"])
+        teraz = 2000.0
+        scalona = scal_kwotowanie(
+            {
+                "zrodlo": "OKX",
+                "cena": 70.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": teraz - 0.5,
+                "host": "www.okx.com",
+            },
+            wynik,
             teraz,
         )
-        self.assertTrue(przedawniona["nieudane"])
-        self.assertEqual(przedawniona["blad"], "HTTP 429")
+        self.assertEqual(scalona["pobrano"], teraz - 0.5)
+        self.assertEqual(scalona["cena"], 70.0)
+        ceny = {
+            "Jupiter": {"cena": 100.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+            "Binance": {"cena": 102.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+            "OKX": scalona,
+            "Kraken": {"cena": 102.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+        }
+        radar = ocen_radar(ceny, teraz=teraz)
+        self.assertFalse(radar["swieze"])
+        self.assertIsNone(radar["luka"])
+        self.assertIsNone(radar["mediana_cex"])
+        self.assertIn("Connection reset", radar["powod_wstrzymania"])
+        self.assertIn("500 ms", radar["powod_wstrzymania"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000, teraz=teraz))
+        tekst = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("CERT_NONE", tekst)
+        self.assertNotIn("check_hostname = False", tekst)
+        kontekst = stanowisko._kontekst_tls()
+        self.assertEqual(kontekst.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(kontekst.check_hostname)
+
+    def test_starzenie_ceny_wstrzymuje_sygnal(self):
+        teraz = 5000.0
+        wiek = SWIEZOSC_S + 0.6
+        ceny = {}
+        for nazwa, cena in (
+            ("Jupiter", 100.0),
+            ("Binance", 101.0),
+            ("OKX", 1.0),
+            ("Kraken", 103.0),
+        ):
+            ceny[nazwa] = {
+                "cena": cena,
+                "pobrano": teraz - wiek,
+                "blad": "",
+                "nieudane": False,
+                "host": nazwa.lower(),
+            }
+        radar = ocen_radar(ceny, teraz=teraz)
+        self.assertFalse(radar["swieze"])
+        self.assertIsNone(radar["luka"])
+        self.assertIsNone(radar["mediana_cex"])
+        self.assertIn("OKX: nieświeża", radar["powod_wstrzymania"])
+        self.assertIn(str(round(wiek * 1000)), radar["powod_wstrzymania"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000, teraz=teraz))
+        werdykt = stanowisko._przelicz_werdykt(radar)
+        self.assertIn("wstrzymuje sygnał", werdykt)
+        self.assertIn("nieświeża", werdykt)
+
+    def test_porownanie_nie_wysyla_http(self):
+        przed = stanowisko._liczniki["pobrania"]
+        stanowisko._cykl_cen()
+        self.assertGreaterEqual(stanowisko._liczniki["porownania"], 1)
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+
+    def test_okx_rozwiązuje_najpierw_ipv4(self):
+        wywolania = []
+        oryginal = socket.getaddrinfo
+
+        def fake(host, port, family=0, socktype=0, proto=0, flags=0):
+            wywolania.append(family)
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.2.3.4", port))]
+            if family == socket.AF_INET6:
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        socket.getaddrinfo = fake
+        try:
+            adresy = stanowisko._adresy_hosta("www.okx.com", 443)
+        finally:
+            socket.getaddrinfo = oryginal
+        self.assertEqual(wywolania[0], socket.AF_INET)
+        self.assertEqual(adresy[0][0], socket.AF_INET)
+        self.assertEqual(adresy[-1][0], socket.AF_INET6)
 
     def test_radar_liczy_luke_wobec_mediany(self):
         radar = _radar(100.0, (101.0, 102.0, 103.0))
@@ -460,6 +598,9 @@ class TestStanowisko(unittest.TestCase):
             "przeplyw_opis": "test",
         }]
         stanowisko._cache.clear()
+        stanowisko._nastepne.clear()
+        stanowisko._inflight.clear()
+        stanowisko._serie_429.clear()
         sciezka = Path(os.environ["PANEL_DZIENNIK"])
         stanowisko.start(otwieracz=otwieracz, oceny=False)
         wiersze = []

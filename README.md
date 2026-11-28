@@ -46,9 +46,31 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8766/api/wypl
 
 Odpowiedź to `403`.
 
+## Aktualizacja na Linux Mint
+
+W katalogu z `app.py`:
+
+```bash
+cd /home/maly/maly-solana-panel
+git fetch origin cursor/stanowisko-transakcyjne-0271
+git checkout cursor/stanowisko-transakcyjne-0271
+git pull --ff-only origin cursor/stanowisko-transakcyjne-0271
+python3 -m unittest test_stanowisko.py
+```
+
+Zatrzymaj działający panel klawiszami Ctrl+C w jego terminalu i uruchom go ponownie:
+
+```bash
+python3 app.py
+```
+
+Adres w przeglądarce: http://127.0.0.1:8766
+
+Istniejący plik `~/maly-solana-panel/historia/uzasadnienia.csv` zostaje. Aktualizacja tylko dopisuje nowe wiersze.
+
 ## Stanowisko transakcyjne
 
-Osiem agentów (Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor) porównuje cenę SOL z Jupitera z Binance, OKX i Krakenem co 400 ms. Monety ze skanera są oceniane w pięciu wymiarach: luki, płynność, dynamika, przepływy i hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i oznaki honeypotu.
+Osiem agentów (Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor) porównuje cenę SOL z Jupitera z Binance, OKX i Krakenem co 400 ms. To porównanie nie wysyła zapytań HTTP. Pobieranie cen idzie osobno, co 1 s. Po HTTP 429 z Jupitera źródło czeka co najmniej tyle, ile wskaże Retry-After, a kolejne odmowy wydłużają przerwę. Błędna albo nieświeża cena nie wchodzi do sygnału, a Conductor podaje powód wstrzymania. Wiek liczy się od ostatniego poprawnego pobrania. OKX jest łączone najpierw po IPv4, z włączonym sprawdzaniem certyfikatu TLS. Monety ze skanera są oceniane w pięciu wymiarach: luki, płynność, dynamika, przepływy i hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i oznaki honeypotu.
 
 Tripwire przepuszcza wyłącznie decyzje KUP albo SPRZEDAJ: maksymalnie 35% kapitału, poślizg 1,5%, stop-loss −5%. Harvest zapisuje uzasadnienie w dzienniku. Wypłata środków jest zablokowana, a panel nie podpisuje transakcji on-chain.
 

@@ -184,7 +184,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar co 400 ms bierze cenę SOL z Jupitera i porównuje ją z Binance, OKX i Kraken. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -461,6 +461,8 @@ async function refreshDesk(){
   box.textContent =
    (data.werdykt || "brak werdyktu") +
    " | cykl " + (data.cykl ?? 0) +
+   " | porównanie " + (data.interwal_ms ?? 400) + " ms" +
+   " | HTTP " + (data.pobranie_co_ms ?? "brak") + " ms" +
    " | takt " + (data.cykl_ms ?? "brak") + " ms" +
    " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
    " | wypłaty " + (limity.wyplaty || "ZAKAZANE");

@@ -12,21 +12,30 @@ Panel nie podpisuje i nie wysyła transakcji on-chain.
 from __future__ import annotations
 
 import csv
+import http.client
 import json
 import math
 import os
+import socket
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, Request, build_opener
 
 
 INTERWAL_S = 0.4
+# Pomiar przed rozdzieleniem: Jupiter, OKX i Kraken wracały szybciej niż 400 ms,
+# więc kolejne HTTP szło co 400 ms (około 2,5 zapytania/s na źródło). Binance
+# trwało około 600 ms, więc wychodziło około 1,5 zapytania/s. Porównanie zostaje
+# co 400 ms i nie czeka na sieć. Pobieranie HTTP ma własny takt.
+INTERWAL_POBRANIA_S = 1.0
 MAX_UDZIAL = 0.35
 MAX_POSLIZG = 0.015
 STOP_LOSS = -0.05
@@ -102,7 +111,9 @@ _pool: ThreadPoolExecutor | None = None
 _inflight: set[str] = set()
 _nastepne: dict[str, float] = {}
 _udane_url: dict[str, str] = {}
+_serie_429: dict[str, int] = {}
 _cache: dict[str, dict] = {}
+_liczniki = {"porownania": 0, "pobrania": 0}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
 _cooldown: dict[tuple[str, str], float] = {}
@@ -257,6 +268,73 @@ _PARSERY = {
 }
 
 
+def _kontekst_tls() -> ssl.SSLContext:
+    kontekst = ssl.create_default_context()
+    if kontekst.verify_mode != ssl.CERT_REQUIRED or not kontekst.check_hostname:
+        raise RuntimeError("weryfikacja TLS jest wymagana")
+    return kontekst
+
+
+def _adresy_hosta(host: str, port: int) -> list:
+    """Najpierw IPv4, potem IPv6. urllib idzie w kolejności getaddrinfo."""
+    adresy = []
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            adresy.extend(socket.getaddrinfo(host, port, family, socket.SOCK_STREAM))
+        except socket.gaierror:
+            continue
+    return adresy
+
+
+def _gniazdo_tls(host: str, port: int, timeout: float | None):
+    """OKX (www.okx.com) ogłasza AAAA przed A. Gdy IPv6 nie odpowiada, urllib
+    zużywa cały timeout na pierwszy adres i zgłasza URLError, zanim spróbuje
+    IPv4. Tu IPv4 idzie pierwsze, a certyfikat i nazwa hosta są nadal sprawdzane.
+    """
+    adresy = _adresy_hosta(host, port)
+    if not adresy:
+        raise URLError(f"brak adresu dla {host}")
+    budzet = 10.0 if not timeout else float(timeout)
+    koniec = time.monotonic() + budzet
+    ostatni: Exception | None = None
+    for af, socktype, proto, _canon, sa in adresy:
+        pozostalo = koniec - time.monotonic()
+        if pozostalo <= 0:
+            ostatni = TimeoutError(f"koniec czasu na {host}")
+            break
+        sock = socket.socket(af, socktype, proto)
+        try:
+            sock.settimeout(pozostalo)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            ostatni = exc
+            sock.close()
+    raise URLError(ostatni or TimeoutError(host))
+
+
+class _PolaczenieTLS(http.client.HTTPSConnection):
+    def connect(self):
+        surow = _gniazdo_tls(self.host, self.port, self.timeout)
+        kontekst = self._context or _kontekst_tls()
+        self.sock = kontekst.wrap_socket(surow, server_hostname=self.host)
+
+
+class _ObslugaTLS(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PolaczenieTLS, req, context=_kontekst_tls())
+
+
+_otwieracz_tls = None
+
+
+def _otwieracz_http():
+    global _otwieracz_tls
+    if _otwieracz_tls is None:
+        _otwieracz_tls = build_opener(_ObslugaTLS())
+    return _otwieracz_tls
+
+
 def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
     headers = {
         "User-Agent": "MalyPanel/1.0",
@@ -265,7 +343,7 @@ def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
     if data is not None:
         headers["Content-Type"] = "application/json"
     request = Request(url, data=data, headers=headers)
-    with urlopen(request, timeout=timeout) as response:
+    with _otwieracz_http().open(request, timeout=timeout) as response:
         raw = response.read(2_000_000)
     return json.loads(raw.decode("utf-8"))
 
@@ -273,9 +351,61 @@ def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
 def _blad_pobrania(error: Exception) -> str:
     if isinstance(error, HTTPError):
         return f"HTTP {error.code}"
-    if isinstance(error, (URLError, TimeoutError)):
-        return type(error).__name__
+    if isinstance(error, URLError):
+        powod = error.reason
+        tekst = str(powod) if powod else str(error)
+        return f"URLError: {tekst}"
+    if isinstance(error, TimeoutError):
+        return f"TimeoutError: {error}"
     return f"{type(error).__name__}: {error}"
+
+
+def retry_after_z_naglowka(naglowki) -> float | None:
+    if naglowki is None or not hasattr(naglowki, "get"):
+        return None
+    raw = naglowki.get("Retry-After")
+    if raw is None or str(raw).strip() == "":
+        return None
+    tekst = str(raw).strip()
+    try:
+        return max(0.0, float(tekst))
+    except ValueError:
+        pass
+    try:
+        moment = parsedate_to_datetime(tekst)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
+
+
+def opoznienie_ponowienia(proba: int, retry_after: float | None = None) -> float:
+    """Narastające opóźnienie po 429. Retry-After jest dolną granicą."""
+    proba = max(1, int(proba))
+    narastajace = min(60.0, 0.5 * (2 ** proba))
+    if retry_after is None:
+        return narastajace
+    try:
+        wymuszone = float(retry_after)
+    except (TypeError, ValueError):
+        return narastajace
+    if wymuszone < 0:
+        wymuszone = 0.0
+    return max(narastajace, wymuszone)
+
+
+def zrodla_do_pobrania(teraz: float, nastepne: dict, inflight) -> list[str]:
+    due = []
+    for nazwa, _url, _parser in SPECYFIKACJE:
+        if nazwa in inflight:
+            continue
+        if teraz < nastepne.get(nazwa, 0.0):
+            continue
+        due.append(nazwa)
+    return due
 
 
 def _kolejnosc_url(nazwa: str, url_lub_lista) -> list[str]:
@@ -288,27 +418,26 @@ def _kolejnosc_url(nazwa: str, url_lub_lista) -> list[str]:
 
 
 def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = None) -> dict:
-    """Zostawia ostatnią dobrą cenę, dopóki mieści się w oknie świeżości."""
-    if wynik.get("cena") is not None:
-        return wynik
-    if not poprzednia or poprzednia.get("cena") is None:
-        return wynik
-    teraz = time.monotonic() if teraz is None else teraz
-    pobrano = poprzednia.get("pobrano")
-    wiek = None if pobrano is None else teraz - pobrano
-    if wiek is not None and wiek <= SWIEZOSC_S:
-        return {**poprzednia, "blad": "", "nieudane": False}
-    return {
-        **poprzednia,
-        "blad": wynik.get("blad") or "",
-        "nieudane": True,
-    }
+    """Błąd zostawia znacznik ostatniego poprawnego pobrania."""
+    del teraz
+    if wynik.get("cena") is not None and not wynik.get("blad") and not wynik.get("nieudane"):
+        return {**wynik, "blad": "", "nieudane": False}
+    baza = dict(poprzednia or {})
+    baza["zrodlo"] = wynik.get("zrodlo") or baza.get("zrodlo")
+    baza["blad"] = wynik.get("blad") or "brak odpowiedzi"
+    baza["nieudane"] = True
+    if wynik.get("host"):
+        baza["host"] = wynik["host"]
+    baza.setdefault("cena", None)
+    baza.setdefault("pobrano", None)
+    return baza
 
 
 def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, timeout: float):
     parser = _PARSERY[parser_nazwa]
     urls = _kolejnosc_url(nazwa, url_lub_lista)
     blad = "brak odpowiedzi"
+    retry_after = None
     for url in urls:
         try:
             dane = otwieracz(url, timeout=timeout)
@@ -320,20 +449,29 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
                 "zrodlo": nazwa,
                 "cena": cena,
                 "blad": "",
+                "nieudane": False,
                 "host": urlparse(url).netloc,
                 "pobrano": time.monotonic(),
                 "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "retry_after": None,
             }
+        except HTTPError as error:
+            blad = f"HTTP {error.code}"
+            retry_after = retry_after_z_naglowka(getattr(error, "headers", None)) if error.code == 429 else None
+            continue
         except Exception as error:
             blad = _blad_pobrania(error)
+            retry_after = None
             continue
     return {
         "zrodlo": nazwa,
         "cena": None,
         "blad": blad,
+        "nieudane": True,
         "host": urlparse(urls[0]).netloc,
-        "pobrano": time.monotonic(),
-        "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "pobrano": None,
+        "czas_utc": None,
+        "retry_after": retry_after,
     }
 
 
@@ -348,28 +486,49 @@ def pobierz_ceny_raz(otwieracz=None, timeout: float = 0.8) -> dict[str, dict]:
     return {item["zrodlo"]: item for item in wyniki}
 
 
+def _do_sygnalu(zrodlo: dict, teraz: float) -> tuple[bool, float | None]:
+    cena = zrodlo.get("cena")
+    pobrano = zrodlo.get("pobrano")
+    wiek = None if pobrano is None or cena is None else teraz - pobrano
+    nadaje = (
+        cena is not None
+        and wiek is not None
+        and wiek <= SWIEZOSC_S
+        and not zrodlo.get("nieudane")
+        and not zrodlo.get("blad")
+    )
+    return nadaje, wiek
+
+
+def _opis_wstrzymania(nazwa: str, zrodlo: dict, wiek: float | None, nadaje: bool) -> str | None:
+    if nadaje:
+        return None
+    blad = zrodlo.get("blad") or ""
+    if blad:
+        if wiek is None:
+            return f"{nazwa}: {blad}, brak poprawnej ceny"
+        return f"{nazwa}: {blad}, wiek od ostatniej poprawnej ceny {round(wiek * 1000)} ms"
+    if wiek is None:
+        return f"{nazwa}: brak poprawnej ceny"
+    return f"{nazwa}: nieświeża, wiek {round(wiek * 1000)} ms"
+
+
 def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
     teraz = time.monotonic() if teraz is None else teraz
     wiersze = []
-    cex = []
+    cex_do_sygnalu = []
+    powody = []
     swieze_cex = 0
     for nazwa in ("Binance", "OKX", "Kraken"):
         zrodlo = ceny.get(nazwa) or {}
         cena = zrodlo.get("cena")
-        wiek = None
-        if zrodlo.get("pobrano") is not None and cena is not None:
-            wiek = teraz - zrodlo["pobrano"]
-        swieza = (
-            cena is not None
-            and wiek is not None
-            and wiek <= SWIEZOSC_S
-            and not zrodlo.get("nieudane")
-            and not zrodlo.get("blad")
-        )
-        if cena is not None:
-            cex.append(cena)
+        swieza, wiek = _do_sygnalu(zrodlo, teraz)
         if swieza:
             swieze_cex += 1
+            cex_do_sygnalu.append(cena)
+        powod = _opis_wstrzymania(nazwa, zrodlo, wiek, swieza)
+        if powod:
+            powody.append(powod)
         wiersze.append({
             "zrodlo": nazwa,
             "cena": cena,
@@ -381,26 +540,20 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
 
     jupiter = ceny.get("Jupiter") or {}
     jup_cena = jupiter.get("cena")
-    jup_wiek = None
-    if jupiter.get("pobrano") is not None and jup_cena is not None:
-        jup_wiek = teraz - jupiter["pobrano"]
-    jup_swieza = (
-        jup_cena is not None
-        and jup_wiek is not None
-        and jup_wiek <= SWIEZOSC_S
-        and not jupiter.get("nieudane")
-        and not jupiter.get("blad")
-    )
-    mediana = median(cex) if cex else None
+    jup_swieza, jup_wiek = _do_sygnalu(jupiter, teraz)
+    powod_jup = _opis_wstrzymania("Jupiter", jupiter, jup_wiek, jup_swieza)
+    if powod_jup:
+        powody.insert(0, powod_jup)
+    swieze = jup_swieza and swieze_cex == 3
+    mediana = median(cex_do_sygnalu) if swieze else None
     luka = None
-    if jup_cena and mediana:
+    if swieze and jup_cena and mediana:
         luka = (jup_cena - mediana) / mediana
     for wiersz in wiersze:
-        if jup_cena and wiersz["cena"]:
+        if jup_swieza and wiersz["swieza"] and jup_cena and wiersz["cena"]:
             wiersz["luka"] = (jup_cena - wiersz["cena"]) / wiersz["cena"]
         else:
             wiersz["luka"] = None
-    swieze = jup_swieza and swieze_cex == 3
     return {
         "jupiter": jup_cena,
         "jupiter_swieza": jup_swieza,
@@ -411,6 +564,7 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
         "luka": luka,
         "wynik_luki": wynik_luki(luka),
         "swieze": swieze,
+        "powod_wstrzymania": "; ".join(powody),
         "zrodla": wiersze,
     }
 
@@ -1380,25 +1534,21 @@ def ocen_uniwersum(radar: dict, otwieracz=None, base: Path | None = None) -> lis
 
 
 def _tekst_radaru(radar: dict) -> str:
-    if radar.get("luka") is None:
-        return "Czekam na komplet cen Jupiter, Binance, OKX i Kraken."
-    swiezosc = "kwotowania świeże" if radar.get("swieze") else "część kwotowań nieświeża albo z błędem"
+    if not radar.get("swieze") or radar.get("luka") is None:
+        powod = radar.get("powod_wstrzymania") or "Czekam na komplet cen Jupiter, Binance, OKX i Kraken."
+        return f"Sygnał wstrzymany. {powod}"
     return (
         f"Luka Jupiter wobec mediany giełd {_fmt_pct(radar.get('luka'))}. "
-        f"Wynik luk { _fmt_pkt(radar.get('wynik_luki')) }. {swiezosc}."
+        f"Wynik luk { _fmt_pkt(radar.get('wynik_luki')) }. kwotowania świeże."
     )
 
 
 def _przelicz_werdykt(radar: dict) -> str:
     if not radar:
         return "Conductor czeka na pierwsze porównanie cen."
-    if radar.get("luka") is None:
-        return "Conductor nie porównuje: brak ceny Jupiter albo mediany giełd."
-    if not radar.get("swieze"):
-        return (
-            "Conductor wstrzymuje transakcję SOL. Porównanie idzie co 400 ms, "
-            "ale nie każde z czterech kwotowań jest świeże."
-        )
+    if not radar.get("swieze") or radar.get("luka") is None:
+        powod = radar.get("powod_wstrzymania") or "brak świeżych cen Jupiter, Binance, OKX i Kraken"
+        return f"Conductor wstrzymuje sygnał SOL. Powód: {powod}."
     luka = radar["luka"]
     if abs(luka) < PROG_LUKI:
         return (
@@ -1413,16 +1563,17 @@ def _przelicz_werdykt(radar: dict) -> str:
 
 
 def _start_due(otwieracz) -> None:
+    if _pool is None:
+        return
     now = time.monotonic()
     due = []
     with _lock:
-        for nazwa, url, parser in SPECYFIKACJE:
-            if nazwa in _inflight:
-                continue
-            if now < _nastepne.get(nazwa, 0.0):
-                continue
+        for nazwa in zrodla_do_pobrania(now, _nastepne, _inflight):
+            url = next(item[1] for item in SPECYFIKACJE if item[0] == nazwa)
+            parser = next(item[2] for item in SPECYFIKACJE if item[0] == nazwa)
             _inflight.add(nazwa)
-            _nastepne[nazwa] = now + INTERWAL_S
+            _nastepne[nazwa] = now + INTERWAL_POBRANIA_S
+            _liczniki["pobrania"] += 1
             due.append((nazwa, url, parser))
     for nazwa, url, parser in due:
         future = _pool.submit(_pobierz_zrodlo, nazwa, url, parser, otwieracz, 0.9)
@@ -1437,14 +1588,20 @@ def _po_pobraniu(nazwa: str, future) -> None:
             "zrodlo": nazwa,
             "cena": None,
             "blad": _blad_pobrania(error),
+            "nieudane": True,
             "host": "",
-            "pobrano": time.monotonic(),
-            "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "pobrano": None,
+            "retry_after": None,
         }
     with _lock:
         _inflight.discard(nazwa)
-        if str(wynik.get("blad", "")).startswith("HTTP 429"):
-            _nastepne[nazwa] = time.monotonic() + 1.2
+        blad = str(wynik.get("blad") or "")
+        if wynik.get("cena") is not None and not blad:
+            _serie_429[nazwa] = 0
+        elif blad.startswith("HTTP 429"):
+            proba = _serie_429.get(nazwa, 0) + 1
+            _serie_429[nazwa] = proba
+            _nastepne[nazwa] = time.monotonic() + opoznienie_ponowienia(proba, wynik.get("retry_after"))
         _cache[nazwa] = scal_kwotowanie(_cache.get(nazwa), wynik)
 
 
@@ -1452,6 +1609,7 @@ def _cykl_cen() -> dict | None:
     decyzja = None
     with _lock:
         t0 = time.monotonic()
+        _liczniki["porownania"] += 1
         radar = ocen_radar(_cache, teraz=t0)
         _state["radar"] = radar
         _state["cykl"] += 1
@@ -1477,10 +1635,16 @@ def _cykl_cen() -> dict | None:
                     _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
                     _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
         else:
+            if radar.get("swieze"):
+                tekst_triggera = "Brak wejścia. Próg luki SOL to 0,40% przy świeżych cenach Jupiter, Binance, OKX i Kraken."
+            else:
+                tekst_triggera = "Sygnał wstrzymany. " + (
+                    radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
+                )
             _ustaw_agenta(
                 "Trigger",
                 "AKTYWNY",
-                "Brak wejścia. Próg luki SOL to 0,40% przy świeżych cenach Jupiter, Binance, OKX i Kraken.",
+                tekst_triggera,
             )
             _ustaw_agenta(
                 "Tripwire",
@@ -1554,11 +1718,21 @@ def _cykl_oceny() -> None:
                 _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
 
 
-def _petla_cen(otwieracz) -> None:
+def _petla_pobrania(otwieracz) -> None:
+    while not _stop.is_set():
+        try:
+            _start_due(otwieracz)
+        except Exception as error:
+            with _lock:
+                _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
+        if _stop.wait(0.05):
+            return
+
+
+def _petla_cen() -> None:
     while not _stop.is_set():
         t0 = time.monotonic()
         try:
-            _start_due(otwieracz)
             decyzja = _cykl_cen()
         except Exception as error:
             decyzja = None
@@ -1602,12 +1776,19 @@ def start(otwieracz=None, oceny: bool = True) -> None:
         _laduj_dziennik()
         ceny = threading.Thread(
             target=_petla_cen,
-            args=(otwieracz or pobierz_json,),
             name="stanowisko-ceny",
             daemon=True,
         )
+        http = threading.Thread(
+            target=_petla_pobrania,
+            args=(otwieracz or pobierz_json,),
+            name="stanowisko-http",
+            daemon=True,
+        )
         ceny.start()
+        http.start()
         _threads.append(ceny)
+        _threads.append(http)
         if oceny and otwieracz is None:
             ocena = threading.Thread(
                 target=_petla_oceny,
@@ -1644,11 +1825,16 @@ def snapshot() -> dict:
         cykl = _state.get("cykl") or 0
         cykl_ms = _state.get("cykl_ms")
         werdykt = _state.get("werdykt") or ""
+        porownania = _liczniki["porownania"]
+        pobrania = _liczniki["pobrania"]
         ostatnia_ocena = _state.get("ostatnia_ocena")
         blad_oceny = _state.get("blad_oceny") or ""
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
+        "pobranie_co_ms": int(INTERWAL_POBRANIA_S * 1000),
+        "porownania": porownania,
+        "pobrania": pobrania,
         "kapital_usd": kapital,
         "limity": {
             "udzial_max": MAX_UDZIAL,
