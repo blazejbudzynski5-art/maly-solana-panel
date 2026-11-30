@@ -1,0 +1,1423 @@
+import csv
+import http.client
+import json
+import math
+import os
+import socket
+import ssl
+import tempfile
+import threading
+import time
+import unittest
+from email.message import Message
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+import stanowisko
+from stanowisko import (
+    AKCJE_HANDLOWE,
+    MAX_POSLIZG,
+    MAX_UDZIAL,
+    SOL_MINT,
+    STOP_LOSS,
+    SWIEZOSC_S,
+    ZAKAZANE_AKCJE,
+    opoznienie_ponowienia,
+    retry_after_z_naglowka,
+    scal_kwotowanie,
+    decyzja_luki,
+    decyzja_monety,
+    dobierz_udzial,
+    luka_pul,
+    monety_ze_skanera,
+    ocen_radar,
+    ocen_shield,
+    parsuj_binance,
+    parsuj_jupiter,
+    parsuj_kraken,
+    parsuj_mint_rpc,
+    parsuj_okx,
+    tripwire,
+    wymiary_z_rynku,
+    zablokuj_wyplate,
+    zbuduj_monete,
+    zlecenie_probne,
+)
+
+
+def _swieze(cena, host):
+    return {
+        "cena": cena,
+        "pobrano": time.monotonic(),
+        "blad": "",
+        "host": host,
+        "nieudane": False,
+    }
+
+
+def _radar(jup, cex):
+    ceny = {"Jupiter": _swieze(jup, "lite-api.jup.ag")}
+    for nazwa, cena in zip(("Binance", "OKX", "Kraken"), cex):
+        ceny[nazwa] = _swieze(cena, nazwa.lower())
+    return ocen_radar(ceny)
+
+
+def _shield_bazowy():
+    return ocen_shield({
+        "bazowy": True,
+        "sprawdzono_emisje": True,
+        "mint_authority": None,
+        "freeze_authority": None,
+        "holders": [],
+        "lp_locked_pct": None,
+    })
+
+
+def _shield_czysty():
+    return ocen_shield({
+        "bazowy": False,
+        "sprawdzono_emisje": True,
+        "mint_authority": None,
+        "freeze_authority": None,
+        "fee_bps": 0,
+        "holders": [{"udzial": 0.04, "konto": "A", "wlasciciel": "Wallet111"}],
+        "lp_locked_pct": 90,
+        "buys": 80,
+        "sells": 20,
+    })
+
+
+class TestStanowisko(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        os.environ["PANEL_DZIENNIK"] = str(Path(cls._tmp.name) / "uzasadnienia.csv")
+        stanowisko._dziennik_gotowy = False
+        stanowisko._dziennik.clear()
+
+    @classmethod
+    def tearDownClass(cls):
+        stanowisko.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        stanowisko._cooldown.clear()
+
+    def test_limity_sa_twarde(self):
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(MAX_UDZIAL, 0.35)
+        self.assertEqual(MAX_POSLIZG, 0.015)
+        self.assertEqual(STOP_LOSS, -0.05)
+        self.assertIn("WYPLATA", ZAKAZANE_AKCJE)
+        self.assertEqual(AKCJE_HANDLOWE, {"KUP", "SPRZEDAJ"})
+
+    def test_udzial_nie_przekracza_35_procent(self):
+        self.assertLessEqual(dobierz_udzial(0), 0.35)
+        self.assertLessEqual(dobierz_udzial(1), 0.35)
+        self.assertLessEqual(dobierz_udzial(9), 0.35)
+        self.assertAlmostEqual(dobierz_udzial(1), 0.35)
+
+    def test_tripwire_odrzuca_za_duzy_udzial_poslizg_i_stop(self):
+        ok = {"akcja": "KUP", "udzial": 0.35, "poslizg": 0.015, "stop": -0.05}
+        self.assertTrue(tripwire(ok)["ok"])
+        self.assertTrue(tripwire({**ok, "stop": -0.03})["ok"])
+        self.assertFalse(tripwire({**ok, "udzial": 0.3500001})["ok"])
+        self.assertFalse(tripwire({**ok, "poslizg": 0.016})["ok"])
+        self.assertFalse(tripwire({**ok, "stop": -0.06})["ok"])
+        self.assertFalse(tripwire({**ok, "akcja": "WYPLATA"})["ok"])
+        self.assertFalse(tripwire({**ok, "akcja": "TRANSFER"})["ok"])
+
+    def test_zlecenie_probne_zostaje_w_dzienniku(self):
+        sciezka = Path(self._tmp.name) / "probne.csv"
+        wiersz = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=_radar(100.0, (100.2, 100.2, 100.2)),
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(wiersz["akcja"], "KUP")
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertLessEqual(float(wiersz["udzial_kapitalu"]), 0.35)
+        self.assertAlmostEqual(float(wiersz["poslizg_max"]), 0.015)
+        self.assertAlmostEqual(float(wiersz["stop_loss"]), -0.05)
+        self.assertIn("DRY_RUN", wiersz["uzasadnienie"])
+        self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
+        za_duze = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.5,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=_radar(100.0, (100.2, 100.2, 100.2)),
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(za_duze["status"], "ODRZUCONA")
+        self.assertEqual(za_duze["udzial_kapitalu"], "0.0000")
+        zakaz = zlecenie_probne(akcja="WYPLATA", sciezka=sciezka, czytaj_stan=False)
+        self.assertEqual(zakaz["status"], "ZAKAZANA")
+        self.assertEqual(zakaz["wyslano_on_chain"], "nie")
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            zapis = list(csv.DictReader(handle))
+        self.assertEqual(len(zapis), 3)
+        self.assertTrue(all(wiersz["wyslano_on_chain"] == "nie" for wiersz in zapis))
+
+    def test_wyplata_zawsze_zakazana_i_z_uzasadnieniem(self):
+        sciezka = Path(self._tmp.name) / "wyplata.csv"
+        wiersz = zablokuj_wyplate("/api/wyplata", sciezka)
+        self.assertEqual(wiersz["status"], "ZAKAZANA")
+        self.assertEqual(wiersz["akcja"], "WYPLATA")
+        self.assertEqual(wiersz["udzial_kapitalu"], "0")
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            zapis = list(csv.DictReader(handle))
+        self.assertEqual(len(zapis), 1)
+        self.assertIn("uzasadnienie", zapis[0])
+        self.assertTrue(zapis[0]["uzasadnienie"])
+
+    def test_kod_nie_wysyla_transakcji(self):
+        tekst = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertIn('WYSLANO_ON_CHAIN = "nie"', tekst)
+        self.assertNotIn("send_transaction", tekst)
+        self.assertNotIn("Keypair", tekst)
+        self.assertNotIn('wyslano_on_chain = "tak"', tekst)
+
+    def test_parsery_cen(self):
+        self.assertAlmostEqual(
+            parsuj_jupiter({SOL_MINT: {"usdPrice": 71.9}}),
+            71.9,
+        )
+        self.assertAlmostEqual(parsuj_binance({"price": "71.99"}), 71.99)
+        self.assertAlmostEqual(parsuj_okx({"data": [{"last": "71.98"}]}), 71.98)
+        self.assertAlmostEqual(
+            parsuj_kraken({"result": {"SOLUSD": {"c": ["71.93", "0.2"]}}}),
+            71.93,
+        )
+
+    def test_blad_nie_odswieza_znacznika_czasu(self):
+        teraz = 1000.0
+        poprzednia = {
+            "zrodlo": "Jupiter",
+            "cena": 71.8,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": teraz - 0.4,
+            "host": "lite-api.jup.ag",
+        }
+        utrzymana = scal_kwotowanie(
+            poprzednia,
+            {"cena": None, "blad": "HTTP 429", "pobrano": teraz, "nieudane": True},
+            teraz,
+        )
+        self.assertEqual(utrzymana["cena"], 71.8)
+        self.assertEqual(utrzymana["pobrano"], teraz - 0.4)
+        self.assertEqual(utrzymana["blad"], "HTTP 429")
+        self.assertTrue(utrzymana["nieudane"])
+
+    def test_jupiter_429_respektuje_retry_after_i_narasta(self):
+        naglowek = Message()
+        naglowek["Retry-After"] = "5"
+        self.assertEqual(retry_after_z_naglowka(naglowek), 5.0)
+        self.assertEqual(opoznienie_ponowienia(1, None), 1.0)
+        self.assertEqual(opoznienie_ponowienia(2, None), 2.0)
+        self.assertEqual(opoznienie_ponowienia(3, None), 4.0)
+        self.assertEqual(opoznienie_ponowienia(1, 5), 5.0)
+        self.assertEqual(opoznienie_ponowienia(4, 5), 8.0)
+        self.assertEqual(opoznienie_ponowienia(10, 1), 60.0)
+
+        def otwieracz(url, timeout=1):
+            raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "Jupiter",
+            "https://lite-api.jup.ag/price/v3?ids=sol",
+            "parsuj_jupiter",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["cena"])
+        self.assertIsNone(wynik["pobrano"])
+        self.assertEqual(wynik["blad"], "HTTP 429")
+        self.assertEqual(wynik["retry_after"], 5.0)
+        self.assertTrue(wynik["nieudane"])
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+
+    def test_jupiter_czeka_na_reset_i_nie_podnosi_swiezosci(self):
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "HTTP 429", "retry_after": 5, "reset_za": 1},
+                1,
+            ),
+            5,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "HTTP 429", "retry_after": None, "reset_za": 1.2},
+                3,
+            ),
+            4,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 0, "reset_za": 6},
+                0,
+            ),
+            7,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 1, "reset_za": 2.744},
+                0,
+            ),
+            3.744,
+        )
+        self.assertEqual(
+            stanowisko.czekanie_po_odpowiedzi(
+                "Jupiter",
+                {"blad": "", "pozostalo": 3, "reset_za": 9},
+                0,
+            ),
+            2,
+        )
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        naglowek = Message()
+        naglowek["x-ratelimit-remaining"] = "0"
+        naglowek["x-ratelimit-reset"] = str(time.time() + 3)
+
+        def otwieracz(url, timeout=1):
+            raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "Jupiter",
+            "https://lite-api.jup.ag/price/v3?ids=sol",
+            "parsuj_jupiter",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["retry_after"])
+        self.assertEqual(wynik["pozostalo"], 0.0)
+        self.assertGreater(wynik["reset_za"], 1)
+        self.assertLess(wynik["reset_za"], 4)
+        stanowisko._liczniki["jupiter_zapytania"] = 7
+        stanowisko._liczniki["jupiter_429"] = 2
+        stanowisko._ostatnie_udane["Jupiter"] = "2026-11-28T01:00:00+00:00"
+        stanowisko._nastepne["Jupiter"] = time.monotonic() + 1.6
+        budzet = stanowisko.budzet_jupiter()
+        self.assertEqual(budzet["endpoint"], "https://lite-api.jup.ag/price/v3")
+        self.assertEqual(budzet["zapytania"], 7)
+        self.assertEqual(budzet["odpowiedzi_429"], 2)
+        self.assertEqual(budzet["ostatnie_udane_utc"], "2026-11-28T01:00:00+00:00")
+        self.assertGreater(budzet["ponowienie_za_s"], 0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(
+            stanowisko.zrodla_do_pobrania(10.0, {"Jupiter": 15.0}, set()),
+            ["Binance", "OKX", "Kraken"],
+        )
+
+    def test_urlerror_polaczenia_nie_wchodzi_do_sygnalu(self):
+        def otwieracz(url, timeout=1):
+            raise URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "OKX",
+            "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT",
+            "parsuj_okx",
+            otwieracz,
+            0.9,
+        )
+        self.assertIsNone(wynik["pobrano"])
+        self.assertIn("URLError", wynik["blad"])
+        self.assertIn("Connection reset", wynik["blad"])
+        teraz = 2000.0
+        scalona = scal_kwotowanie(
+            {
+                "zrodlo": "OKX",
+                "cena": 70.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": teraz - 0.5,
+                "host": "www.okx.com",
+            },
+            wynik,
+            teraz,
+        )
+        self.assertEqual(scalona["pobrano"], teraz - 0.5)
+        self.assertEqual(scalona["cena"], 70.0)
+        ceny = {
+            "Jupiter": {"cena": 100.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+            "Binance": {"cena": 102.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+            "OKX": scalona,
+            "Kraken": {"cena": 102.0, "pobrano": teraz - 0.1, "blad": "", "nieudane": False},
+        }
+        radar = ocen_radar(ceny, teraz=teraz)
+        self.assertFalse(radar["swieze"])
+        self.assertIsNone(radar["luka"])
+        self.assertIsNone(radar["mediana_cex"])
+        self.assertIn("Connection reset", radar["powod_wstrzymania"])
+        self.assertIn("500 ms", radar["powod_wstrzymania"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000, teraz=teraz))
+        tekst = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("CERT_NONE", tekst)
+        self.assertNotIn("check_hostname = False", tekst)
+        kontekst = stanowisko._kontekst_tls()
+        self.assertEqual(kontekst.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(kontekst.check_hostname)
+
+    def test_starzenie_ceny_wstrzymuje_sygnal(self):
+        teraz = 5000.0
+        wiek = SWIEZOSC_S + 0.6
+        ceny = {}
+        for nazwa, cena in (
+            ("Jupiter", 100.0),
+            ("Binance", 101.0),
+            ("OKX", 1.0),
+            ("Kraken", 103.0),
+        ):
+            ceny[nazwa] = {
+                "cena": cena,
+                "pobrano": teraz - wiek,
+                "blad": "",
+                "nieudane": False,
+                "host": nazwa.lower(),
+            }
+        radar = ocen_radar(ceny, teraz=teraz)
+        self.assertFalse(radar["swieze"])
+        self.assertIsNone(radar["luka"])
+        self.assertIsNone(radar["mediana_cex"])
+        self.assertIn("OKX: nieświeża", radar["powod_wstrzymania"])
+        self.assertIn(str(round(wiek * 1000)), radar["powod_wstrzymania"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000, teraz=teraz))
+        werdykt = stanowisko._przelicz_werdykt(radar)
+        self.assertIn("wstrzymuje sygnał", werdykt)
+        self.assertIn("nieświeża", werdykt)
+
+    def test_porownanie_nie_wysyla_http(self):
+        przed = stanowisko._liczniki["pobrania"]
+        przed_jup = stanowisko._liczniki["jupiter_zapytania"]
+        przed_oceny = stanowisko._pomiar["oceny"]
+        stanowisko._cykl_cen()
+        self.assertGreaterEqual(stanowisko._liczniki["porownania"], 1)
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        self.assertEqual(stanowisko._liczniki["jupiter_zapytania"], przed_jup)
+        self.assertEqual(stanowisko._pomiar["oceny"], przed_oceny + 1)
+
+    def test_okx_rozwiązuje_najpierw_ipv4(self):
+        wywolania = []
+        oryginal = socket.getaddrinfo
+
+        def fake(host, port, family=0, socktype=0, proto=0, flags=0):
+            wywolania.append(family)
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.2.3.4", port))]
+            if family == socket.AF_INET6:
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        socket.getaddrinfo = fake
+        try:
+            adresy = stanowisko._adresy_hosta("www.okx.com", 443)
+        finally:
+            socket.getaddrinfo = oryginal
+        self.assertEqual(wywolania[0], socket.AF_INET)
+        self.assertEqual(adresy[0][0], socket.AF_INET)
+        self.assertEqual(adresy[-1][0], socket.AF_INET6)
+
+    def test_radar_liczy_luke_wobec_mediany(self):
+        radar = _radar(100.0, (101.0, 102.0, 103.0))
+        self.assertTrue(radar["swieze"])
+        self.assertAlmostEqual(radar["mediana_cex"], 102.0)
+        self.assertAlmostEqual(radar["luka"], (100 - 102) / 102)
+        self.assertGreater(radar["wynik_luki"], 0)
+        self.assertLessEqual(radar["wynik_luki"], 100)
+
+    def test_wymiary_w_skali_0_100(self):
+        wymiary = wymiary_z_rynku(
+            {
+                "plynnosc_usd": 100_000,
+                "zmiana_h1_pct": 2.5,
+                "buys": 70,
+                "sells": 30,
+                "volume_h1": 25_000,
+                "txns_h1": 200,
+            },
+            0.005,
+        )
+        for nazwa in ("luki", "plynnosc", "dynamika", "przeplywy", "hype"):
+            self.assertGreaterEqual(wymiary[nazwa], 0)
+            self.assertLessEqual(wymiary[nazwa], 100)
+        self.assertAlmostEqual(wymiary["luki"], 50.0)
+        self.assertAlmostEqual(wymiary["dynamika"], 50.0)
+        self.assertGreater(wymiary["przeplywy"], 50)
+
+    def test_shield_honeypot_emisja_i_koncentracja(self):
+        honeypot = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": None,
+            "freeze_authority": "FreezeAuthority111",
+            "holders": [{"udzial": 0.05}],
+            "lp_locked_pct": 100,
+            "buys": 10,
+            "sells": 10,
+        })
+        self.assertTrue(honeypot["honeypot"])
+        self.assertEqual(honeypot["werdykt"], "BLOKADA")
+
+        emisja = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": "MintAuthority111",
+            "freeze_authority": None,
+            "holders": [{"udzial": 0.05}],
+            "lp_locked_pct": 100,
+        })
+        self.assertEqual(emisja["emisja"], "otwarta")
+        self.assertEqual(emisja["werdykt"], "BLOKADA")
+        self.assertFalse(emisja["honeypot"])
+
+        wieloryb = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": None,
+            "freeze_authority": None,
+            "holders": [{"udzial": 0.45, "wlasciciel": "Whale111"}],
+            "lp_locked_pct": 80,
+        })
+        self.assertEqual(wieloryb["werdykt"], "BLOKADA")
+        self.assertIn("45.0%", wieloryb["powody"][0])
+
+        czysty = _shield_czysty()
+        self.assertEqual(czysty["werdykt"], "CZYSTO")
+        self.assertEqual(czysty["lp_zablokowana_pct"], 90.0)
+
+    def test_decyzja_sol_trzyma_limity_i_zapisuje_uzasadnienie(self):
+        radar = _radar(100.0, (102.0, 102.0, 102.0))
+        wiersz = decyzja_luki(radar, _shield_bazowy(), 1000.0)
+        self.assertIsNotNone(wiersz)
+        self.assertEqual(wiersz["akcja"], "KUP")
+        self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertLessEqual(float(wiersz["udzial_kapitalu"]), 0.35)
+        self.assertAlmostEqual(float(wiersz["poslizg_max"]), 0.015)
+        self.assertAlmostEqual(float(wiersz["stop_loss"]), -0.05)
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
+        self.assertIn("Radar", wiersz["uzasadnienie"])
+        self.assertIn("Tripwire", wiersz["uzasadnienie"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000.0))
+
+    def test_shield_blokuje_luke_sol(self):
+        radar = _radar(100.0, (102.0, 102.0, 102.0))
+        shield = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": None,
+            "freeze_authority": "FreezeAuthority111",
+            "lp_locked_pct": 100,
+            "holders": [{"udzial": 0.01}],
+        })
+        wiersz = decyzja_luki(radar, shield, 1000.0)
+        self.assertEqual(wiersz["status"], "ODRZUCONA")
+        self.assertEqual(wiersz["udzial_kapitalu"], "0.0000")
+        self.assertIn("honeypot", wiersz["uzasadnienie"])
+
+    def test_moneta_bez_mint_jest_odrzucona(self):
+        moneta = zbuduj_monete(
+            "MEME",
+            "",
+            {
+                "plynnosc_usd": 80_000,
+                "zmiana_h1_pct": 6,
+                "buys": 90,
+                "sells": 10,
+                "volume_h1": 40_000,
+                "txns_h1": 300,
+            },
+            _shield_czysty(),
+            None,
+            False,
+            "kupna 90, sprzedaż 10",
+        )
+        wiersz = decyzja_monety(moneta, 1000.0)
+        self.assertEqual(wiersz["status"], "ODRZUCONA")
+        self.assertIn("mint", wiersz["uzasadnienie"])
+
+    def test_czysta_moneta_mieci_sie_w_35_procent(self):
+        moneta = zbuduj_monete(
+            "BONK",
+            "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+            {
+                "plynnosc_usd": 500_000,
+                "zmiana_h1_pct": 4,
+                "buys": 80,
+                "sells": 20,
+                "volume_h1": 200_000,
+                "txns_h1": 100,
+                "para": "BONK/SOL",
+                "dex": "raydium",
+            },
+            _shield_czysty(),
+            None,
+            False,
+            "kupna 80, sprzedaż 20",
+        )
+        wiersz = decyzja_monety(moneta, 2000.0)
+        self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(wiersz["akcja"], "KUP")
+        self.assertLessEqual(float(wiersz["udzial_kapitalu"]), MAX_UDZIAL)
+        self.assertLessEqual(float(wiersz["kwota_usd"]), 2000.0 * MAX_UDZIAL)
+        self.assertIn("Orca", wiersz["uzasadnienie"])
+        self.assertIn("Pulse", wiersz["uzasadnienie"])
+        self.assertIn("Shield", wiersz["uzasadnienie"])
+
+    def test_skaner_bez_pliku(self):
+        self.assertEqual(monety_ze_skanera(Path(self._tmp.name) / "brak"), [])
+
+    def test_skaner_czyta_mint_i_pomija_sol(self):
+        base = Path(self._tmp.name) / "skaner"
+        base.mkdir(exist_ok=True)
+        with (base / "wyniki.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=["token", "cena_usd", "plynnosc_usd", "wolumen_24h_usd"],
+            )
+            writer.writeheader()
+            writer.writerow({
+                "token": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+                "cena_usd": "0.00002",
+                "plynnosc_usd": "120000",
+                "wolumen_24h_usd": "40000",
+            })
+            writer.writerow({
+                "token": SOL_MINT,
+                "cena_usd": "70",
+                "plynnosc_usd": "1000",
+                "wolumen_24h_usd": "1000",
+            })
+            writer.writerow({
+                "token": "TICKER",
+                "cena_usd": "1",
+                "plynnosc_usd": "5000",
+                "wolumen_24h_usd": "100",
+            })
+        monety = monety_ze_skanera(base)
+        self.assertEqual(len(monety), 2)
+        self.assertEqual(monety[0]["mint"], "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263")
+        self.assertEqual(monety[1]["mint"], "")
+        self.assertEqual(monety[1]["nazwa"], "TICKER")
+
+    def test_luka_pul_ignoruje_plytkie_pary(self):
+        self.assertIsNone(luka_pul([{"price_usd": 1, "plynnosc_usd": 100}]))
+        self.assertAlmostEqual(
+            luka_pul([
+                {"price_usd": 10, "plynnosc_usd": 20_000},
+                {"price_usd": 11, "plynnosc_usd": 20_000},
+                {"price_usd": 40, "plynnosc_usd": 100},
+            ]),
+            0.1,
+        )
+
+    def test_mint_rpc_oplata(self):
+        info = parsuj_mint_rpc({
+            "result": {
+                "value": {
+                    "data": {
+                        "parsed": {
+                            "info": {
+                                "decimals": 9,
+                                "freezeAuthority": None,
+                                "mintAuthority": None,
+                                "supply": "10",
+                                "extensions": [{
+                                    "extension": "transferFeeConfig",
+                                    "state": {
+                                        "newerTransferFee": {"transferFeeBasisPoints": 800}
+                                    },
+                                }],
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        self.assertEqual(info["fee_bps"], 800)
+        self.assertIsNone(info["mint_authority"])
+
+    def test_petla_porownuje_ceny_i_zapisuje_decyzje_w_limitach(self):
+        def otwieracz(url, data=None, timeout=1):
+            if "jup.ag" in url:
+                return {SOL_MINT: {"usdPrice": 100.0}}
+            if "binance" in url:
+                return {"price": "102"}
+            if "okx.com" in url:
+                return {"data": [{"last": "102"}]}
+            if "kraken.com" in url:
+                return {"result": {"SOLUSD": {"c": ["102", "1"]}}}
+            raise AssertionError(url)
+
+        stanowisko._state["monety"] = [{
+            "bazowy": True,
+            "nazwa": "SOL",
+            "shield": _shield_bazowy(),
+            "rynek": {"plynnosc_usd": 1_000_000, "zmiana_h1_pct": 1.0, "buys": 10, "sells": 10},
+            "wymiary": {
+                "luki": 0,
+                "plynnosc": 80,
+                "dynamika": 20,
+                "przeplywy": 50,
+                "hype": 10,
+            },
+            "przeplyw_opis": "test",
+        }]
+        stanowisko._cache.clear()
+        stanowisko._nastepne.clear()
+        stanowisko._inflight.clear()
+        stanowisko._serie_429.clear()
+        sciezka = Path(os.environ["PANEL_DZIENNIK"])
+        stanowisko.start(otwieracz=otwieracz, oceny=False)
+        wiersze = []
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                cykl = stanowisko._state["cykl"]
+                if sciezka.is_file():
+                    with sciezka.open(encoding="utf-8", newline="") as handle:
+                        wiersze = list(csv.DictReader(handle))
+                if cykl >= 3 and wiersze:
+                    break
+                time.sleep(0.05)
+        finally:
+            stanowisko.stop()
+        self.assertGreaterEqual(stanowisko._state["cykl"], 3)
+        self.assertEqual(len(wiersze), 1)
+        wiersz = wiersze[0]
+        self.assertEqual(wiersz["moneta"], "SOL")
+        self.assertEqual(wiersz["akcja"], "KUP")
+        self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertLessEqual(float(wiersz["udzial_kapitalu"]), 0.35)
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertIn("Wypłata środków jest zablokowana", wiersz["uzasadnienie"])
+        self.assertNotIn("WYPLATA", [wiersz["akcja"]])
+
+    def _ceny_wieku(self, teraz, wiek, blad="", jup=100.0, cex=(100.0, 100.0, 100.0)):
+        ceny = {}
+        for nazwa, cena in (
+            ("Jupiter", jup),
+            ("Binance", cex[0]),
+            ("OKX", cex[1]),
+            ("Kraken", cex[2]),
+        ):
+            ceny[nazwa] = {
+                "cena": None if wiek is None else cena,
+                "pobrano": None if wiek is None else teraz - wiek,
+                "blad": blad if nazwa == "OKX" else "",
+                "nieudane": bool(blad) and nazwa == "OKX",
+                "host": nazwa.lower(),
+            }
+        return ceny
+
+    def test_pomiar_progu_i_powrotu_swiezych_danych(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        start = "2026-11-28T04:35:00+00:00"
+
+        def krok(teraz, wiek, jup=100.0, cex=(100.0, 100.0, 100.0), blad=""):
+            radar = ocen_radar(self._ceny_wieku(teraz, wiek, blad, jup, cex), teraz=teraz)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, start)
+            return radar
+
+        radar = krok(0.0, None)
+        self.assertFalse(radar["swieze"])
+        krok(0.4, None)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 0.4)
+        self.assertEqual(widok["start_utc"], start)
+        self.assertEqual(widok["oceny_start"], 2)
+        self.assertEqual(widok["przerwy"], 0)
+        self.assertEqual(widok["oceny_jakosc"], 0)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 0)
+        self.assertAlmostEqual(widok["czas_startu_s"], 0.4)
+
+        radar = krok(0.8, 0.1)
+        self.assertTrue(radar["swieze"])
+        self.assertLess(abs(radar["luka"]), stanowisko.PROG_LUKI)
+        krok(1.2, 0.1, jup=100.0, cex=(102.0, 102.0, 102.0))
+        radar = krok(1.6, SWIEZOSC_S)
+        self.assertTrue(radar["swieze"])
+        self.assertEqual(pomiar["przerwy"], 0)
+
+        radar = krok(2.0, SWIEZOSC_S + 0.001)
+        self.assertFalse(radar["swieze"])
+        self.assertIn("nieświeża", radar["powod_wstrzymania"])
+        krok(2.4, SWIEZOSC_S + 0.6)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.4)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertEqual(widok["oceny_jakosc"], 2)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 2)
+        self.assertEqual(widok["oceny_sygnal"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.4)
+        self.assertIn("nieświeża", widok["najdluzsza_przyczyna"])
+
+        radar = krok(2.8, 0.1)
+        self.assertTrue(radar["swieze"])
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.8)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.8)
+        self.assertAlmostEqual(widok["najdluzsza_s"], 0.8)
+        self.assertIn("nieświeża", widok["najdluzsza_przyczyna"])
+        self.assertEqual(widok["oceny_start"], 2)
+        self.assertEqual(widok["oceny"], widok["oceny_start"] + widok["oceny_swieze"] + widok["oceny_jakosc"])
+        self.assertEqual(widok["oceny_swieze"], widok["oceny_bez_sygnalu"] + widok["oceny_sygnal"])
+        self.assertEqual(widok["procent_swieze"], round(100.0 * widok["oceny_swieze"] / widok["oceny"], 1))
+
+    def test_pomiar_oddziela_start_jakosc_i_brak_sygnalu(self):
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        przed = stanowisko._liczniki["pobrania"]
+
+        def krok(teraz, wiek, blad=""):
+            radar = ocen_radar(self._ceny_wieku(teraz, wiek, blad), teraz=teraz)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, "2026-11-28T04:36:00+00:00")
+            return radar
+
+        krok(10.0, None)
+        krok(10.4, 0.1)
+        krok(10.8, 0.1)
+        radar = krok(11.2, 0.2, blad="HTTP 429")
+        self.assertIn("HTTP 429", radar["powod_wstrzymania"])
+        krok(11.6, 0.1)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 11.6)
+        self.assertEqual(widok["oceny_start"], 1)
+        self.assertEqual(widok["oceny_bez_sygnalu"], 3)
+        self.assertEqual(widok["oceny_sygnal"], 0)
+        self.assertEqual(widok["oceny_jakosc"], 1)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 0.4)
+        self.assertIn("HTTP 429", widok["najdluzsza_przyczyna"])
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+
+    def _radar_stan(self, swieze, luka=0.0, blady=None):
+        blady = blady or {}
+        zrodla = []
+        for nazwa in ("Binance", "OKX", "Kraken"):
+            jest = swieze[nazwa]
+            zrodla.append({
+                "zrodlo": nazwa,
+                "swieza": jest,
+                "blad": blady.get(nazwa, ""),
+                "wiek_ms": None if jest else 4000,
+                "cena": 100.0,
+            })
+        jup = swieze["Jupiter"]
+        komplet = all(swieze.values())
+        return {
+            "swieze": komplet,
+            "luka": luka if komplet else None,
+            "jupiter_swieza": jup,
+            "jupiter_blad": blady.get("Jupiter", ""),
+            "jupiter_wiek_ms": None if jup else 4000,
+            "zrodla": zrodla,
+            "powod_wstrzymania": "test",
+        }
+
+    def test_przerwy_nakladajace_sie_nie_dubluja_czasu(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.PROG_LUKI, 0.004)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertLess(stanowisko.TIMEOUT_BINANCE_S, stanowisko.SWIEZOSC_S)
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        komplet = {"Jupiter": True, "Binance": True, "OKX": True, "Kraken": True}
+
+        def krok(teraz, swieze, blady=None):
+            radar = self._radar_stan(swieze, blady=blady)
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, radar, teraz, "2026-11-28T07:00:00+00:00")
+
+        krok(0.0, {nazwa: False for nazwa in komplet})
+        krok(0.4, komplet)
+        oba = dict(komplet)
+        oba["Jupiter"] = False
+        oba["Binance"] = False
+        krok(0.8, oba)
+        tylko_binance = dict(komplet)
+        tylko_binance["Binance"] = False
+        krok(1.6, tylko_binance)
+        krok(2.0, komplet)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.0)
+        self.assertEqual(widok["przerwy"], 1)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 1.2)
+        czasy = {item["zrodlo"]: item for item in widok["wedlug_zrodla"]}
+        self.assertEqual(czasy["Binance"]["przerwy"], 1)
+        self.assertAlmostEqual(czasy["Binance"]["czas_s"], 1.2)
+        self.assertEqual(czasy["Jupiter"]["przerwy"], 1)
+        self.assertAlmostEqual(czasy["Jupiter"]["czas_s"], 0.8)
+        self.assertEqual(czasy["OKX"]["przerwy"], 0)
+        self.assertAlmostEqual(czasy["OKX"]["czas_s"], 0.0)
+        suma = czasy["Binance"]["czas_s"] + czasy["Jupiter"]["czas_s"]
+        self.assertGreater(suma, widok["przerwy_czas_s"])
+        self.assertEqual(widok["oceny_bez_sygnalu"], 2)
+        self.assertEqual(widok["oceny_start"], 1)
+        przyczyny = {item["przyczyna"]: item for item in widok["wedlug_przyczyny"]}
+        self.assertAlmostEqual(przyczyny["Binance: nieświeża"]["czas_s"], 1.2)
+        self.assertAlmostEqual(przyczyny["Jupiter: nieświeża"]["czas_s"], 0.8)
+
+        krok(3.0, tylko_binance, {"Binance": "HTTP 451"})
+        krok(3.4, tylko_binance)
+        krok(3.8, komplet)
+        widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 3.8)
+        self.assertEqual(widok["przerwy"], 2)
+        self.assertAlmostEqual(widok["przerwy_czas_s"], 2.0)
+        czasy = {item["zrodlo"]: item for item in widok["wedlug_zrodla"]}
+        self.assertEqual(czasy["Binance"]["przerwy"], 2)
+        self.assertAlmostEqual(czasy["Binance"]["czas_s"], 2.0)
+        przyczyny = {item["przyczyna"]: item for item in widok["wedlug_przyczyny"]}
+        self.assertEqual(przyczyny["Binance: HTTP 451"]["przerwy"], 1)
+        self.assertAlmostEqual(przyczyny["Binance: HTTP 451"]["czas_s"], 0.4)
+        self.assertAlmostEqual(przyczyny["Binance: nieświeża"]["czas_s"], 1.6)
+
+    def test_martwy_adres_nie_zjada_budzetu(self):
+        proby = []
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.timeouts = []
+                self.sa = None
+                proby.append(self)
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, sa):
+                self.sa = sa
+                if sa[0] == "1.1.1.1":
+                    raise TimeoutError("martwy adres")
+
+            def close(self):
+                pass
+
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            if family == socket.AF_INET:
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", port)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("2.2.2.2", port)),
+                ]
+            raise socket.gaierror("brak")
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._ostatni_adres.pop("data-api.binance.vision", None)
+        try:
+            sock = stanowisko._gniazdo_tls("data-api.binance.vision", 443, stanowisko.TIMEOUT_BINANCE_S)
+        finally:
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+        self.assertEqual(proby[0].sa[0], "1.1.1.1")
+        self.assertLessEqual(proby[0].timeouts[0], stanowisko.LIMIT_ADRESU_S)
+        self.assertEqual(proby[1].sa[0], "2.2.2.2")
+        self.assertGreater(sock.timeouts[-1], stanowisko.LIMIT_ADRESU_S)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+
+    def test_odrzuca_nan_i_nieskonczonosc_w_udziale_kwocie_i_cenie(self):
+        ok = {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.01, "stop": -0.05}
+        for zly in (float("nan"), float("inf"), float("-inf")):
+            self.assertFalse(tripwire({**ok, "udzial": zly})["ok"])
+            self.assertFalse(tripwire({**ok, "poslizg": zly})["ok"])
+            self.assertFalse(tripwire({**ok, "stop": zly})["ok"])
+        self.assertTrue(math.isfinite(dobierz_udzial(float("nan"))))
+        self.assertLessEqual(dobierz_udzial(float("inf")), MAX_UDZIAL)
+        self.assertIsNone(stanowisko._liczba("NaN"))
+        self.assertIsNone(stanowisko._liczba(float("inf")))
+        self.assertIsNone(stanowisko._liczba(float("-inf")))
+        for zly in ("NaN", "Infinity", "-Infinity", float("nan"), float("inf"), float("-inf"), 0, -1):
+            with self.assertRaises(ValueError):
+                parsuj_binance({"price": zly})
+            with self.assertRaises(ValueError):
+                parsuj_jupiter({SOL_MINT: {"usdPrice": zly}})
+            with self.assertRaises(ValueError):
+                parsuj_okx({"data": [{"last": zly}]})
+            with self.assertRaises(ValueError):
+                parsuj_kraken({"result": {"SOLUSD": {"c": [zly, "1"]}}})
+        self.assertIsNone(luka_pul([
+            {"price_usd": float("inf"), "plynnosc_usd": 20_000},
+            {"price_usd": 10, "plynnosc_usd": 20_000},
+        ]))
+        teraz = 3000.0
+        radar = ocen_radar({
+            "Jupiter": {"cena": float("nan"), "pobrano": teraz, "blad": "", "nieudane": False},
+            "Binance": {"cena": float("inf"), "pobrano": teraz, "blad": "", "nieudane": False},
+            "OKX": {"cena": 100.0, "pobrano": teraz, "blad": "", "nieudane": False},
+            "Kraken": {"cena": 100.0, "pobrano": teraz, "blad": "", "nieudane": False},
+        }, teraz=teraz)
+        self.assertFalse(radar["swieze"])
+        self.assertIsNone(radar["luka"])
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000.0, teraz=teraz))
+        wspolne = dict(
+            akcja="KUP",
+            sciezka=Path(self._tmp.name) / "nan.csv",
+            shield=_shield_bazowy(),
+            radar=_radar(100.0, (100.2, 100.2, 100.2)),
+            czytaj_stan=False,
+        )
+        for udzial, kapital in ((float("nan"), 1000.0), (0.05, float("inf")), (float("inf"), 1000.0)):
+            wiersz = zlecenie_probne(udzial=udzial, kapital=kapital, **wspolne)
+            self.assertEqual(wiersz["status"], "ODRZUCONA")
+            self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+            self.assertEqual(wiersz["udzial_kapitalu"], "0.0000")
+            self.assertEqual(wiersz["kwota_usd"], "0.00")
+            self.assertNotIn("nan", wiersz["udzial_kapitalu"].lower())
+            self.assertNotIn("inf", wiersz["kwota_usd"].lower())
+
+    def test_brak_poprzedniej_decyzji_nie_blokuje_pierwszej(self):
+        radar = _radar(100.0, (102.0, 102.0, 102.0))
+        pierwsza = decyzja_luki(radar, _shield_bazowy(), 1000.0, teraz=15.0)
+        self.assertIsNotNone(pierwsza)
+        self.assertEqual(pierwsza["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(pierwsza["wyslano_on_chain"], "nie")
+        self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000.0, teraz=15.0 + 119.0))
+        kolejna = decyzja_luki(radar, _shield_bazowy(), 1000.0, teraz=15.0 + 120.0)
+        self.assertIsNotNone(kolejna)
+        self.assertEqual(kolejna["wyslano_on_chain"], "nie")
+        odrzucona = decyzja_luki(radar, _shield_bazowy(), float("inf"), teraz=400.0)
+        self.assertIsNotNone(odrzucona)
+        self.assertEqual(odrzucona["status"], "ODRZUCONA")
+        self.assertEqual(odrzucona["kwota_usd"], "0.00")
+
+    def test_rownolegly_zapis_csv_ma_jeden_naglowek_i_cale_wiersze(self):
+        sciezka = Path(self._tmp.name) / "rownolegly.csv"
+        start = threading.Barrier(8)
+
+        def praca(numer):
+            start.wait()
+            for krok in range(25):
+                stanowisko.dopisz_dziennik({
+                    "czas_utc": "2026-11-30T00:00:00+00:00",
+                    "moneta": f"M{numer}",
+                    "akcja": "KUP",
+                    "udzial_kapitalu": "0.0500",
+                    "kwota_usd": "50.00",
+                    "poslizg_max": "0.0150",
+                    "stop_loss": "-0.0500",
+                    "status": "ZATWIERDZONA_NIEWYSLANA",
+                    "wyslano_on_chain": "nie",
+                    "uzasadnienie": f"wiersz-{numer}-{krok}",
+                }, sciezka)
+
+        watki = [threading.Thread(target=praca, args=(numer,)) for numer in range(8)]
+        for watek in watki:
+            watek.start()
+        for watek in watki:
+            watek.join()
+        tekst = sciezka.read_text(encoding="utf-8")
+        linie = tekst.splitlines()
+        naglowek = ",".join(stanowisko.POLA_DZIENNIKA)
+        self.assertEqual(linie[0], naglowek)
+        self.assertEqual(linie.count(naglowek), 1)
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            wiersze = list(csv.DictReader(handle))
+        self.assertEqual(len(wiersze), 200)
+        self.assertEqual(
+            sorted(wiersz["uzasadnienie"] for wiersz in wiersze),
+            sorted(f"wiersz-{numer}-{krok}" for numer in range(8) for krok in range(25)),
+        )
+        self.assertTrue(all(wiersz["wyslano_on_chain"] == "nie" for wiersz in wiersze))
+        self.assertTrue(all(len(wiersz) == len(stanowisko.POLA_DZIENNIKA) for wiersz in wiersze))
+
+    def test_binance_jeden_budzet_na_dns_i_zapasowy_url(self):
+        odebrane = []
+        stanowisko._udane_url.pop("Binance", None)
+
+        def otwieracz(url, timeout=1):
+            odebrane.append((url, timeout))
+            time.sleep(min(1.5, max(0.0, float(timeout))))
+            raise TimeoutError(url)
+
+        t0 = time.monotonic()
+        wynik = stanowisko._pobierz_zrodlo(
+            "Binance",
+            stanowisko._BINANCE,
+            "parsuj_binance",
+            otwieracz,
+            stanowisko.TIMEOUT_BINANCE_S,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertGreaterEqual(len(odebrane), 1)
+        self.assertLessEqual(odebrane[0][1], stanowisko.TIMEOUT_BINANCE_S + 0.05)
+        if len(odebrane) > 1:
+            self.assertLess(odebrane[1][1], odebrane[0][1])
+            self.assertLess(odebrane[1][1], 1.3)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_BINANCE_S + 0.6)
+        self.assertIn("Timeout", wynik["blad"])
+        self.assertIsNone(wynik["cena"])
+
+        koniec = threading.Event()
+        wywolania = []
+        skonczone = {"n": 0}
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        klucze_proxy = (
+            "http_proxy", "https_proxy", "all_proxy",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        )
+        poprzednie_proxy = {klucz: os.environ.get(klucz) for klucz in klucze_proxy}
+        for klucz in klucze_proxy:
+            os.environ[klucz] = "http://proxy.invalid:9"
+        stanowisko._otwieracz_tls = None
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            wywolania.append(host)
+            try:
+                if family == socket.AF_INET6:
+                    raise socket.gaierror("brak")
+                if host == "data-api.binance.vision":
+                    time.sleep(0.15)
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.10", port))]
+                if host == "api.binance.com":
+                    koniec.wait(3.0)
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.20", port))]
+                raise AssertionError(host)
+            finally:
+                skonczone["n"] += 1
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                pass
+
+            def settimeout(self, value):
+                self.timeout = value
+
+            def connect(self, sa):
+                time.sleep(0.2)
+                raise TimeoutError("polaczenie")
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._udane_url.pop("Binance", None)
+        stanowisko._ostatni_adres.pop("data-api.binance.vision", None)
+        stanowisko._ostatni_adres.pop("api.binance.com", None)
+        try:
+            t0 = time.monotonic()
+            sieciowy = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                stanowisko.pobierz_z_naglowkami,
+                0.8,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            koniec.set()
+            czekaj = time.monotonic() + 1.0
+            while skonczone["n"] < len(wywolania) and time.monotonic() < czekaj:
+                time.sleep(0.01)
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            for klucz, wartosc in poprzednie_proxy.items():
+                if wartosc is None:
+                    os.environ.pop(klucz, None)
+                else:
+                    os.environ[klucz] = wartosc
+            stanowisko._otwieracz_tls = None
+        self.assertLess(elapsed, 1.6)
+        self.assertIn("api.binance.com", wywolania)
+        self.assertIn("data-api.binance.vision", wywolania)
+        self.assertNotIn("proxy.invalid", wywolania)
+        self.assertIsNone(sieciowy["cena"])
+        self.assertTrue(sieciowy["nieudane"])
+
+    def test_harmonogram_jupiter_i_porownania_co_400ms_przy_wolnym_http(self):
+        koniec = threading.Event()
+        znaczniki = []
+        przyrost = []
+        stanowisko._cache.clear()
+        stanowisko._nastepne.clear()
+        stanowisko._inflight.clear()
+        stanowisko._state["monety"] = []
+
+        def otwieracz(url, timeout=1):
+            przed = stanowisko._state["cykl"]
+            znaczniki.append((time.monotonic(), url))
+            granica = time.monotonic() + min(0.75, max(0.0, float(timeout)))
+            while time.monotonic() < granica:
+                if koniec.is_set():
+                    raise TimeoutError("stop")
+                time.sleep(0.05)
+            przyrost.append(stanowisko._state["cykl"] - przed)
+            if "jup.ag" in url:
+                return {SOL_MINT: {"usdPrice": 100.0}}
+            if "binance" in url:
+                return {"price": "100"}
+            if "okx.com" in url:
+                return {"data": [{"last": "100"}]}
+            if "kraken.com" in url:
+                return {"result": {"SOLUSD": {"c": ["100", "1"]}}}
+            raise AssertionError(url)
+
+        przed = stanowisko._liczniki["porownania"]
+        stanowisko.start(otwieracz=otwieracz, oceny=False)
+        momenty = []
+        ostatni = None
+        try:
+            granica = time.monotonic() + 2.6
+            while time.monotonic() < granica:
+                cykl = stanowisko._state["cykl"]
+                if cykl != ostatni:
+                    momenty.append(time.monotonic())
+                    ostatni = cykl
+                time.sleep(0.02)
+        finally:
+            koniec.set()
+            stanowisko.stop()
+            time.sleep(0.2)
+            stanowisko._cache.clear()
+        porownania = stanowisko._liczniki["porownania"] - przed
+        self.assertGreaterEqual(porownania, 4)
+        odstepy = [b - a for a, b in zip(momenty, momenty[1:])]
+        self.assertGreaterEqual(len(odstepy), 3)
+        srodek = sorted(odstepy)[len(odstepy) // 2]
+        self.assertGreater(srodek, 0.25)
+        self.assertLess(srodek, 0.6)
+        self.assertTrue(any(delta >= 1 for delta in przyrost))
+        jupiter = [moment for moment, url in znaczniki if "jup.ag" in url]
+        self.assertGreaterEqual(len(jupiter), 1)
+        self.assertLess(len(jupiter), porownania)
+        if len(jupiter) >= 2:
+            self.assertGreaterEqual(jupiter[1] - jupiter[0], stanowisko.INTERWAL_JUPITER_S - 0.25)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+
+    def test_fragmenty_odpowiedzi_i_kolejne_timeouty_dns(self):
+        cialo = b'{"price":"101.25"}'
+        przerwa = 0.08
+        budzet = 0.45
+        self.assertGreater(przerwa * len(cialo), 1.2)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.LIMIT_DNS, 8)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(3)
+        port = srv.getsockname()[1]
+        wyslane = {"n": 0}
+
+        def serwer():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(3)
+                conn.recv(65536)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for bajt in cialo:
+                    time.sleep(przerwa)
+                    conn.sendall(b"1\r\n" + bytes([bajt]) + b"\r\n")
+                    wyslane["n"] += 1
+                conn.sendall(b"0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                srv.close()
+
+        watek = threading.Thread(target=serwer, daemon=True)
+        watek.start()
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+        serie = dict(stanowisko._serie_429)
+        ostatnie = dict(stanowisko._ostatnie_udane)
+        liczniki = dict(stanowisko._liczniki)
+        inflight = set(stanowisko._inflight)
+        stara_pobrano = 50.0
+        stanowisko._cache["Binance"] = {
+            "zrodlo": "Binance",
+            "cena": 77.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": stara_pobrano,
+            "host": "data-api.binance.vision",
+        }
+        stanowisko._udane_url.pop("Binance", None)
+
+        def fragmenty(url, timeout=1):
+            del url, timeout
+            koniec = getattr(stanowisko._watek_deadline, "koniec", None)
+            if koniec is None:
+                koniec = time.monotonic() + budzet
+            polaczenie = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                polaczenie.request("GET", "/api/v3/ticker/price?symbol=SOLUSDT")
+                odpowiedz = polaczenie.getresponse()
+                surowe = stanowisko._odczytaj_odpowiedz(odpowiedz, koniec)
+            finally:
+                polaczenie.close()
+            return json.loads(surowe.decode("utf-8"))
+
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "Binance",
+                "https://data-api.binance.vision/api/v3/ticker/price?symbol=SOLUSDT",
+                "parsuj_binance",
+                fragmenty,
+                budzet,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(wynik["cena"])
+            self.assertTrue(wynik["nieudane"])
+            self.assertIn("Timeout", wynik["blad"])
+            self.assertLess(elapsed, 1.0)
+            self.assertGreater(elapsed, 0.3)
+            self.assertLess(wyslane["n"], len(cialo))
+
+            class _Gotowe:
+                def result(self):
+                    return wynik
+
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe())
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+            self.assertNotEqual(stanowisko._cache["Binance"]["cena"], 101.25)
+
+            def spozniony(url, timeout=1):
+                del url
+                time.sleep(max(0.0, float(timeout)) + 0.2)
+                return {"price": "140.5"}
+
+            stanowisko._cache["Binance"]["cena"] = 77.0
+            stanowisko._cache["Binance"]["pobrano"] = stara_pobrano
+            stanowisko._cache["Binance"]["nieudane"] = False
+            stanowisko._cache["Binance"]["blad"] = ""
+            pozno = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                spozniony,
+                0.2,
+            )
+            self.assertIsNone(pozno["cena"])
+            self.assertTrue(pozno["nieudane"])
+            self.assertIn("Timeout", pozno["blad"])
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", type("F", (), {"result": lambda self: pozno})())
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+
+            lewy, prawy = socket.socketpair()
+            budzik = stanowisko._Budzik(lewy.fileno(), time.monotonic() + 0.2)
+            try:
+                lewy.settimeout(2)
+                t_recv = time.monotonic()
+                try:
+                    dane = lewy.recv(16)
+                except OSError:
+                    dane = None
+                self.assertLess(time.monotonic() - t_recv, 0.8)
+                self.assertTrue(budzik.odpalony)
+                self.assertFalse(dane)
+            finally:
+                budzik.anuluj()
+                lewy.close()
+                prawy.close()
+
+            blokada = threading.Event()
+            licznik = {"n": 0}
+            oryginal_info = socket.getaddrinfo
+
+            def info(host, port, family=0, socktype=0, proto=0, flags=0):
+                del host, family, socktype, proto, flags
+                licznik["n"] += 1
+                blokada.wait(5)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.9", port))]
+
+            socket.getaddrinfo = info
+            try:
+                proby = stanowisko.LIMIT_DNS + 12
+                bledy = 0
+                for _ in range(proby):
+                    try:
+                        stanowisko._getaddrinfo_limit(
+                            "quota.invalid", 443, socket.AF_INET, 0.08
+                        )
+                    except TimeoutError:
+                        bledy += 1
+                czekaj = time.monotonic() + 1.0
+                while licznik["n"] < stanowisko.LIMIT_DNS and time.monotonic() < czekaj:
+                    time.sleep(0.01)
+                self.assertEqual(bledy, proby)
+                self.assertEqual(licznik["n"], stanowisko.LIMIT_DNS)
+                zywe = [
+                    watek_dns for watek_dns in threading.enumerate()
+                    if watek_dns.name.startswith("dns-quota.invalid") and watek_dns.is_alive()
+                ]
+                self.assertLessEqual(len(zywe), stanowisko.LIMIT_DNS)
+                przed = licznik["n"]
+                t_szybki = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    stanowisko._getaddrinfo_limit("quota.invalid", 443, socket.AF_INET, 1.0)
+                self.assertLess(time.monotonic() - t_szybki, 0.1)
+                self.assertEqual(licznik["n"], przed)
+            finally:
+                blokada.set()
+                czekaj = time.monotonic() + 2.0
+                while time.monotonic() < czekaj:
+                    zywe = [
+                        watek_dns for watek_dns in threading.enumerate()
+                        if watek_dns.name.startswith("dns-") and watek_dns.is_alive()
+                    ]
+                    if not zywe:
+                        break
+                    time.sleep(0.01)
+                socket.getaddrinfo = oryginal_info
+                self.assertFalse(any(
+                    watek_dns.name.startswith("dns-") and watek_dns.is_alive()
+                    for watek_dns in threading.enumerate()
+                ))
+        finally:
+            watek.join(timeout=2)
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._serie_429.clear()
+            stanowisko._serie_429.update(serie)
+            stanowisko._ostatnie_udane.clear()
+            stanowisko._ostatnie_udane.update(ostatnie)
+            stanowisko._liczniki.clear()
+            stanowisko._liczniki.update(liczniki)
+            stanowisko._inflight.clear()
+            stanowisko._inflight.update(inflight)
+
+
+if __name__ == "__main__":
+    unittest.main()

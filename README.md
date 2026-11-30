@@ -7,13 +7,72 @@ Lokalny panel WWW statusu sieci skanera Solana: status usług, historia i alerty
 - Python 3.10 lub nowszy
 - wyłącznie biblioteka standardowa (bez dodatkowych pakietów)
 
-## Uruchomienie
+## Uruchomienie na Linux Mint
+
+W terminalu wejdź do katalogu, w którym leży `app.py`, i uruchom panel. Nasłuch jest tylko na tym komputerze.
+
+```bash
+cd /home/maly/maly-solana-panel
+python3 app.py
+```
+
+Jeśli repozytorium leży gdzie indziej, zamiast tej ścieżki podaj katalog z plikiem `app.py`. W przeglądarce na tym samym laptopie otwórz:
+
+http://127.0.0.1:8766
+
+## Jedno zlecenie próbne
+
+Przy włączonym panelu, w drugim terminalu:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8766/api/zlecenie-probne \
+  -H 'Content-Type: application/json' \
+  -d '{"akcja":"KUP","udzial":0.05}'
+```
+
+To zapis DRY_RUN: 5% kapitału, poślizg maksymalny 1,5%, stop-loss −5%. Odpowiedź ma `wyslano_on_chain` równe `nie` i status `ZATWIERDZONA_NIEWYSLANA`. Panel nie przyjmuje klucza i nie wysyła transakcji.
+
+Historia tego wpisu:
+
+```bash
+tail -n 5 "$HOME/maly-solana-panel/historia/uzasadnienia.csv"
+```
+
+Ten sam wiersz widać w przeglądarce w sekcji „Dziennik uzasadnień”. Wypłata nadal jest odrzucana:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8766/api/wyplata
+```
+
+Odpowiedź to `403`.
+
+## Aktualizacja na Linux Mint
+
+W katalogu z `app.py`:
+
+```bash
+cd /home/maly/maly-solana-panel
+git fetch origin cursor/stanowisko-transakcyjne-0271
+git checkout cursor/stanowisko-transakcyjne-0271
+git pull --ff-only origin cursor/stanowisko-transakcyjne-0271
+python3 -m unittest test_stanowisko.py
+```
+
+Zatrzymaj działający panel klawiszami Ctrl+C w jego terminalu i uruchom go ponownie:
 
 ```bash
 python3 app.py
 ```
 
-Panel otwiera się pod adresem http://127.0.0.1:8766.
+Adres w przeglądarce: http://127.0.0.1:8766
+
+Istniejący plik `~/maly-solana-panel/historia/uzasadnienia.csv` zostaje. Aktualizacja tylko dopisuje nowe wiersze.
+
+## Stanowisko transakcyjne
+
+Osiem agentów (Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor) porównuje cenę SOL z Jupitera z Binance, OKX i Krakenem co 400 ms. To porównanie nie wysyła zapytań HTTP. Binance, OKX i Kraken są pobierane co 1 s. Jupiter idzie na `https://lite-api.jup.ag/price/v3` co 2 s, bo keyless ma budżet 0,5 zapytania na sekundę (5 zapytań w oknie około 10 s). Gdy zostaje co najwyżej jeden wolny slot, następne zapytanie czeka do `x-ratelimit-reset` plus 1 s, żeby nie wejść w pełne okno. Po HTTP 429 źródło czeka co najmniej tyle, ile wskaże Retry-After albo ten sam reset z zapasem, a kolejne odmowy wydłużają przerwę. Próg świeżości zostaje 2,5 s. Ta sama pętla liczy, w ilu ocenach wszystkie cztery ceny są świeże, oraz przerwy przez błędne albo nieświeże dane, z rozbiciem na źródło i przyczynę. Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie. Brak danych na starcie i zwykły brak sygnału strategii są liczone osobno. Binance czyta `data-api.binance.vision` z limitem 2,2 s, bo krótszy limit ucinał odpowiedź, a `api.binance.com` zwraca HTTP 451 i nie zastępuje ceny. Błędna albo nieświeża cena nie wchodzi do sygnału, a Conductor podaje powód wstrzymania. Wiek liczy się od ostatniego poprawnego pobrania. Panel pokazuje liczbę zapytań Jupitera, liczbę odpowiedzi 429, czas kolejnego ponowienia i czas ostatniego poprawnego pobrania. OKX jest łączone najpierw po IPv4, z włączonym sprawdzaniem certyfikatu TLS. Scanner V2 i Monitor V4 czytają lokalne CSV i nie wołają Jupitera. Monety ze skanera są oceniane w pięciu wymiarach: luki, płynność, dynamika, przepływy i hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i oznaki honeypotu.
+
+Tripwire przepuszcza wyłącznie decyzje KUP albo SPRZEDAJ: maksymalnie 35% kapitału, poślizg 1,5%, stop-loss −5%. Harvest zapisuje uzasadnienie w dzienniku. Wypłata środków jest zablokowana, a panel nie podpisuje transakcji on-chain.
 
 ## Dane na laptopie
 
@@ -36,3 +95,5 @@ Gdy zmienne nie są ustawione (albo są puste), panel używa dotychczasowych war
 | `PANEL_PORT` | `8766` | Port nasłuchu panelu |
 | `PANEL_BASE_DIR` | `/home/maly/trading-bots/solana-scanner` | Katalog danych skanera (pliki CSV) |
 | `PANEL_TELEGRAM_ENV` | `/home/maly/trading-bots/solana-scanner/telegram.env` | Ścieżka do pliku `telegram.env` |
+| `PANEL_KAPITAL_USD` | `1000` | Kapitał, od którego liczony jest udział decyzji (nie saldo portfela) |
+| `PANEL_DZIENNIK` | `~/maly-solana-panel/historia/uzasadnienia.csv` | Dziennik uzasadnień decyzji |
