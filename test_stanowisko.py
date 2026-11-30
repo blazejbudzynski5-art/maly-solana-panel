@@ -2127,6 +2127,226 @@ class TestStanowisko(unittest.TestCase):
         finally:
             stanowisko._jupiter_reset_do = None
 
+    def test_dns_bez_adresow_zapasowy_url_i_suma_etapow(self):
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.LIMIT_DIAGNOSTYKI, 500)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+
+        def brak_adresow(host, port, family=0, socktype=0, proto=0, flags=0):
+            del host, port, family, socktype, proto, flags
+            raise socket.gaierror("brak adresu")
+
+        socket.getaddrinfo = brak_adresow
+        stanowisko._otwieracz_tls = None
+        try:
+            dns = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                0.8,
+            )
+        finally:
+            socket.getaddrinfo = oryginal_info
+            stanowisko._otwieracz_tls = None
+        self.assertTrue(dns["nieudane"])
+        self.assertIn("brak adresu", dns["blad"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["etap"], "dns")
+        self.assertEqual(proba["naglowki_s"], 0.0)
+        self.assertEqual(proba["tcp_s"], 0.0)
+        self.assertEqual(proba["tls_s"], 0.0)
+        self.assertEqual(proba["wczesniejsze"], [])
+        self._assert_etapy_nie_nachodza(proba)
+
+        katalog = Path(self._tmp.name) / "tls-kolejny"
+        katalog.mkdir(exist_ok=True)
+        cert = katalog / "cert.pem"
+        klucz = katalog / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", str(klucz), "-out", str(cert),
+                "-days", "1", "-nodes",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        rezerwa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        rezerwa.bind(("127.0.0.1", 0))
+        port_tcp = rezerwa.getsockname()[1]
+        rezerwa.close()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(3)
+        port_tls = srv.getsockname()[1]
+
+        def zamyka_tls():
+            try:
+                polaczenie, _ = srv.accept()
+            except OSError:
+                srv.close()
+                return
+            try:
+                polaczenie.close()
+            finally:
+                srv.close()
+
+        watek = threading.Thread(target=zamyka_tls, daemon=True)
+        watek.start()
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            if family == socket.AF_INET6:
+                raise socket.gaierror("brak")
+            time.sleep(0.02)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+
+        socket.getaddrinfo = info
+        stanowisko._udane_url.pop("Binance", None)
+        stanowisko._diagnostyka.clear()
+        stanowisko._otwieracz_tls = None
+        try:
+            kolejny = stanowisko._pobierz_zrodlo(
+                "Binance",
+                (
+                    f"https://tcp.etap.test:{port_tcp}/api/v3/ticker/price?symbol=SOLUSDT",
+                    f"https://tls.etap.test:{port_tls}/api/v3/ticker/price?symbol=SOLUSDT",
+                ),
+                "parsuj_binance",
+                stanowisko.pobierz_z_naglowkami,
+                2.0,
+            )
+        finally:
+            socket.getaddrinfo = oryginal_info
+            stanowisko._otwieracz_tls = None
+            stanowisko._udane_url.pop("Binance", None)
+            try:
+                srv.close()
+            except OSError:
+                pass
+            watek.join(timeout=2)
+        self.assertTrue(kolejny["nieudane"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["etap"], "tls")
+        self.assertEqual(len(proba["wczesniejsze"]), 1)
+        self.assertEqual(proba["wczesniejsze"][0]["etap"], "tcp")
+        self.assertIn("refused", proba["wczesniejsze"][0]["blad"].lower())
+        self.assertNotIn("refused", proba["blad"].lower())
+        self.assertGreater(proba["tcp_s"], 0.0)
+        self.assertGreater(proba["tls_s"], 0.0)
+        self.assertEqual(proba["naglowki_s"], 0.0)
+        self._assert_etapy_nie_nachodza(proba)
+
+        def kontekst():
+            ctx = ssl.create_default_context(cafile=str(cert))
+            if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+                raise RuntimeError("weryfikacja TLS jest wymagana")
+            return ctx
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(4)
+        port = srv.getsockname()[1]
+
+        def po_handshake():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(klucz))
+            try:
+                polaczenie, _ = srv.accept()
+            except OSError:
+                srv.close()
+                return
+            tls = None
+            try:
+                tls = ctx.wrap_socket(polaczenie, server_side=True)
+                tls.settimeout(2)
+                try:
+                    tls.recv(65536)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            finally:
+                for gniazdo in (tls, polaczenie):
+                    if gniazdo is None:
+                        continue
+                    try:
+                        gniazdo.close()
+                    except OSError:
+                        pass
+                srv.close()
+
+        watek = threading.Thread(target=po_handshake, daemon=True)
+        watek.start()
+        oryginal_send = http.client.HTTPConnection.send
+        oryginal_kontekst = stanowisko._kontekst_tls
+
+        def info_localhost(host, port, family=0, socktype=0, proto=0, flags=0):
+            if family == socket.AF_INET6:
+                raise socket.gaierror("brak")
+            time.sleep(0.05)
+            return oryginal_info(host, port, socket.AF_INET, socktype, proto, flags)
+
+        def send(self, data):
+            if self.sock is None:
+                self.connect()
+            raise BrokenPipeError(32, "Broken pipe")
+
+        socket.getaddrinfo = info_localhost
+        http.client.HTTPConnection.send = send
+        stanowisko._kontekst_tls = kontekst
+        stanowisko._otwieracz_tls = None
+        stanowisko._diagnostyka.clear()
+        try:
+            wyslanie = stanowisko._pobierz_zrodlo(
+                "Kraken",
+                f"https://localhost:{port}/0/public/Ticker?pair=SOLUSD",
+                "parsuj_kraken",
+                stanowisko.pobierz_z_naglowkami,
+                2.0,
+            )
+        finally:
+            http.client.HTTPConnection.send = oryginal_send
+            socket.getaddrinfo = oryginal_info
+            stanowisko._kontekst_tls = oryginal_kontekst
+            stanowisko._otwieracz_tls = None
+            try:
+                srv.close()
+            except OSError:
+                pass
+            watek.join(timeout=2)
+        self.assertTrue(wyslanie["nieudane"])
+        self.assertTrue(wyslanie["blad"].startswith("rozłączenie:"))
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["etap"], "naglowki")
+        self.assertGreater(proba["dns_s"], 0.04)
+        self.assertGreater(proba["tcp_s"], 0.0)
+        self.assertGreater(proba["tls_s"], 0.0)
+        self.assertGreater(proba["naglowki_s"], 0.0)
+        self.assertLess(proba["naglowki_s"], proba["dns_s"])
+        self._assert_etapy_nie_nachodza(proba)
+
+    def _assert_etapy_nie_nachodza(self, proba):
+        suma = (
+            proba["dns_s"] + proba["tcp_s"] + proba["tls_s"]
+            + proba["naglowki_s"] + proba["body_s"]
+        )
+        self.assertLessEqual(suma, proba["uzyto_s"] + 0.05)
+        self.assertGreaterEqual(proba["uzyto_s"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -368,6 +368,7 @@ class _ProbaPobrania:
         self.naglowki = 0.0
         self.body = 0.0
         self.przerwany = ""
+        self.wczesniejsze: list[dict] = []
 
 
 def _proba_biezaca() -> _ProbaPobrania | None:
@@ -386,6 +387,36 @@ def _przerwij_etap(pole: str) -> None:
     if proba is None or proba.przerwany:
         return
     proba.przerwany = pole
+
+
+def _resetuj_etap_url(poprzedni_blad: str = "") -> None:
+    """Zapasowy URL zaczyna etap od nowa. Wcześniejszy błąd zostaje obok."""
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    if proba.przerwany or poprzedni_blad:
+        proba.wczesniejsze.append({
+            "etap": proba.przerwany or etap_przerwania(poprzedni_blad),
+            "blad": poprzedni_blad,
+        })
+        if len(proba.wczesniejsze) > 8:
+            del proba.wczesniejsze[:-8]
+    proba.przerwany = ""
+
+
+def _czas_polaczenia(proba: _ProbaPobrania | None) -> float:
+    if proba is None:
+        return 0.0
+    return proba.dns + proba.tcp + proba.tls
+
+
+def _dolicz_naglowki_poza_polaczeniem(start: float, polaczenie_przed: float) -> None:
+    """Czas request() obejmuje DNS, TCP i TLS. Do nagłówków idzie tylko reszta."""
+    proba = _proba_biezaca()
+    if proba is None or proba.przerwany:
+        return
+    polaczenie = max(0.0, _czas_polaczenia(proba) - polaczenie_przed)
+    proba.naglowki += max(0.0, time.monotonic() - start - polaczenie)
 
 
 def etap_przerwania(blad: str, zmierzony: str = "") -> str:
@@ -543,6 +574,7 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
         _przerwij_etap("dns")
         raise URLError(exc) from exc
     if not adresy:
+        _przerwij_etap("dns")
         raise URLError(f"brak adresu dla {host}")
     with _adres_lock:
         wybrany = _ostatni_adres.get(host)
@@ -627,15 +659,15 @@ class _PolaczenieTLS(http.client.HTTPSConnection):
         raise
 
     def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
+        proba = _proba_biezaca()
+        przed = _czas_polaczenia(proba)
         t0 = time.monotonic()
         try:
             super().request(method, url, body, headers, encode_chunked=encode_chunked)
         except BaseException as exc:
-            proba = _proba_biezaca()
-            if proba is None or not proba.przerwany:
-                _dolicz_etap("naglowki", t0)
-                if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    _przerwij_etap("naglowki")
+            _dolicz_naglowki_poza_polaczeniem(t0, przed)
+            if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _przerwij_etap("naglowki")
             self._przeksztalc_przerwanie(exc, naglowki=False)
 
     def getresponse(self):
@@ -1039,7 +1071,9 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
 def _pobierz_zrodlo_do_deadline(
     nazwa, parser, urls, otwieracz, koniec, blad, retry_after, reset_za, pozostalo
 ):
+    poprzedni_blad = ""
     for url in urls:
+        _resetuj_etap_url(poprzedni_blad)
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
             blad = "deadline: koniec czasu pobrania"
@@ -1078,12 +1112,14 @@ def _pobierz_zrodlo_do_deadline(
             retry_after = retry_after_z_naglowka(naglowki) if error.code == 429 else None
             reset_za = reset_za_z_naglowka(naglowki)
             pozostalo = pozostalo_z_naglowka(naglowki)
+            poprzedni_blad = blad
             continue
         except Exception as error:
             blad = _blad_pobrania(error)
             retry_after = None
             reset_za = None
             pozostalo = None
+            poprzedni_blad = blad
             continue
     return {
         "zrodlo": nazwa,
@@ -1494,6 +1530,7 @@ def _zapisz_probe(wynik: dict | None) -> None:
         "uzyto_s": round(max(0.0, teraz - proba.start), 6),
         "zostalo_s": round(max(0.0, proba.koniec - teraz), 6),
         "budzet_s": round(proba.budzet, 6),
+        "wczesniejsze": [dict(item) for item in proba.wczesniejsze],
     }
     with _lock:
         _diagnostyka.append(rekord)

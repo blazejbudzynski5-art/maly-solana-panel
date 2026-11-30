@@ -449,11 +449,15 @@ function renderDiagnostyka(diag){
   " s, TLS " + plNum(item.tls_s, 4) + " s, nagłówki " + plNum(item.naglowki_s, 4) +
   " s, body " + plNum(item.body_s, 4) + " s (" + item.proby + " prób)"
  );
- const bledy = (diag.ostatnie_bledy || []).map(item =>
-  item.zrodlo + ", etap " + (item.etap || "brak") +
-  ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
-  (item.blad ? " — " + item.blad : "")
- );
+ const bledy = (diag.ostatnie_bledy || []).map(item => {
+  const wczesniej = (item.wczesniejsze || []).map(poprzedni =>
+   (poprzedni.etap || "brak") + (poprzedni.blad ? ": " + poprzedni.blad : "")
+  );
+  return item.zrodlo + ", etap " + (item.etap || "brak") +
+   ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
+   (item.blad ? " — " + item.blad : "") +
+   (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");
+ });
  linia.textContent =
   "Diagnostyka pobierania, " + (diag.proby ?? 0) + " z " + (diag.limit ?? 500) +
   " ostatnich prób. " + (zrodla.length ? zrodla.join("; ") : "brak pomiaru etapów") +
