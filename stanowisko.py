@@ -523,8 +523,45 @@ class _PolaczenieTLS(http.client.HTTPSConnection):
             if nasze and not isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise _KoniecCzasu("koniec czasu pobrania") from exc
             raise
+        self._maly_budzik = budzik
+        self._maly_koniec = koniec
         _budzik_gniazda[self.sock] = budzik
         _koniec_gniazda[self.sock] = koniec
+
+    def _nasz_koniec(self) -> bool:
+        budzik = getattr(self, "_maly_budzik", None)
+        if budzik is not None and budzik.odpalony:
+            return True
+        koniec = getattr(self, "_maly_koniec", None)
+        if koniec is None:
+            koniec = getattr(_watek_deadline, "koniec", None)
+        return koniec is not None and time.monotonic() >= koniec
+
+    def _przeksztalc_przerwanie(self, exc: BaseException, *, naglowki: bool) -> None:
+        """Budzik przy nagłówkach zamyka gniazdo i wygląda jak rozłączenie serwera."""
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, _KoniecCzasu)):
+            raise
+        objaw = isinstance(
+            exc,
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError),
+        ) or _tekst_rozlaczenia(str(exc))
+        if (naglowki and isinstance(exc, TimeoutError)) or (
+            self._nasz_koniec() and (isinstance(exc, TimeoutError) or objaw)
+        ):
+            raise _KoniecCzasu("koniec czasu pobrania") from exc
+        raise
+
+    def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
+        try:
+            super().request(method, url, body, headers, encode_chunked=encode_chunked)
+        except BaseException as exc:
+            self._przeksztalc_przerwanie(exc, naglowki=False)
+
+    def getresponse(self):
+        try:
+            return super().getresponse()
+        except BaseException as exc:
+            self._przeksztalc_przerwanie(exc, naglowki=True)
 
 
 class _ObslugaTLS(HTTPSHandler):
@@ -893,8 +930,7 @@ def _pobierz_zrodlo_do_deadline(
     for url in urls:
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
-            if blad == "brak odpowiedzi":
-                blad = "deadline: koniec czasu pobrania"
+            blad = "deadline: koniec czasu pobrania"
             break
         try:
             surowe = otwieracz(url, timeout=zostalo)
@@ -907,8 +943,7 @@ def _pobierz_zrodlo_do_deadline(
                 raise ValueError("cena nie jest skończoną liczbą dodatnią")
             teraz = time.monotonic()
             if teraz > koniec:
-                if blad == "brak odpowiedzi":
-                    blad = "deadline: koniec czasu pobrania"
+                blad = "deadline: koniec czasu pobrania"
                 break
             _udane_url[nazwa] = url
             return {
