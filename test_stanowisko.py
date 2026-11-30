@@ -5,6 +5,7 @@ import math
 import os
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -102,6 +103,7 @@ class TestStanowisko(unittest.TestCase):
 
     def setUp(self):
         stanowisko._cooldown.clear()
+        stanowisko._jupiter_reset_do = None
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -1294,7 +1296,8 @@ class TestStanowisko(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertIsNone(wynik["cena"])
             self.assertTrue(wynik["nieudane"])
-            self.assertIn("Timeout", wynik["blad"])
+            self.assertIn("deadline", wynik["blad"])
+            self.assertNotIn("Connection reset", wynik["blad"])
             self.assertLess(elapsed, 1.0)
             self.assertGreater(elapsed, 0.3)
             self.assertLess(wyslane["n"], len(cialo))
@@ -1327,7 +1330,8 @@ class TestStanowisko(unittest.TestCase):
             )
             self.assertIsNone(pozno["cena"])
             self.assertTrue(pozno["nieudane"])
-            self.assertIn("Timeout", pozno["blad"])
+            self.assertIn("deadline", pozno["blad"])
+            self.assertNotIn("rozłączenie", pozno["blad"])
             stanowisko._inflight.add("Binance")
             stanowisko._po_pobraniu("Binance", type("F", (), {"result": lambda self: pozno})())
             self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
@@ -1417,6 +1421,463 @@ class TestStanowisko(unittest.TestCase):
             stanowisko._liczniki.update(liczniki)
             stanowisko._inflight.clear()
             stanowisko._inflight.update(inflight)
+
+    def test_okx_1_4s_przechodzi_a_po_2_2s_nie_odswieza_cache(self):
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.timeout_pobrania("OKX"), 2.2)
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), stanowisko.TIMEOUT_POBRANIA_S)
+        self.assertEqual(stanowisko.timeout_pobrania("Jupiter"), stanowisko.TIMEOUT_POBRANIA_S)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertLess(stanowisko.TIMEOUT_OKX_S, stanowisko.SWIEZOSC_S)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        url = "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT"
+        odebrane = []
+
+        def wolny(adres, timeout=1):
+            odebrane.append(float(timeout))
+            time.sleep(1.4)
+            return {"data": [{"last": "101.5"}]}
+
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        stara_pobrano = 40.0
+        stanowisko._cache["OKX"] = {
+            "zrodlo": "OKX",
+            "cena": 80.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": stara_pobrano,
+            "host": "www.okx.com",
+        }
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX", url, "parsuj_okx", wolny, stanowisko.timeout_pobrania("OKX")
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(len(odebrane), 1)
+            self.assertAlmostEqual(odebrane[0], stanowisko.TIMEOUT_OKX_S, delta=0.05)
+            self.assertGreater(elapsed, 1.3)
+            self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+            self.assertAlmostEqual(wynik["cena"], 101.5)
+            self.assertFalse(wynik["nieudane"])
+            self.assertEqual(wynik["blad"], "")
+
+            class _Gotowe:
+                def __init__(self, wartosc):
+                    self._wartosc = wartosc
+
+                def result(self):
+                    return self._wartosc
+
+            stanowisko._inflight.add("OKX")
+            stanowisko._po_pobraniu("OKX", _Gotowe(wynik))
+            self.assertAlmostEqual(stanowisko._cache["OKX"]["cena"], 101.5)
+
+            def za_pozno(adres, timeout=1):
+                time.sleep(max(0.0, float(timeout)) + 0.08)
+                return {"data": [{"last": "150"}]}
+
+            stanowisko._cache["OKX"] = {
+                "zrodlo": "OKX",
+                "cena": 80.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "www.okx.com",
+            }
+            t1 = time.monotonic()
+            pozno = stanowisko._pobierz_zrodlo(
+                "OKX", url, "parsuj_okx", za_pozno, stanowisko.timeout_pobrania("OKX")
+            )
+            elapsed_pozno = time.monotonic() - t1
+            self.assertIsNone(pozno["cena"])
+            self.assertTrue(pozno["nieudane"])
+            self.assertTrue(pozno["blad"].startswith("deadline:"))
+            self.assertNotIn("Connection reset", pozno["blad"])
+            self.assertNotIn("rozłączenie", pozno["blad"])
+            self.assertGreater(elapsed_pozno, stanowisko.TIMEOUT_OKX_S)
+            self.assertLess(elapsed_pozno, stanowisko.TIMEOUT_OKX_S + 0.6)
+            stanowisko._inflight.add("OKX")
+            stanowisko._po_pobraniu("OKX", _Gotowe(pozno))
+            self.assertEqual(stanowisko._cache["OKX"]["cena"], 80.0)
+            self.assertEqual(stanowisko._cache["OKX"]["pobrano"], stara_pobrano)
+            self.assertEqual(
+                stanowisko.klucz_przyczyny("OKX", pozno["blad"], 400, False),
+                "OKX: deadline",
+            )
+
+            def reset(adres, timeout=1):
+                del adres, timeout
+                raise URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+            rozlaczenie = stanowisko._pobierz_zrodlo("OKX", url, "parsuj_okx", reset, 0.3)
+            self.assertIn("rozłączenie", rozlaczenie["blad"])
+            self.assertIn("URLError", rozlaczenie["blad"])
+            self.assertIn("Connection reset", rozlaczenie["blad"])
+            self.assertNotIn("deadline", rozlaczenie["blad"])
+            self.assertEqual(
+                stanowisko.klucz_przyczyny("OKX", rozlaczenie["blad"], 400, False),
+                "OKX: rozłączenie",
+            )
+            eof = ssl.SSLEOFError("EOF occurred in violation of protocol (_ssl.c:1000)")
+            self.assertIn("rozłączenie", stanowisko._blad_pobrania(eof))
+            self.assertNotIn("deadline", stanowisko._blad_pobrania(eof))
+            self.assertTrue(
+                stanowisko._blad_pobrania(
+                    stanowisko._KoniecCzasu("koniec czasu pobrania")
+                ).startswith("deadline:")
+            )
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+
+    def test_jupiter_oddziela_reset_okna_od_bledu_pobrania(self):
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("Oczekiwanie na reset okna", html)
+        self.assertIn("Błąd pobrania", html)
+        self.assertIn("budzet.budzet_na_s ?? 0.5", html)
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+        try:
+            sukces = {
+                "zrodlo": "Jupiter",
+                "cena": 100.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": time.monotonic(),
+                "czas_utc": "2026-11-30T18:00:00+00:00",
+                "reset_za": 6.0,
+                "pozostalo": 0.0,
+                "retry_after": None,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(sukces))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "")
+            self.assertGreater(budzet["oczekiwanie_reset_s"], 6)
+            self.assertLess(budzet["oczekiwanie_reset_s"], 8)
+            self.assertEqual(budzet["interwal_s"], 2.0)
+            self.assertEqual(budzet["budzet_na_s"], 0.5)
+
+            odmowa = {
+                "zrodlo": "Jupiter",
+                "cena": None,
+                "blad": "HTTP 429",
+                "nieudane": True,
+                "pobrano": None,
+                "reset_za": 3.0,
+                "pozostalo": 0.0,
+                "retry_after": 5.0,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(odmowa))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "HTTP 429")
+            self.assertGreater(budzet["oczekiwanie_reset_s"], 3)
+            self.assertLess(budzet["oczekiwanie_reset_s"], 5)
+            self.assertNotIn("HTTP 429", str(budzet["oczekiwanie_reset_s"]))
+
+            deadline = {
+                "zrodlo": "Jupiter",
+                "cena": None,
+                "blad": "deadline: koniec czasu pobrania",
+                "nieudane": True,
+                "pobrano": None,
+                "reset_za": None,
+                "pozostalo": None,
+                "retry_after": None,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(deadline))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "deadline: koniec czasu pobrania")
+            self.assertIsNone(budzet["oczekiwanie_reset_s"])
+            self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._jupiter_reset_do = None
+
+    def test_naglowki_https_deadline_a_wczesniejsze_rozlaczenie_zostaje(self):
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        katalog = Path(self._tmp.name) / "tls-naglowki"
+        katalog.mkdir(exist_ok=True)
+        cert = katalog / "cert.pem"
+        klucz = katalog / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", str(klucz), "-out", str(cert),
+                "-days", "1", "-nodes",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        def kontekst():
+            ctx = ssl.create_default_context(cafile=str(cert))
+            if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+                raise RuntimeError("weryfikacja TLS jest wymagana")
+            return ctx
+
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = kontekst
+        stanowisko._otwieracz_tls = None
+        cache = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+        stara_pobrano = 40.0
+
+        def postaw(opoznienie):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(4)
+            port = srv.getsockname()[1]
+            odebrano = threading.Event()
+
+            def praca():
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=str(cert), keyfile=str(klucz))
+                try:
+                    polaczenie, _ = srv.accept()
+                except OSError:
+                    srv.close()
+                    return
+                tls = None
+                try:
+                    tls = ctx.wrap_socket(polaczenie, server_side=True)
+                    tls.settimeout(3)
+                    try:
+                        tls.recv(65536)
+                    except OSError:
+                        pass
+                    odebrano.set()
+                    if opoznienie:
+                        time.sleep(opoznienie)
+                        try:
+                            tls.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                b"Content-Length: 15\r\nConnection: close\r\n\r\n"
+                                b'{"price":"150"}'
+                            )
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+                finally:
+                    for gniazdo in (tls, polaczenie):
+                        if gniazdo is None:
+                            continue
+                        try:
+                            gniazdo.close()
+                        except OSError:
+                            pass
+                    srv.close()
+
+            watek = threading.Thread(target=praca, daemon=True)
+            watek.start()
+            return port, odebrano, watek
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            port, odebrano, watek = postaw(1.5)
+            stanowisko._cache["Binance"] = {
+                "zrodlo": "Binance",
+                "cena": 77.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "localhost",
+            }
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "Binance",
+                f"https://localhost:{port}/api/v3/ticker/price?symbol=SOLUSDT",
+                "parsuj_binance",
+                stanowisko.pobierz_z_naglowkami,
+                0.55,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertTrue(odebrano.wait(2))
+            self.assertTrue(wynik["blad"].startswith("deadline:"))
+            self.assertNotIn("rozłączenie", wynik["blad"])
+            self.assertNotIn("Broken pipe", wynik["blad"])
+            self.assertNotIn("Remote end closed", wynik["blad"])
+            self.assertIsNone(wynik["cena"])
+            self.assertGreater(elapsed, 0.4)
+            self.assertLess(elapsed, 1.2)
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+            watek.join(timeout=2)
+
+            port, odebrano, watek = postaw(0)
+            stanowisko._cache["Binance"] = {
+                "zrodlo": "Binance",
+                "cena": 77.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "localhost",
+            }
+            t1 = time.monotonic()
+            rozlaczenie = stanowisko._pobierz_zrodlo(
+                "Binance",
+                f"https://localhost:{port}/api/v3/ticker/price?symbol=SOLUSDT",
+                "parsuj_binance",
+                stanowisko.pobierz_z_naglowkami,
+                2.0,
+            )
+            elapsed_roz = time.monotonic() - t1
+            self.assertTrue(odebrano.wait(2))
+            self.assertTrue(rozlaczenie["blad"].startswith("rozłączenie:"))
+            self.assertNotIn("deadline", rozlaczenie["blad"])
+            self.assertIsNone(rozlaczenie["cena"])
+            self.assertLess(elapsed_roz, 1.2)
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(rozlaczenie))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+            watek.join(timeout=2)
+        finally:
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+
+    def test_zapasowy_url_po_451_przekracza_wspolny_deadline(self):
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        stanowisko._udane_url.pop("Binance", None)
+        stara_pobrano = 40.0
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        wywolane = []
+
+        def po_terminie(url, timeout=1):
+            wywolane.append(url)
+            if "data-api.binance.vision" in url:
+                raise HTTPError(url, 451, "niedostepne", Message(), None)
+            time.sleep(max(0.0, float(timeout)) + 0.08)
+            return {"price": "150"}
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            stanowisko._cache["Binance"] = {
+                "zrodlo": "Binance",
+                "cena": 77.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "data-api.binance.vision",
+            }
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                po_terminie,
+                0.35,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(len(wywolane), 2)
+            self.assertIn("api.binance.com", wywolane[1])
+            self.assertTrue(wynik["blad"].startswith("deadline:"))
+            self.assertNotIn("451", wynik["blad"])
+            self.assertIsNone(wynik["cena"])
+            self.assertGreater(elapsed, 0.35)
+            self.assertLess(elapsed, 0.9)
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+
+            def bez_czasu(url, timeout=1):
+                if "api.binance.com" in url:
+                    raise AssertionError(url)
+                time.sleep(max(0.0, float(timeout)) + 0.02)
+                raise HTTPError(url, 451, "niedostepne", Message(), None)
+
+            stanowisko._udane_url.pop("Binance", None)
+            stanowisko._cache["Binance"] = {
+                "zrodlo": "Binance",
+                "cena": 77.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "data-api.binance.vision",
+            }
+            brak_czasu = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                bez_czasu,
+                0.3,
+            )
+            self.assertTrue(brak_czasu["blad"].startswith("deadline:"))
+            self.assertNotIn("451", brak_czasu["blad"])
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(brak_czasu))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+
+            def reset(url, timeout=1):
+                del timeout
+                if "data-api.binance.vision" in url:
+                    raise HTTPError(url, 451, "niedostepne", Message(), None)
+                raise URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+            stanowisko._udane_url.pop("Binance", None)
+            wczesnie = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                reset,
+                0.8,
+            )
+            self.assertTrue(wczesnie["blad"].startswith("rozłączenie:"))
+            self.assertNotIn("deadline", wczesnie["blad"])
+            self.assertNotIn("451", wczesnie["blad"])
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(wczesnie))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._udane_url.pop("Binance", None)
 
 
 if __name__ == "__main__":

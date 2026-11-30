@@ -387,11 +387,15 @@ function renderCeny(radar){
  if(linia){
   const za = budzet.ponowienie_za_s == null ? "brak" : budzet.ponowienie_za_s + " s";
   const kiedy = budzet.ponowienie_utc ? " (" + budzet.ponowienie_utc + " UTC)" : "";
+  const reset = budzet.oczekiwanie_reset_s == null ? "brak" : budzet.oczekiwanie_reset_s + " s";
+  const bladPobrania = budzet.blad_pobrania ? budzet.blad_pobrania : "brak";
   linia.textContent =
    "Jupiter " + (budzet.endpoint || "https://lite-api.jup.ag/price/v3") +
    " · budżet " + (budzet.budzet_na_s ?? 0.5) + "/s, " + (budzet.okno || "5 zapytań na około 10 s") +
    ". Zapytania: " + (budzet.zapytania ?? 0) +
    ". Odpowiedzi 429: " + (budzet.odpowiedzi_429 ?? 0) +
+   ". Oczekiwanie na reset okna: " + reset +
+   ". Błąd pobrania: " + bladPobrania +
    ". Kolejne ponowienie za " + za + kiedy +
    ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") +
    ". Przy ostatnim wolnym slocie czekanie obejmuje x-ratelimit-reset plus " +
