@@ -12,7 +12,9 @@ Panel nie podpisuje i nie wysyła transakcji on-chain.
 from __future__ import annotations
 
 import csv
+import fcntl
 import http.client
+import io
 import json
 import math
 import os
@@ -169,38 +171,68 @@ def katalog_skanera() -> Path:
 
 def kapital_usd() -> float:
     raw = os.environ.get("PANEL_KAPITAL_USD", "").strip()
-    try:
-        value = float(raw) if raw else KAPITAL_DOMYSLNY
-    except ValueError:
-        value = KAPITAL_DOMYSLNY
-    if value <= 0:
+    value = _liczba(raw) if raw else KAPITAL_DOMYSLNY
+    if value is None or value <= 0:
         return KAPITAL_DOMYSLNY
     return value
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return lo
     return max(lo, min(hi, value))
 
 
 def _liczba(value) -> float | None:
-    if value is None or value == "":
+    """Skończona liczba albo None. NaN i nieskończoność odpadają."""
+    if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        return float(str(value).replace(" ", "").replace(",", "."))
+        liczba = float(str(value).replace(" ", "").replace(",", "."))
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(liczba):
+        return None
+    return liczba
+
+
+def _cena_ok(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _cena(value) -> float:
+    if isinstance(value, bool):
+        raise ValueError("cena nie jest skończoną liczbą dodatnią")
+    try:
+        liczba = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("cena nie jest skończoną liczbą dodatnią") from None
+    if not math.isfinite(liczba) or liczba <= 0:
+        raise ValueError("cena nie jest skończoną liczbą dodatnią")
+    return liczba
+
+
+def _sekundy(timeout: float | None, domyslny: float = 10.0) -> float:
+    if timeout is None:
+        return domyslny
+    return max(0.0, float(timeout))
 
 
 def wynik_luki(luka: float | None) -> float:
     """0 przy braku luki, 100 przy luce 1% albo większej."""
-    if luka is None:
+    if luka is None or not math.isfinite(luka):
         return 0.0
     return _clamp(abs(luka) / 0.01 * 100.0)
 
 
 def wynik_plynnosci(usd: float | None) -> float:
     """Skala logarytmiczna: 1 tys. USD → 0, 10 mln USD → 100."""
-    if usd is None or usd <= 0:
+    if usd is None or not math.isfinite(usd) or usd <= 0:
         return 0.0
     rzad = math.log10(usd)
     return _clamp((rzad - 3.0) / 4.0 * 100.0)
@@ -208,7 +240,7 @@ def wynik_plynnosci(usd: float | None) -> float:
 
 def wynik_dynamiki(zmiana_h1_pct: float | None) -> float:
     """DexScreener podaje zmianę w punktach procentowych. 5% → 100."""
-    if zmiana_h1_pct is None:
+    if zmiana_h1_pct is None or not math.isfinite(zmiana_h1_pct):
         return 0.0
     return _clamp(abs(zmiana_h1_pct) / 5.0 * 100.0)
 
@@ -244,9 +276,8 @@ def wynik_hype(volume_h1, plynnosc_usd, txns_h1) -> float:
 
 def dobierz_udzial(sila: float) -> float:
     """Od 5% do 35% kapitału. Powyżej 35% funkcja nie wychodzi."""
-    try:
-        sila_f = float(sila)
-    except (TypeError, ValueError):
+    sila_f = _liczba(sila)
+    if sila_f is None:
         sila_f = 0.0
     sila_f = max(0.0, min(1.0, sila_f))
     return min(MAX_UDZIAL, 0.05 + sila_f * 0.30)
@@ -255,22 +286,22 @@ def dobierz_udzial(sila: float) -> float:
 def parsuj_jupiter(payload: dict) -> float:
     for value in payload.values():
         if isinstance(value, dict) and "usdPrice" in value:
-            return float(value["usdPrice"])
+            return _cena(value["usdPrice"])
     raise ValueError("brak usdPrice")
 
 
 def parsuj_binance(payload: dict) -> float:
-    return float(payload["price"])
+    return _cena(payload["price"])
 
 
 def parsuj_okx(payload: dict) -> float:
-    return float(payload["data"][0]["last"])
+    return _cena(payload["data"][0]["last"])
 
 
 def parsuj_kraken(payload: dict) -> float:
     wynik = payload["result"]
     pierwszy = next(iter(wynik.values()))
-    return float(pierwszy["c"][0])
+    return _cena(pierwszy["c"][0])
 
 
 _PARSERY = {
@@ -288,14 +319,49 @@ def _kontekst_tls() -> ssl.SSLContext:
     return kontekst
 
 
-def _adresy_hosta(host: str, port: int) -> list:
-    """Najpierw IPv4, potem IPv6. urllib idzie w kolejności getaddrinfo."""
+def _getaddrinfo_limit(host: str, port: int, family: int, timeout: float) -> list:
+    """DNS ma ten sam budżet co reszta połączenia. getaddrinfo nie patrzy na timeout gniazda."""
+    if timeout <= 0.05:
+        raise TimeoutError(f"DNS {host}")
+    holder: dict = {}
+
+    def praca() -> None:
+        try:
+            holder["adresy"] = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            holder["gai"] = exc
+        except Exception as exc:
+            holder["err"] = exc
+
+    watek = threading.Thread(target=praca, name="dns-" + host, daemon=True)
+    watek.start()
+    watek.join(timeout)
+    if watek.is_alive():
+        raise TimeoutError(f"DNS {host}")
+    if "err" in holder:
+        raise holder["err"]
+    if "gai" in holder:
+        return []
+    return list(holder.get("adresy") or [])
+
+
+def _adresy_hosta(host: str, port: int, timeout: float | None = None) -> list:
+    """Najpierw IPv4, potem IPv6. Czas DNS wchodzi w budżet połączenia."""
+    koniec = time.monotonic() + _sekundy(timeout)
     adresy = []
     for family in (socket.AF_INET, socket.AF_INET6):
+        zostalo = koniec - time.monotonic()
+        if zostalo <= 0.05:
+            if not adresy:
+                raise TimeoutError(f"DNS {host}")
+            break
         try:
-            adresy.extend(socket.getaddrinfo(host, port, family, socket.SOCK_STREAM))
-        except socket.gaierror:
-            continue
+            paczka = _getaddrinfo_limit(host, port, family, zostalo)
+        except TimeoutError:
+            if not adresy:
+                raise
+            break
+        adresy.extend(paczka)
     return adresy
 
 
@@ -306,18 +372,20 @@ _ostatni_adres: dict[str, tuple] = {}
 def _gniazdo_tls(host: str, port: int, timeout: float | None):
     """OKX ogłasza AAAA przed A, więc IPv4 idzie pierwsze. Jeden martwy adres
     dostaje co najwyżej LIMIT_ADRESU_S, a po udanym połączeniu reszta budżetu
-    zostaje na TLS i odczyt. Ostatni działający adres jest próbkowany pierwszy.
-    Certyfikat i nazwa hosta są nadal sprawdzane.
+    zostaje na TLS i odczyt. DNS wchodzi w ten sam budżet. Ostatni działający
+    adres jest próbkowany pierwszy. Certyfikat i nazwa hosta są nadal sprawdzane.
     """
-    adresy = _adresy_hosta(host, port)
+    koniec = time.monotonic() + _sekundy(timeout)
+    try:
+        adresy = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()))
+    except TimeoutError as exc:
+        raise URLError(exc) from exc
     if not adresy:
         raise URLError(f"brak adresu dla {host}")
     with _adres_lock:
         wybrany = _ostatni_adres.get(host)
     if wybrany is not None:
         adresy.sort(key=lambda item: 0 if item[4] == wybrany else 1)
-    budzet = 10.0 if not timeout else float(timeout)
-    koniec = time.monotonic() + budzet
     ostatni: Exception | None = None
     for af, socktype, proto, _canon, sa in adresy:
         pozostalo = koniec - time.monotonic()
@@ -526,8 +594,9 @@ def _kolejnosc_url(nazwa: str, url_lub_lista) -> list[str]:
 def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = None) -> dict:
     """Błąd zostawia znacznik ostatniego poprawnego pobrania."""
     del teraz
-    if wynik.get("cena") is not None and not wynik.get("blad") and not wynik.get("nieudane"):
-        return {**wynik, "blad": "", "nieudane": False}
+    cena = wynik.get("cena")
+    if _cena_ok(cena) and not wynik.get("blad") and not wynik.get("nieudane"):
+        return {**wynik, "cena": float(cena), "blad": "", "nieudane": False}
     baza = dict(poprzednia or {})
     baza["zrodlo"] = wynik.get("zrodlo") or baza.get("zrodlo")
     baza["blad"] = wynik.get("blad") or "brak odpowiedzi"
@@ -540,22 +609,29 @@ def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = 
 
 
 def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, timeout: float):
+    """Jedno pobranie źródła. Dla Binance DNS i zapasowy URL dzielą ten sam limit."""
     parser = _PARSERY[parser_nazwa]
     urls = _kolejnosc_url(nazwa, url_lub_lista)
     blad = "brak odpowiedzi"
     retry_after = None
     reset_za = None
     pozostalo = None
+    koniec = time.monotonic() + _sekundy(timeout, domyslny=0.0)
     for url in urls:
+        zostalo = koniec - time.monotonic()
+        if zostalo <= 0.05:
+            if blad == "brak odpowiedzi":
+                blad = "TimeoutError: koniec czasu pobrania"
+            break
         try:
-            surowe = otwieracz(url, timeout=timeout)
+            surowe = otwieracz(url, timeout=zostalo)
             naglowki = None
             if isinstance(surowe, OdpowiedzHTTP):
                 naglowki = surowe.naglowki
                 surowe = surowe.dane
             cena = parser(surowe)
-            if cena <= 0:
-                raise ValueError("cena <= 0")
+            if not _cena_ok(cena):
+                raise ValueError("cena nie jest skończoną liczbą dodatnią")
             _udane_url[nazwa] = url
             return {
                 "zrodlo": nazwa,
@@ -609,6 +685,8 @@ def pobierz_ceny_raz(otwieracz=None, timeout: float = 0.8) -> dict[str, dict]:
 
 def _do_sygnalu(zrodlo: dict, teraz: float) -> tuple[bool, float | None]:
     cena = zrodlo.get("cena")
+    if not _cena_ok(cena):
+        cena = None
     pobrano = zrodlo.get("pobrano")
     wiek = None if pobrano is None or cena is None else teraz - pobrano
     nadaje = (
@@ -668,11 +746,14 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
     swieze = jup_swieza and swieze_cex == 3
     mediana = median(cex_do_sygnalu) if swieze else None
     luka = None
-    if swieze and jup_cena and mediana:
+    if swieze and _cena_ok(jup_cena) and _cena_ok(mediana):
         luka = (jup_cena - mediana) / mediana
+        if not math.isfinite(luka):
+            luka = None
     for wiersz in wiersze:
-        if jup_swieza and wiersz["swieza"] and jup_cena and wiersz["cena"]:
-            wiersz["luka"] = (jup_cena - wiersz["cena"]) / wiersz["cena"]
+        if jup_swieza and wiersz["swieza"] and _cena_ok(jup_cena) and _cena_ok(wiersz["cena"]):
+            roznica = (jup_cena - wiersz["cena"]) / wiersz["cena"]
+            wiersz["luka"] = roznica if math.isfinite(roznica) else None
         else:
             wiersz["luka"] = None
     return {
@@ -914,11 +995,13 @@ _pomiar = nowy_pomiar_swiezosci()
 
 
 def luka_pul(pary: list[dict]) -> float | None:
-    ceny = [
-        p["price_usd"]
-        for p in pary
-        if p.get("plynnosc_usd", 0) >= 5000 and p.get("price_usd", 0) > 0
-    ]
+    ceny = []
+    for p in pary:
+        price = _liczba(p.get("price_usd"))
+        plynnosc = _liczba(p.get("plynnosc_usd"))
+        if price is None or plynnosc is None or plynnosc < 5000 or price <= 0:
+            continue
+        ceny.append(price)
     if len(ceny) < 2:
         return None
     dol = min(ceny)
@@ -978,8 +1061,11 @@ def ocen_shield(info: dict) -> dict:
         honeypot_powody.append("godzina bez sprzedaży przy wielu kupnach")
 
     top1 = None
+    udzial_zly = False
     if holders and holders[0].get("udzial") is not None:
-        top1 = float(holders[0]["udzial"])
+        top1 = _liczba(holders[0]["udzial"])
+        if top1 is None:
+            udzial_zly = True
 
     powody = []
     if bazowy and sprawdzono_emisje and not mint_auth and not freeze:
@@ -1008,6 +1094,10 @@ def ocen_shield(info: dict) -> dict:
             if top1 is not None and top1 >= 0.15:
                 werdykt = "OSTRZEZENIE"
                 powody.append(f"największe konto ma {top1 * 100:.1f}% podaży")
+
+    if udzial_zly and not bazowy:
+        werdykt = "BLOKADA"
+        powody.append("udział największego konta nie jest skończoną liczbą")
 
     return {
         "werdykt": werdykt,
@@ -1056,6 +1146,8 @@ def tripwire(zlecenie: dict) -> dict:
         stop = float(zlecenie["stop"])
     except (KeyError, TypeError, ValueError):
         return {"ok": False, "powod": "Brak udziału, poślizgu albo stop-lossu."}
+    if not math.isfinite(udzial) or not math.isfinite(poslizg) or not math.isfinite(stop):
+        return {"ok": False, "powod": "Udział, poślizg albo stop-loss nie jest skończoną liczbą."}
     if udzial <= 0:
         return {"ok": False, "powod": "Rozmiar transakcji musi być dodatni."}
     if udzial - MAX_UDZIAL > 1e-12:
@@ -1175,14 +1267,41 @@ def czytaj_dziennik(sciezka: Path, limit: int = 40) -> list[dict]:
         return list(csv.DictReader(handle))[-limit:]
 
 
-def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
-    sciezka.parent.mkdir(parents=True, exist_ok=True)
-    nowy = not sciezka.exists() or sciezka.stat().st_size == 0
-    with sciezka.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=POLA_DZIENNIKA, extrasaction="ignore")
-        if nowy:
-            writer.writeheader()
+_zapis_lock = threading.Lock()
+
+
+def _linia_csv(wiersz: dict | None) -> str:
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(
+        buf,
+        fieldnames=POLA_DZIENNIKA,
+        extrasaction="ignore",
+        lineterminator="\n",
+    )
+    if wiersz is None:
+        writer.writeheader()
+    else:
         writer.writerow({pole: wiersz.get(pole, "") for pole in POLA_DZIENNIKA})
+    return buf.getvalue()
+
+
+def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
+    """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków."""
+    sciezka.parent.mkdir(parents=True, exist_ok=True)
+    linia = _linia_csv(wiersz)
+    naglowek = _linia_csv(None)
+    with _zapis_lock:
+        with sciezka.open("a+", encoding="utf-8", newline="") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(naglowek)
+                handle.write(linia)
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _wiersz_decyzji(moneta, akcja, udzial, kwota, status, uzasadnienie, stop=STOP_LOSS) -> dict:
@@ -1190,14 +1309,21 @@ def _wiersz_decyzji(moneta, akcja, udzial, kwota, status, uzasadnienie, stop=STO
         status = "ZAKAZANA"
         udzial = 0.0
         kwota = 0.0
+    udzial_f = _liczba(udzial)
+    kwota_f = _liczba(kwota)
+    if udzial_f is None or kwota_f is None:
+        udzial_f = 0.0
+        kwota_f = 0.0
+        if status != "ZAKAZANA":
+            status = "ODRZUCONA"
     if status == "ZATWIERDZONA":
         status = "ZATWIERDZONA_NIEWYSLANA"
     return {
         "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "moneta": moneta,
         "akcja": akcja,
-        "udzial_kapitalu": f"{udzial:.4f}",
-        "kwota_usd": f"{kwota:.2f}",
+        "udzial_kapitalu": f"{udzial_f:.4f}",
+        "kwota_usd": f"{kwota_f:.2f}",
         "poslizg_max": f"{MAX_POSLIZG:.4f}" if akcja in AKCJE_HANDLOWE else "",
         "stop_loss": f"{stop:.4f}" if akcja in AKCJE_HANDLOWE else "",
         "status": status,
@@ -1267,6 +1393,8 @@ def zlecenie_probne(
         udzial_f = float(udzial)
     except (TypeError, ValueError):
         udzial_f = 0.05
+    if not math.isfinite(udzial_f):
+        udzial_f = float("nan")
     if kapital is None:
         kapital = kapital_usd()
     rynek = {}
@@ -1300,7 +1428,11 @@ def zlecenie_probne(
             "ok": False,
             "powod": "Shield nie przepuszcza SOL (" + str(werdykt) + ").",
         }
-    kwota = udzial_f * kapital if dozwolony else 0.0
+    kapital_f = _liczba(kapital)
+    kwota = udzial_f * kapital_f if dozwolony and kapital_f is not None else 0.0
+    if dozwolony and kapital_f is None:
+        kwota = float("nan")
+    dozwolony, udzial_f, kwota, bramka = _rozmiar_do_zapisu(udzial_f, kwota, dozwolony, bramka)
     uzasadnienie = zbuduj_uzasadnienie({
         "luka": radar.get("luka"),
         "jupiter": radar.get("jupiter"),
@@ -1365,11 +1497,30 @@ def _ustaw_agenta(nazwa: str, stan: str, tekst: str) -> None:
 
 
 def _rezerwuj(klucz: tuple[str, str], teraz: float, przerwa: float = 120.0) -> bool:
+    """Brak poprzedniej decyzji nie jest decyzją z chwili 0 i nie blokuje pierwszej."""
     with _lock:
-        if teraz - _cooldown.get(klucz, 0.0) < przerwa:
+        poprzednia = _cooldown.get(klucz)
+        if poprzednia is not None and teraz - poprzednia < przerwa:
             return False
         _cooldown[klucz] = teraz
         return True
+
+
+def _rozmiar_do_zapisu(udzial: float, kwota: float, dozwolony: bool, bramka: dict) -> tuple[bool, float, float, dict]:
+    if dozwolony and (
+        not math.isfinite(udzial)
+        or not math.isfinite(kwota)
+        or udzial <= 0
+        or kwota <= 0
+    ):
+        dozwolony = False
+        bramka = {
+            "ok": False,
+            "powod": "Kwota albo udział nie jest skończoną liczbą dodatnią.",
+        }
+    if not dozwolony:
+        return False, 0.0, 0.0, bramka
+    return True, udzial, kwota, bramka
 
 
 def decyzja_luki(
@@ -1381,7 +1532,7 @@ def decyzja_luki(
 ) -> dict | None:
     """Zwraca wiersz dziennika albo None, gdy nie ma nowej transakcji."""
     teraz = time.monotonic() if teraz is None else teraz
-    luka = radar.get("luka")
+    luka = _liczba(radar.get("luka"))
     if not radar.get("swieze") or luka is None or shield is None:
         return None
     if abs(luka) < PROG_LUKI:
@@ -1393,7 +1544,8 @@ def decyzja_luki(
     udzial = dobierz_udzial(sila)
     if shield.get("werdykt") == "OSTRZEZENIE":
         udzial = min(MAX_UDZIAL, udzial * 0.5)
-    kwota = udzial * kapital
+    kapital_f = _liczba(kapital)
+    kwota = udzial * kapital_f if kapital_f is not None else float("nan")
     bramka = tripwire({
         "akcja": akcja,
         "udzial": udzial,
@@ -1401,12 +1553,15 @@ def decyzja_luki(
         "stop": STOP_LOSS,
     })
     dozwolony = shield.get("werdykt") in WERDYKTY_DO_HANDLU and bramka["ok"]
-    status = "ZATWIERDZONA" if dozwolony else "ODRZUCONA"
     if not dozwolony and bramka["ok"]:
         bramka = {
             "ok": False,
             "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
         }
+    dozwolony, udzial_zapis, kwota_zapis, bramka = _rozmiar_do_zapisu(
+        udzial, kwota, dozwolony, bramka
+    )
+    status = "ZATWIERDZONA" if dozwolony else "ODRZUCONA"
     rynek = (moneta or {}).get("rynek") or {}
     wymiary = dict((moneta or {}).get("wymiary") or {})
     wymiary["luki"] = radar.get("wynik_luki")
@@ -1426,9 +1581,9 @@ def decyzja_luki(
         "zmiana_h1_pct": rynek.get("zmiana_h1_pct"),
         "shield": shield,
         "bramka": bramka,
-        "udzial": udzial if dozwolony else 0.0,
-        "kwota": kwota if dozwolony else 0.0,
-        "kapital": kapital,
+        "udzial": udzial_zapis,
+        "kwota": kwota_zapis,
+        "kapital": kapital_f if kapital_f is not None else kapital,
         "akcja": akcja,
         "przeplyw_opis": (moneta or {}).get("przeplyw_opis"),
         "extra": extra,
@@ -1436,8 +1591,8 @@ def decyzja_luki(
     wiersz = _wiersz_decyzji(
         "SOL",
         akcja,
-        udzial if dozwolony else 0.0,
-        kwota if dozwolony else 0.0,
+        udzial_zapis,
+        kwota_zapis,
         status,
         uzasadnienie,
     )
@@ -1451,11 +1606,11 @@ def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> 
     shield = moneta.get("shield") or {}
     wymiary = moneta.get("wymiary") or {}
     rynek = moneta.get("rynek") or {}
-    luka = moneta.get("luka")
-    dynamika = rynek.get("zmiana_h1_pct")
-    przeplyw = wymiary.get("przeplywy")
-    hype = wymiary.get("hype") or 0
-    plynnosc = rynek.get("plynnosc_usd") or 0
+    luka = _liczba(moneta.get("luka"))
+    dynamika = _liczba(rynek.get("zmiana_h1_pct"))
+    przeplyw = _liczba(wymiary.get("przeplywy"))
+    hype = _liczba(wymiary.get("hype")) or 0.0
+    plynnosc = _liczba(rynek.get("plynnosc_usd")) or 0.0
     sygnal = None
     if luka is not None and abs(luka) >= 0.01 and plynnosc >= 25000:
         sygnal = "KUP" if luka < 0 else "SPRZEDAJ"
@@ -1506,7 +1661,13 @@ def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> 
             "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
         }
         dozwolony = False
-    kwota = udzial * kapital if dozwolony else 0.0
+    kapital_f = _liczba(kapital)
+    kwota = udzial * kapital_f if dozwolony and kapital_f is not None else 0.0
+    if dozwolony and kapital_f is None:
+        kwota = float("nan")
+    dozwolony, udzial_zapis, kwota_zapis, bramka = _rozmiar_do_zapisu(
+        udzial, kwota, dozwolony, bramka
+    )
     uzasadnienie = zbuduj_uzasadnienie({
         "luka": luka,
         "jupiter": None,
@@ -1516,9 +1677,9 @@ def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> 
         "zmiana_h1_pct": dynamika,
         "shield": shield,
         "bramka": bramka,
-        "udzial": udzial if dozwolony else 0.0,
-        "kwota": kwota,
-        "kapital": kapital,
+        "udzial": udzial_zapis,
+        "kwota": kwota_zapis,
+        "kapital": kapital_f if kapital_f is not None else kapital,
         "akcja": sygnal,
         "przeplyw_opis": moneta.get("przeplyw_opis"),
         "extra": opis if dozwolony else opis + " Rozważany udział " + _fmt_pct(udzial) + " nie został przyznany.",
@@ -1526,8 +1687,8 @@ def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> 
     return _wiersz_decyzji(
         moneta.get("nazwa") or "?",
         sygnal,
-        udzial if dozwolony else 0.0,
-        kwota,
+        udzial_zapis,
+        kwota_zapis,
         "ZATWIERDZONA" if dozwolony else "ODRZUCONA",
         uzasadnienie,
     )
@@ -2158,14 +2319,19 @@ def start(otwieracz=None, oceny: bool = True) -> None:
 
 
 def stop() -> None:
-    global _pool
+    global _pool, _started
     _stop.set()
     for watek in list(_threads):
         watek.join(timeout=2)
+    _threads.clear()
     pool = _pool
     _pool = None
+    with _lock:
+        _inflight.clear()
     if pool is not None:
         pool.shutdown(wait=False, cancel_futures=True)
+    with _start_lock:
+        _started = False
 
 
 def budzet_jupiter(teraz_mono: float | None = None) -> dict:
