@@ -102,6 +102,7 @@ class TestStanowisko(unittest.TestCase):
 
     def setUp(self):
         stanowisko._cooldown.clear()
+        stanowisko._jupiter_reset_do = None
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -1294,7 +1295,8 @@ class TestStanowisko(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertIsNone(wynik["cena"])
             self.assertTrue(wynik["nieudane"])
-            self.assertIn("Timeout", wynik["blad"])
+            self.assertIn("deadline", wynik["blad"])
+            self.assertNotIn("Connection reset", wynik["blad"])
             self.assertLess(elapsed, 1.0)
             self.assertGreater(elapsed, 0.3)
             self.assertLess(wyslane["n"], len(cialo))
@@ -1327,7 +1329,8 @@ class TestStanowisko(unittest.TestCase):
             )
             self.assertIsNone(pozno["cena"])
             self.assertTrue(pozno["nieudane"])
-            self.assertIn("Timeout", pozno["blad"])
+            self.assertIn("deadline", pozno["blad"])
+            self.assertNotIn("rozłączenie", pozno["blad"])
             stanowisko._inflight.add("Binance")
             stanowisko._po_pobraniu("Binance", type("F", (), {"result": lambda self: pozno})())
             self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
@@ -1417,6 +1420,194 @@ class TestStanowisko(unittest.TestCase):
             stanowisko._liczniki.update(liczniki)
             stanowisko._inflight.clear()
             stanowisko._inflight.update(inflight)
+
+    def test_okx_1_4s_przechodzi_a_po_2_2s_nie_odswieza_cache(self):
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.timeout_pobrania("OKX"), 2.2)
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), stanowisko.TIMEOUT_POBRANIA_S)
+        self.assertEqual(stanowisko.timeout_pobrania("Jupiter"), stanowisko.TIMEOUT_POBRANIA_S)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertLess(stanowisko.TIMEOUT_OKX_S, stanowisko.SWIEZOSC_S)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        url = "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT"
+        odebrane = []
+
+        def wolny(adres, timeout=1):
+            odebrane.append(float(timeout))
+            time.sleep(1.4)
+            return {"data": [{"last": "101.5"}]}
+
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        stara_pobrano = 40.0
+        stanowisko._cache["OKX"] = {
+            "zrodlo": "OKX",
+            "cena": 80.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": stara_pobrano,
+            "host": "www.okx.com",
+        }
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX", url, "parsuj_okx", wolny, stanowisko.timeout_pobrania("OKX")
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(len(odebrane), 1)
+            self.assertAlmostEqual(odebrane[0], stanowisko.TIMEOUT_OKX_S, delta=0.05)
+            self.assertGreater(elapsed, 1.3)
+            self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+            self.assertAlmostEqual(wynik["cena"], 101.5)
+            self.assertFalse(wynik["nieudane"])
+            self.assertEqual(wynik["blad"], "")
+
+            class _Gotowe:
+                def __init__(self, wartosc):
+                    self._wartosc = wartosc
+
+                def result(self):
+                    return self._wartosc
+
+            stanowisko._inflight.add("OKX")
+            stanowisko._po_pobraniu("OKX", _Gotowe(wynik))
+            self.assertAlmostEqual(stanowisko._cache["OKX"]["cena"], 101.5)
+
+            def za_pozno(adres, timeout=1):
+                time.sleep(max(0.0, float(timeout)) + 0.08)
+                return {"data": [{"last": "150"}]}
+
+            stanowisko._cache["OKX"] = {
+                "zrodlo": "OKX",
+                "cena": 80.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "www.okx.com",
+            }
+            t1 = time.monotonic()
+            pozno = stanowisko._pobierz_zrodlo(
+                "OKX", url, "parsuj_okx", za_pozno, stanowisko.timeout_pobrania("OKX")
+            )
+            elapsed_pozno = time.monotonic() - t1
+            self.assertIsNone(pozno["cena"])
+            self.assertTrue(pozno["nieudane"])
+            self.assertTrue(pozno["blad"].startswith("deadline:"))
+            self.assertNotIn("Connection reset", pozno["blad"])
+            self.assertNotIn("rozłączenie", pozno["blad"])
+            self.assertGreater(elapsed_pozno, stanowisko.TIMEOUT_OKX_S)
+            self.assertLess(elapsed_pozno, stanowisko.TIMEOUT_OKX_S + 0.6)
+            stanowisko._inflight.add("OKX")
+            stanowisko._po_pobraniu("OKX", _Gotowe(pozno))
+            self.assertEqual(stanowisko._cache["OKX"]["cena"], 80.0)
+            self.assertEqual(stanowisko._cache["OKX"]["pobrano"], stara_pobrano)
+            self.assertEqual(
+                stanowisko.klucz_przyczyny("OKX", pozno["blad"], 400, False),
+                "OKX: deadline",
+            )
+
+            def reset(adres, timeout=1):
+                del adres, timeout
+                raise URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+            rozlaczenie = stanowisko._pobierz_zrodlo("OKX", url, "parsuj_okx", reset, 0.3)
+            self.assertIn("rozłączenie", rozlaczenie["blad"])
+            self.assertIn("URLError", rozlaczenie["blad"])
+            self.assertIn("Connection reset", rozlaczenie["blad"])
+            self.assertNotIn("deadline", rozlaczenie["blad"])
+            self.assertEqual(
+                stanowisko.klucz_przyczyny("OKX", rozlaczenie["blad"], 400, False),
+                "OKX: rozłączenie",
+            )
+            eof = ssl.SSLEOFError("EOF occurred in violation of protocol (_ssl.c:1000)")
+            self.assertIn("rozłączenie", stanowisko._blad_pobrania(eof))
+            self.assertNotIn("deadline", stanowisko._blad_pobrania(eof))
+            self.assertTrue(
+                stanowisko._blad_pobrania(
+                    stanowisko._KoniecCzasu("koniec czasu pobrania")
+                ).startswith("deadline:")
+            )
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+
+    def test_jupiter_oddziela_reset_okna_od_bledu_pobrania(self):
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("Oczekiwanie na reset okna", html)
+        self.assertIn("Błąd pobrania", html)
+        self.assertIn("budzet.budzet_na_s ?? 0.5", html)
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+        try:
+            sukces = {
+                "zrodlo": "Jupiter",
+                "cena": 100.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": time.monotonic(),
+                "czas_utc": "2026-11-30T18:00:00+00:00",
+                "reset_za": 6.0,
+                "pozostalo": 0.0,
+                "retry_after": None,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(sukces))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "")
+            self.assertGreater(budzet["oczekiwanie_reset_s"], 6)
+            self.assertLess(budzet["oczekiwanie_reset_s"], 8)
+            self.assertEqual(budzet["interwal_s"], 2.0)
+            self.assertEqual(budzet["budzet_na_s"], 0.5)
+
+            odmowa = {
+                "zrodlo": "Jupiter",
+                "cena": None,
+                "blad": "HTTP 429",
+                "nieudane": True,
+                "pobrano": None,
+                "reset_za": 3.0,
+                "pozostalo": 0.0,
+                "retry_after": 5.0,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(odmowa))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "HTTP 429")
+            self.assertGreater(budzet["oczekiwanie_reset_s"], 3)
+            self.assertLess(budzet["oczekiwanie_reset_s"], 5)
+            self.assertNotIn("HTTP 429", str(budzet["oczekiwanie_reset_s"]))
+
+            deadline = {
+                "zrodlo": "Jupiter",
+                "cena": None,
+                "blad": "deadline: koniec czasu pobrania",
+                "nieudane": True,
+                "pobrano": None,
+                "reset_za": None,
+                "pozostalo": None,
+                "retry_after": None,
+            }
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(deadline))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["blad_pobrania"], "deadline: koniec czasu pobrania")
+            self.assertIsNone(budzet["oczekiwanie_reset_s"])
+            self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._jupiter_reset_do = None
 
 
 if __name__ == "__main__":

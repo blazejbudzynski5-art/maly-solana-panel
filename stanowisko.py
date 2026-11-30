@@ -41,9 +41,12 @@ INTERWAL_S = 0.4
 INTERWAL_POBRANIA_S = 1.0
 # 0,9 s ucina data-api.binance.vision: z dalszej sieci sam TLS i odpowiedź
 # trwają dłużej, a api.binance.com zwraca HTTP 451 i nie podaje ceny.
-# Dłuższy limit dotyczy tylko Binance. Próg świeżości zostaje 2,5 s.
+# Laptop, 12/12 zapytań OK: jedna odpowiedź OKX trwała 1,420 s, Kraken
+# maksymalnie 0,550 s. OKX dostaje ten sam limit co Binance. Kraken zostaje
+# przy 0,9 s. Próg świeżości zostaje 2,5 s. Każde źródło ma jeden deadline.
 TIMEOUT_POBRANIA_S = 0.9
 TIMEOUT_BINANCE_S = 2.2
+TIMEOUT_OKX_S = 2.2
 LIMIT_ADRESU_S = 0.8
 # getaddrinfo nie da się przerwać. Wiszące odpytanie zajmuje miejsce
 # i nie wolno po timeoutcie odpalać kolejnego wątku bez końca.
@@ -323,7 +326,12 @@ def _kontekst_tls() -> ssl.SSLContext:
     return kontekst
 
 
+class _KoniecCzasu(TimeoutError):
+    """Nasze przerwanie budżetu. To nie jest rozłączenie przez serwer."""
+
+
 _watek_deadline = threading.local()
+_jupiter_reset_do: float | None = None
 _dns_miejsca = threading.BoundedSemaphore(LIMIT_DNS)
 _koniec_gniazda: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _budzik_gniazda: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -403,9 +411,9 @@ class _Budzik:
 def _getaddrinfo_limit(host: str, port: int, family: int, timeout: float) -> list:
     """DNS ma ten sam budżet co reszta połączenia. getaddrinfo nie patrzy na timeout gniazda."""
     if timeout <= 0.05:
-        raise TimeoutError(f"DNS {host}")
+        raise _KoniecCzasu(f"DNS {host}")
     if not _dns_miejsca.acquire(blocking=False):
-        raise TimeoutError(f"DNS {host}")
+        raise _KoniecCzasu(f"DNS {host}")
     holder: dict = {}
 
     def praca() -> None:
@@ -427,7 +435,7 @@ def _getaddrinfo_limit(host: str, port: int, family: int, timeout: float) -> lis
         raise
     watek.join(timeout)
     if watek.is_alive():
-        raise TimeoutError(f"DNS {host}")
+        raise _KoniecCzasu(f"DNS {host}")
     if "err" in holder:
         raise holder["err"]
     if "gai" in holder:
@@ -443,7 +451,7 @@ def _adresy_hosta(host: str, port: int, timeout: float | None = None) -> list:
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
             if not adresy:
-                raise TimeoutError(f"DNS {host}")
+                raise _KoniecCzasu(f"DNS {host}")
             break
         try:
             paczka = _getaddrinfo_limit(host, port, family, zostalo)
@@ -480,7 +488,7 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     for af, socktype, proto, _canon, sa in adresy:
         pozostalo = koniec - time.monotonic()
         if pozostalo <= 0.05:
-            ostatni = TimeoutError(f"koniec czasu na {host}")
+            ostatni = _KoniecCzasu(f"koniec czasu na {host}")
             break
         sock = socket.socket(af, socktype, proto)
         try:
@@ -509,8 +517,11 @@ class _PolaczenieTLS(http.client.HTTPSConnection):
         try:
             kontekst = self._context or _kontekst_tls()
             self.sock = kontekst.wrap_socket(surow, server_hostname=self.host)
-        except BaseException:
+        except BaseException as exc:
+            nasze = budzik.odpalony or isinstance(exc, TimeoutError)
             budzik.anuluj()
+            if nasze and not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise _KoniecCzasu("koniec czasu pobrania") from exc
             raise
         _budzik_gniazda[self.sock] = budzik
         _koniec_gniazda[self.sock] = koniec
@@ -574,31 +585,31 @@ def _czytaj_tresc(response, koniec: float | None, limit: int = 2_000_000) -> byt
     razem = 0
     while razem < limit:
         if time.monotonic() >= koniec:
-            raise TimeoutError("koniec czasu pobrania")
+            raise _KoniecCzasu("koniec czasu pobrania")
         sock = _gniazdo_z_odpowiedzi(response)
         if sock is not None:
             zostalo = koniec - time.monotonic()
             if zostalo <= 0:
-                raise TimeoutError("koniec czasu pobrania")
+                raise _KoniecCzasu("koniec czasu pobrania")
             try:
                 sock.settimeout(zostalo)
             except OSError as exc:
-                raise TimeoutError("koniec czasu pobrania") from exc
+                raise _KoniecCzasu("koniec czasu pobrania") from exc
         try:
             blok = response.read1(min(65536, limit - razem))
         except TimeoutError:
-            raise TimeoutError("koniec czasu pobrania") from None
+            raise _KoniecCzasu("koniec czasu pobrania") from None
         except OSError as exc:
             budzik = _budzik_gniazda_dla(sock)
             if (budzik is not None and budzik.odpalony) or time.monotonic() >= koniec:
-                raise TimeoutError("koniec czasu pobrania") from exc
+                raise _KoniecCzasu("koniec czasu pobrania") from exc
             raise
         if not blok:
             break
         czesci.append(blok)
         razem += len(blok)
     if time.monotonic() > koniec:
-        raise TimeoutError("koniec czasu pobrania")
+        raise _KoniecCzasu("koniec czasu pobrania")
     return b"".join(czesci)
 
 
@@ -636,7 +647,56 @@ def pobierz_z_naglowkami(url: str, data: bytes | None = None, timeout: float = 5
     return OdpowiedzHTTP(json.loads(raw.decode("utf-8")), naglowki)
 
 
+def _czy_nasz_deadline(error) -> bool:
+    if isinstance(error, _KoniecCzasu):
+        return True
+    if isinstance(error, URLError):
+        powod = error.reason
+        if isinstance(powod, BaseException):
+            return _czy_nasz_deadline(powod)
+        return "koniec czasu" in str(powod or error)
+    return isinstance(error, TimeoutError) and "koniec czasu" in str(error)
+
+
+def _czy_rozlaczenie(error) -> bool:
+    if error is None or _czy_nasz_deadline(error):
+        return False
+    if isinstance(error, URLError):
+        powod = error.reason
+        if isinstance(powod, BaseException):
+            return _czy_rozlaczenie(powod)
+        return _tekst_rozlaczenia(str(powod or error))
+    if isinstance(error, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+        return True
+    if isinstance(error, ssl.SSLEOFError):
+        return True
+    return _tekst_rozlaczenia(str(error))
+
+
+def _tekst_rozlaczenia(tekst: str) -> bool:
+    niski = tekst.lower()
+    return (
+        "connection reset" in niski
+        or "broken pipe" in niski
+        or "eof occurred" in niski
+        or "unexpected_eof" in niski
+    )
+
+
 def _blad_pobrania(error: Exception) -> str:
+    if _czy_nasz_deadline(error):
+        powod = error.reason if isinstance(error, URLError) else error
+        tekst = str(powod or error)
+        if not tekst.startswith("koniec czasu") and not tekst.startswith("DNS "):
+            tekst = "koniec czasu pobrania"
+        return f"deadline: {tekst}"
+    if _czy_rozlaczenie(error):
+        if isinstance(error, URLError):
+            powod = error.reason
+            tekst = str(powod) if powod else str(error)
+        else:
+            tekst = str(error)
+        return f"rozłączenie: URLError: {tekst}"
     if isinstance(error, HTTPError):
         return f"HTTP {error.code}"
     if isinstance(error, URLError):
@@ -708,7 +768,30 @@ def interwal_pobrania(nazwa: str) -> float:
 def timeout_pobrania(nazwa: str) -> float:
     if nazwa == "Binance":
         return TIMEOUT_BINANCE_S
+    if nazwa == "OKX":
+        return TIMEOUT_OKX_S
     return TIMEOUT_POBRANIA_S
+
+
+def _okno_resetu(nazwa: str, wynik: dict) -> float | None:
+    """Czekanie na reset okna Jupitera. None, gdy zostaje zwykły interwał."""
+    if nazwa != "Jupiter":
+        return None
+    try:
+        reset_za = None if wynik.get("reset_za") is None else max(0.0, float(wynik.get("reset_za")))
+    except (TypeError, ValueError):
+        return None
+    if reset_za is None:
+        return None
+    try:
+        pozostalo = None if wynik.get("pozostalo") is None else float(wynik.get("pozostalo"))
+    except (TypeError, ValueError):
+        pozostalo = None
+    if str(wynik.get("blad") or "").startswith("HTTP 429") or (
+        pozostalo is not None and pozostalo <= 1
+    ):
+        return reset_za + ZAPAS_OKNA_S
+    return None
 
 
 def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
@@ -811,7 +894,7 @@ def _pobierz_zrodlo_do_deadline(
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
             if blad == "brak odpowiedzi":
-                blad = "TimeoutError: koniec czasu pobrania"
+                blad = "deadline: koniec czasu pobrania"
             break
         try:
             surowe = otwieracz(url, timeout=zostalo)
@@ -825,7 +908,7 @@ def _pobierz_zrodlo_do_deadline(
             teraz = time.monotonic()
             if teraz > koniec:
                 if blad == "brak odpowiedzi":
-                    blad = "TimeoutError: koniec czasu pobrania"
+                    blad = "deadline: koniec czasu pobrania"
                 break
             _udane_url[nazwa] = url
             return {
@@ -999,6 +1082,10 @@ def klucz_przyczyny(nazwa: str, blad: str, wiek_ms, swieza: bool) -> str:
         return f"{nazwa}: HTTP {kod}"
     if tekst.startswith("URLError"):
         return f"{nazwa}: URLError"
+    if tekst.startswith("deadline"):
+        return f"{nazwa}: deadline"
+    if tekst.startswith("rozłączenie"):
+        return f"{nazwa}: rozłączenie"
     if tekst.startswith("TimeoutError"):
         return f"{nazwa}: TimeoutError"
     if tekst:
@@ -2282,6 +2369,14 @@ def _start_due(otwieracz) -> None:
         future.add_done_callback(lambda item, name=nazwa: _po_pobraniu(name, item))
 
 
+def _zapamietaj_reset_jupiter(nazwa: str, wynik: dict) -> None:
+    global _jupiter_reset_do
+    if nazwa != "Jupiter":
+        return
+    okno = _okno_resetu(nazwa, wynik)
+    _jupiter_reset_do = None if okno is None else time.monotonic() + okno
+
+
 def _po_pobraniu(nazwa: str, future) -> None:
     try:
         wynik = future.result()
@@ -2310,6 +2405,7 @@ def _po_pobraniu(nazwa: str, future) -> None:
             if nazwa == "Jupiter":
                 _liczniki["jupiter_429"] += 1
             _nastepne[nazwa] = time.monotonic() + czekanie_po_odpowiedzi(nazwa, wynik, proba)
+        _zapamietaj_reset_jupiter(nazwa, wynik)
         _cache[nazwa] = scal_kwotowanie(_cache.get(nazwa), wynik)
 
 
@@ -2536,6 +2632,13 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
     ponowienie_utc = None
     if za is not None:
         ponowienie_utc = (datetime.now(timezone.utc) + timedelta(seconds=za)).isoformat(timespec="seconds")
+    reset_zostalo = None
+    if _jupiter_reset_do is not None:
+        zostalo = _jupiter_reset_do - teraz_mono
+        if zostalo > 0:
+            reset_zostalo = round(zostalo, 1)
+    cache = _cache.get("Jupiter") or {}
+    blad = str(cache.get("blad") or "") if cache.get("nieudane") else ""
     return {
         "endpoint": "https://lite-api.jup.ag/price/v3",
         "budzet_na_s": 0.5,
@@ -2546,6 +2649,8 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
         "odpowiedzi_429": _liczniki.get("jupiter_429", 0),
         "ponowienie_za_s": za,
         "ponowienie_utc": ponowienie_utc,
+        "oczekiwanie_reset_s": reset_zostalo,
+        "blad_pobrania": blad,
         "ostatnie_udane_utc": _ostatnie_udane.get("Jupiter"),
     }
 
