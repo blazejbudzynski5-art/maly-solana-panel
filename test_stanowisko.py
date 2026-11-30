@@ -1,4 +1,6 @@
 import csv
+import http.client
+import json
 import math
 import os
 import socket
@@ -1069,6 +1071,14 @@ class TestStanowisko(unittest.TestCase):
         skonczone = {"n": 0}
         oryginal_info = socket.getaddrinfo
         oryginal_socket = socket.socket
+        klucze_proxy = (
+            "http_proxy", "https_proxy", "all_proxy",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        )
+        poprzednie_proxy = {klucz: os.environ.get(klucz) for klucz in klucze_proxy}
+        for klucz in klucze_proxy:
+            os.environ[klucz] = "http://proxy.invalid:9"
+        stanowisko._otwieracz_tls = None
 
         def info(host, port, family=0, socktype=0, proto=0, flags=0):
             wywolania.append(host)
@@ -1121,9 +1131,16 @@ class TestStanowisko(unittest.TestCase):
                 time.sleep(0.01)
             socket.getaddrinfo = oryginal_info
             socket.socket = oryginal_socket
+            for klucz, wartosc in poprzednie_proxy.items():
+                if wartosc is None:
+                    os.environ.pop(klucz, None)
+                else:
+                    os.environ[klucz] = wartosc
+            stanowisko._otwieracz_tls = None
         self.assertLess(elapsed, 1.6)
         self.assertIn("api.binance.com", wywolania)
         self.assertIn("data-api.binance.vision", wywolania)
+        self.assertNotIn("proxy.invalid", wywolania)
         self.assertIsNone(sieciowy["cena"])
         self.assertTrue(sieciowy["nieudane"])
 
@@ -1187,6 +1204,219 @@ class TestStanowisko(unittest.TestCase):
             self.assertGreaterEqual(jupiter[1] - jupiter[0], stanowisko.INTERWAL_JUPITER_S - 0.25)
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
         self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+
+    def test_fragmenty_odpowiedzi_i_kolejne_timeouty_dns(self):
+        cialo = b'{"price":"101.25"}'
+        przerwa = 0.08
+        budzet = 0.45
+        self.assertGreater(przerwa * len(cialo), 1.2)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.LIMIT_DNS, 8)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(3)
+        port = srv.getsockname()[1]
+        wyslane = {"n": 0}
+
+        def serwer():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(3)
+                conn.recv(65536)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for bajt in cialo:
+                    time.sleep(przerwa)
+                    conn.sendall(b"1\r\n" + bytes([bajt]) + b"\r\n")
+                    wyslane["n"] += 1
+                conn.sendall(b"0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                srv.close()
+
+        watek = threading.Thread(target=serwer, daemon=True)
+        watek.start()
+        cache = {klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+        serie = dict(stanowisko._serie_429)
+        ostatnie = dict(stanowisko._ostatnie_udane)
+        liczniki = dict(stanowisko._liczniki)
+        inflight = set(stanowisko._inflight)
+        stara_pobrano = 50.0
+        stanowisko._cache["Binance"] = {
+            "zrodlo": "Binance",
+            "cena": 77.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": stara_pobrano,
+            "host": "data-api.binance.vision",
+        }
+        stanowisko._udane_url.pop("Binance", None)
+
+        def fragmenty(url, timeout=1):
+            del url, timeout
+            koniec = getattr(stanowisko._watek_deadline, "koniec", None)
+            if koniec is None:
+                koniec = time.monotonic() + budzet
+            polaczenie = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                polaczenie.request("GET", "/api/v3/ticker/price?symbol=SOLUSDT")
+                odpowiedz = polaczenie.getresponse()
+                surowe = stanowisko._odczytaj_odpowiedz(odpowiedz, koniec)
+            finally:
+                polaczenie.close()
+            return json.loads(surowe.decode("utf-8"))
+
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "Binance",
+                "https://data-api.binance.vision/api/v3/ticker/price?symbol=SOLUSDT",
+                "parsuj_binance",
+                fragmenty,
+                budzet,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(wynik["cena"])
+            self.assertTrue(wynik["nieudane"])
+            self.assertIn("Timeout", wynik["blad"])
+            self.assertLess(elapsed, 1.0)
+            self.assertGreater(elapsed, 0.3)
+            self.assertLess(wyslane["n"], len(cialo))
+
+            class _Gotowe:
+                def result(self):
+                    return wynik
+
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe())
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+            self.assertNotEqual(stanowisko._cache["Binance"]["cena"], 101.25)
+
+            def spozniony(url, timeout=1):
+                del url
+                time.sleep(max(0.0, float(timeout)) + 0.2)
+                return {"price": "140.5"}
+
+            stanowisko._cache["Binance"]["cena"] = 77.0
+            stanowisko._cache["Binance"]["pobrano"] = stara_pobrano
+            stanowisko._cache["Binance"]["nieudane"] = False
+            stanowisko._cache["Binance"]["blad"] = ""
+            pozno = stanowisko._pobierz_zrodlo(
+                "Binance",
+                stanowisko._BINANCE,
+                "parsuj_binance",
+                spozniony,
+                0.2,
+            )
+            self.assertIsNone(pozno["cena"])
+            self.assertTrue(pozno["nieudane"])
+            self.assertIn("Timeout", pozno["blad"])
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", type("F", (), {"result": lambda self: pozno})())
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+
+            lewy, prawy = socket.socketpair()
+            budzik = stanowisko._Budzik(lewy.fileno(), time.monotonic() + 0.2)
+            try:
+                lewy.settimeout(2)
+                t_recv = time.monotonic()
+                try:
+                    dane = lewy.recv(16)
+                except OSError:
+                    dane = None
+                self.assertLess(time.monotonic() - t_recv, 0.8)
+                self.assertTrue(budzik.odpalony)
+                self.assertFalse(dane)
+            finally:
+                budzik.anuluj()
+                lewy.close()
+                prawy.close()
+
+            blokada = threading.Event()
+            licznik = {"n": 0}
+            oryginal_info = socket.getaddrinfo
+
+            def info(host, port, family=0, socktype=0, proto=0, flags=0):
+                del host, family, socktype, proto, flags
+                licznik["n"] += 1
+                blokada.wait(5)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.9", port))]
+
+            socket.getaddrinfo = info
+            try:
+                proby = stanowisko.LIMIT_DNS + 12
+                bledy = 0
+                for _ in range(proby):
+                    try:
+                        stanowisko._getaddrinfo_limit(
+                            "quota.invalid", 443, socket.AF_INET, 0.08
+                        )
+                    except TimeoutError:
+                        bledy += 1
+                czekaj = time.monotonic() + 1.0
+                while licznik["n"] < stanowisko.LIMIT_DNS and time.monotonic() < czekaj:
+                    time.sleep(0.01)
+                self.assertEqual(bledy, proby)
+                self.assertEqual(licznik["n"], stanowisko.LIMIT_DNS)
+                zywe = [
+                    watek_dns for watek_dns in threading.enumerate()
+                    if watek_dns.name.startswith("dns-quota.invalid") and watek_dns.is_alive()
+                ]
+                self.assertLessEqual(len(zywe), stanowisko.LIMIT_DNS)
+                przed = licznik["n"]
+                t_szybki = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    stanowisko._getaddrinfo_limit("quota.invalid", 443, socket.AF_INET, 1.0)
+                self.assertLess(time.monotonic() - t_szybki, 0.1)
+                self.assertEqual(licznik["n"], przed)
+            finally:
+                blokada.set()
+                czekaj = time.monotonic() + 2.0
+                while time.monotonic() < czekaj:
+                    zywe = [
+                        watek_dns for watek_dns in threading.enumerate()
+                        if watek_dns.name.startswith("dns-") and watek_dns.is_alive()
+                    ]
+                    if not zywe:
+                        break
+                    time.sleep(0.01)
+                socket.getaddrinfo = oryginal_info
+                self.assertFalse(any(
+                    watek_dns.name.startswith("dns-") and watek_dns.is_alive()
+                    for watek_dns in threading.enumerate()
+                ))
+        finally:
+            watek.join(timeout=2)
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._serie_429.clear()
+            stanowisko._serie_429.update(serie)
+            stanowisko._ostatnie_udane.clear()
+            stanowisko._ostatnie_udane.update(ostatnie)
+            stanowisko._liczniki.clear()
+            stanowisko._liczniki.update(liczniki)
+            stanowisko._inflight.clear()
+            stanowisko._inflight.update(inflight)
 
 
 if __name__ == "__main__":

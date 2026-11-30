@@ -22,6 +22,7 @@ import socket
 import ssl
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -29,7 +30,7 @@ from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPSHandler, Request, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 
 INTERWAL_S = 0.4
@@ -44,6 +45,9 @@ INTERWAL_POBRANIA_S = 1.0
 TIMEOUT_POBRANIA_S = 0.9
 TIMEOUT_BINANCE_S = 2.2
 LIMIT_ADRESU_S = 0.8
+# getaddrinfo nie da się przerwać. Wiszące odpytanie zajmuje miejsce
+# i nie wolno po timeoutcie odpalać kolejnego wątku bez końca.
+LIMIT_DNS = 8
 # Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań. x-ratelimit-reset
 # jest w pełnych sekundach i przy remaining 1 bywa późniejszy niż następne
 # zapytanie co 2 s, więc start wpada w pełne okno. Zapas 1 s jest tylko na tej
@@ -319,22 +323,108 @@ def _kontekst_tls() -> ssl.SSLContext:
     return kontekst
 
 
+_watek_deadline = threading.local()
+_dns_miejsca = threading.BoundedSemaphore(LIMIT_DNS)
+_koniec_gniazda: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_budzik_gniazda: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _ustaw_deadline(koniec: float):
+    poprzedni = getattr(_watek_deadline, "koniec", None)
+    _watek_deadline.koniec = koniec
+    return poprzedni
+
+
+def _czysc_deadline(poprzedni) -> None:
+    if poprzedni is None:
+        if hasattr(_watek_deadline, "koniec"):
+            del _watek_deadline.koniec
+    else:
+        _watek_deadline.koniec = poprzedni
+
+
+def _koniec_pobrania(timeout: float | None, domyslny: float = 10.0) -> float:
+    """Jeden zegar na DNS, TCP, TLS, nagłówki i całe body."""
+    z_timeoutu = time.monotonic() + _sekundy(timeout, domyslny)
+    zastany = getattr(_watek_deadline, "koniec", None)
+    if zastany is None:
+        return z_timeoutu
+    return min(float(zastany), z_timeoutu)
+
+
+class _Budzik:
+    """Zamyka połączenie w chwili deadline. Timer jest jeden na połączenie."""
+
+    def __init__(self, fd: int, koniec: float):
+        self.odpalony = False
+        self._fd = os.dup(fd)
+        self._anulowany = False
+        self._lock = threading.Lock()
+        opoznienie = koniec - time.monotonic()
+        self._timer = threading.Timer(max(0.0, opoznienie), self._ubij)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _wez_fd(self, odpal: bool) -> int | None:
+        with self._lock:
+            if odpal:
+                if self._anulowany:
+                    return None
+                self.odpalony = True
+            fd = self._fd
+            self._fd = None
+            return fd
+
+    def _ubij(self) -> None:
+        fd = self._wez_fd(True)
+        if fd is None:
+            return
+        try:
+            pomoc = socket.socket(fileno=fd)
+        except OSError:
+            os.close(fd)
+            return
+        try:
+            pomoc.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            pomoc.close()
+
+    def anuluj(self) -> None:
+        with self._lock:
+            self._anulowany = True
+        self._timer.cancel()
+        fd = self._wez_fd(False)
+        if fd is not None:
+            os.close(fd)
+
+
 def _getaddrinfo_limit(host: str, port: int, family: int, timeout: float) -> list:
     """DNS ma ten sam budżet co reszta połączenia. getaddrinfo nie patrzy na timeout gniazda."""
     if timeout <= 0.05:
+        raise TimeoutError(f"DNS {host}")
+    if not _dns_miejsca.acquire(blocking=False):
         raise TimeoutError(f"DNS {host}")
     holder: dict = {}
 
     def praca() -> None:
         try:
-            holder["adresy"] = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            holder["gai"] = exc
-        except Exception as exc:
-            holder["err"] = exc
+            try:
+                holder["adresy"] = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                holder["gai"] = exc
+            except Exception as exc:
+                holder["err"] = exc
+        finally:
+            _dns_miejsca.release()
 
-    watek = threading.Thread(target=praca, name="dns-" + host, daemon=True)
-    watek.start()
+    try:
+        watek = threading.Thread(target=praca, name="dns-" + host, daemon=True)
+        watek.start()
+    except Exception:
+        _dns_miejsca.release()
+        raise
     watek.join(timeout)
     if watek.is_alive():
         raise TimeoutError(f"DNS {host}")
@@ -375,7 +465,7 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     zostaje na TLS i odczyt. DNS wchodzi w ten sam budżet. Ostatni działający
     adres jest próbkowany pierwszy. Certyfikat i nazwa hosta są nadal sprawdzane.
     """
-    koniec = time.monotonic() + _sekundy(timeout)
+    koniec = _koniec_pobrania(timeout)
     try:
         adresy = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()))
     except TimeoutError as exc:
@@ -400,6 +490,7 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
             sock.settimeout(zostalo if zostalo > 0.05 else 0.05)
             with _adres_lock:
                 _ostatni_adres[host] = sa
+            _koniec_gniazda[sock] = koniec
             return sock
         except OSError as exc:
             ostatni = exc
@@ -410,8 +501,19 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
 class _PolaczenieTLS(http.client.HTTPSConnection):
     def connect(self):
         surow = _gniazdo_tls(self.host, self.port, self.timeout)
-        kontekst = self._context or _kontekst_tls()
-        self.sock = kontekst.wrap_socket(surow, server_hostname=self.host)
+        koniec = _koniec_gniazda.get(surow)
+        if koniec is None:
+            koniec = _koniec_pobrania(self.timeout)
+        fd = surow.fileno()
+        budzik = _Budzik(fd, koniec)
+        try:
+            kontekst = self._context or _kontekst_tls()
+            self.sock = kontekst.wrap_socket(surow, server_hostname=self.host)
+        except BaseException:
+            budzik.anuluj()
+            raise
+        _budzik_gniazda[self.sock] = budzik
+        _koniec_gniazda[self.sock] = koniec
 
 
 class _ObslugaTLS(HTTPSHandler):
@@ -425,7 +527,8 @@ _otwieracz_tls = None
 def _otwieracz_http():
     global _otwieracz_tls
     if _otwieracz_tls is None:
-        _otwieracz_tls = build_opener(_ObslugaTLS())
+        # Puste proxy: http_proxy z otoczenia nie omija DNS ani deadline giełdy.
+        _otwieracz_tls = build_opener(ProxyHandler({}), _ObslugaTLS())
     return _otwieracz_tls
 
 
@@ -445,16 +548,91 @@ def _zadanie(url: str, data: bytes | None) -> Request:
     return Request(url, data=data, headers=headers)
 
 
+def _gniazdo_z_odpowiedzi(response):
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _budzik_gniazda_dla(sock):
+    if sock is None:
+        return None
+    return _budzik_gniazda.get(sock)
+
+
+def _anuluj_budzik(response) -> None:
+    budzik = _budzik_gniazda_dla(_gniazdo_z_odpowiedzi(response))
+    if budzik is not None:
+        budzik.anuluj()
+
+
+def _czytaj_tresc(response, koniec: float | None, limit: int = 2_000_000) -> bytes:
+    """Całe body. Kolejne fragmenty nie przedłużają deadline jak timeout gniazda."""
+    if koniec is None:
+        return response.read(limit)
+    czesci = []
+    razem = 0
+    while razem < limit:
+        if time.monotonic() >= koniec:
+            raise TimeoutError("koniec czasu pobrania")
+        sock = _gniazdo_z_odpowiedzi(response)
+        if sock is not None:
+            zostalo = koniec - time.monotonic()
+            if zostalo <= 0:
+                raise TimeoutError("koniec czasu pobrania")
+            try:
+                sock.settimeout(zostalo)
+            except OSError as exc:
+                raise TimeoutError("koniec czasu pobrania") from exc
+        try:
+            blok = response.read1(min(65536, limit - razem))
+        except TimeoutError:
+            raise TimeoutError("koniec czasu pobrania") from None
+        except OSError as exc:
+            budzik = _budzik_gniazda_dla(sock)
+            if (budzik is not None and budzik.odpalony) or time.monotonic() >= koniec:
+                raise TimeoutError("koniec czasu pobrania") from exc
+            raise
+        if not blok:
+            break
+        czesci.append(blok)
+        razem += len(blok)
+    if time.monotonic() > koniec:
+        raise TimeoutError("koniec czasu pobrania")
+    return b"".join(czesci)
+
+
+def _odczytaj_odpowiedz(response, koniec: float | None, limit: int = 2_000_000) -> bytes:
+    try:
+        return _czytaj_tresc(response, koniec, limit)
+    finally:
+        _anuluj_budzik(response)
+
+
+def _pobierz_surowe(url: str, data: bytes | None, timeout: float) -> tuple[bytes, object]:
+    koniec = _koniec_pobrania(timeout)
+    poprzedni = _ustaw_deadline(koniec)
+    try:
+        odpowiedz = _otwieracz_http().open(_zadanie(url, data), timeout=_sekundy(timeout))
+    except BaseException:
+        _czysc_deadline(poprzedni)
+        raise
+    _czysc_deadline(poprzedni)
+    try:
+        raw = _odczytaj_odpowiedz(odpowiedz, koniec)
+        naglowki = odpowiedz.headers
+    finally:
+        odpowiedz.close()
+    return raw, naglowki
+
+
 def pobierz_json(url: str, data: bytes | None = None, timeout: float = 5.0):
-    with _otwieracz_http().open(_zadanie(url, data), timeout=timeout) as response:
-        raw = response.read(2_000_000)
+    raw, _naglowki = _pobierz_surowe(url, data, timeout)
     return json.loads(raw.decode("utf-8"))
 
 
 def pobierz_z_naglowkami(url: str, data: bytes | None = None, timeout: float = 5.0):
-    with _otwieracz_http().open(_zadanie(url, data), timeout=timeout) as response:
-        raw = response.read(2_000_000)
-        naglowki = response.headers
+    raw, naglowki = _pobierz_surowe(url, data, timeout)
     return OdpowiedzHTTP(json.loads(raw.decode("utf-8")), naglowki)
 
 
@@ -609,7 +787,7 @@ def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = 
 
 
 def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, timeout: float):
-    """Jedno pobranie źródła. Dla Binance DNS i zapasowy URL dzielą ten sam limit."""
+    """Jedno pobranie. DNS, TCP, TLS, nagłówki, całe body i zapasowy URL mają jeden deadline."""
     parser = _PARSERY[parser_nazwa]
     urls = _kolejnosc_url(nazwa, url_lub_lista)
     blad = "brak odpowiedzi"
@@ -617,6 +795,18 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
     reset_za = None
     pozostalo = None
     koniec = time.monotonic() + _sekundy(timeout, domyslny=0.0)
+    poprzedni_deadline = _ustaw_deadline(koniec)
+    try:
+        return _pobierz_zrodlo_do_deadline(
+            nazwa, parser, urls, otwieracz, koniec, blad, retry_after, reset_za, pozostalo
+        )
+    finally:
+        _czysc_deadline(poprzedni_deadline)
+
+
+def _pobierz_zrodlo_do_deadline(
+    nazwa, parser, urls, otwieracz, koniec, blad, retry_after, reset_za, pozostalo
+):
     for url in urls:
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
@@ -632,6 +822,11 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
             cena = parser(surowe)
             if not _cena_ok(cena):
                 raise ValueError("cena nie jest skończoną liczbą dodatnią")
+            teraz = time.monotonic()
+            if teraz > koniec:
+                if blad == "brak odpowiedzi":
+                    blad = "TimeoutError: koniec czasu pobrania"
+                break
             _udane_url[nazwa] = url
             return {
                 "zrodlo": nazwa,
@@ -639,7 +834,7 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
                 "blad": "",
                 "nieudane": False,
                 "host": urlparse(url).netloc,
-                "pobrano": time.monotonic(),
+                "pobrano": teraz,
                 "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "retry_after": None,
                 "reset_za": reset_za_z_naglowka(naglowki),
