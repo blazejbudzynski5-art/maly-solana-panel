@@ -2471,7 +2471,7 @@ class TestStanowisko(unittest.TestCase):
             return ctx
         return kontekst
 
-    def _serwer_utrzymany(self, cert, klucz, opoznienie, zamknij_po_odpowiedzi):
+    def _serwer_utrzymany(self, cert, klucz, opoznienie, zamknij_po_odpowiedzi, po_zadaniu=None):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
@@ -2509,6 +2509,8 @@ class TestStanowisko(unittest.TestCase):
                         if b"\r\n\r\n" not in buf:
                             break
                         buf = buf.split(b"\r\n\r\n", 1)[1]
+                        if po_zadaniu is not None:
+                            po_zadaniu.set()
                         if opoznienie:
                             time.sleep(opoznienie)
                         cena = 100 + len(ceny) + 1
@@ -2761,6 +2763,67 @@ class TestStanowisko(unittest.TestCase):
             self.assertEqual(len(stanowisko._utrzymane), 1)
         finally:
             zamknij()
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+
+    def test_oczekiwanie_na_zamek_binance_respektuje_deadline(self):
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        odebrano = threading.Event()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0.6, False, odebrano)
+        wynik_pierwszego = {}
+
+        def pierwszy():
+            t0 = time.monotonic()
+            wynik_pierwszego["wynik"] = self._pobierz_binance_lokalnie(port, 2.2)
+            wynik_pierwszego["czas"] = time.monotonic() - t0
+
+        watek = threading.Thread(target=pierwszy)
+        try:
+            watek.start()
+            self.assertTrue(odebrano.wait(2))
+            slot = stanowisko._utrzymane[("localhost", port)]
+            zachowane = slot.conn
+            self.assertIsNotNone(zachowane)
+            self.assertTrue(slot.lock.locked())
+            t1 = time.monotonic()
+            drugi = self._pobierz_binance_lokalnie(port, 0.15)
+            czekanie = time.monotonic() - t1
+            self.assertTrue(drugi["blad"].startswith("deadline:"))
+            self.assertIn("oczekiwania na połączenie", drugi["blad"])
+            self.assertIsNone(drugi["cena"])
+            self.assertGreater(czekanie, 0.1)
+            self.assertLess(czekanie, 0.35)
+            self.assertIs(slot.conn, zachowane)
+            self.assertTrue(slot.lock.locked())
+            watek.join(3)
+            self.assertFalse(watek.is_alive())
+            self.assertAlmostEqual(wynik_pierwszego["wynik"]["cena"], 101)
+            self.assertFalse(wynik_pierwszego["wynik"]["nieudane"])
+            self.assertGreater(wynik_pierwszego["czas"], 0.5)
+            self.assertLess(wynik_pierwszego["czas"], 1.2)
+            self.assertFalse(slot.lock.locked())
+            trzeci = self._pobierz_binance_lokalnie(port, 2.2)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertEqual(trzeci["nieudane"], False)
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "ponowione")
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "Binance")
+        finally:
+            zamknij()
+            watek.join(2)
             stanowisko._zamknij_utrzymane()
             stanowisko._kontekst_tls = oryginal
             stanowisko._otwieracz_tls = None

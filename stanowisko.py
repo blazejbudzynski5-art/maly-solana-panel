@@ -1045,8 +1045,14 @@ def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: flo
     port = parsed.port or 443
     koniec = _koniec_pobrania(timeout)
     slot = _slot_utrzymany((host, port))
-    with slot.lock:
+    zostalo = max(0.0, koniec - time.monotonic())
+    if not slot.lock.acquire(timeout=zostalo):
+        _przerwij_etap("deadline")
+        raise _KoniecCzasu("koniec czasu oczekiwania na połączenie")
+    try:
         return _uzyj_utrzymanego(slot, url, host, port, koniec)
+    finally:
+        slot.lock.release()
 
 
 def _pobierz_surowe(url: str, data: bytes | None, timeout: float) -> tuple[bytes, object]:
