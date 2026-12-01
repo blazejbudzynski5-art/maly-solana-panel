@@ -435,9 +435,9 @@ class TestStanowisko(unittest.TestCase):
             adresy = stanowisko._adresy_hosta("www.okx.com", 443)
         finally:
             socket.getaddrinfo = oryginal
-        self.assertEqual(wywolania[0], socket.AF_INET)
+        self.assertEqual(wywolania, [socket.AF_INET])
         self.assertEqual(adresy[0][0], socket.AF_INET)
-        self.assertEqual(adresy[-1][0], socket.AF_INET6)
+        self.assertNotIn(socket.AF_INET6, wywolania)
 
     def test_radar_liczy_luke_wobec_mediany(self):
         radar = _radar(100.0, (101.0, 102.0, 103.0))
@@ -2346,6 +2346,102 @@ class TestStanowisko(unittest.TestCase):
         )
         self.assertLessEqual(suma, proba["uzyto_s"] + 0.05)
         self.assertGreaterEqual(proba["uzyto_s"], 0.0)
+
+    def test_ipv4_nie_czeka_na_wiszace_dns_ipv6(self):
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.LIMIT_DNS, 8)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        ctx = stanowisko._kontekst_tls()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.family = family
+                self.sa = None
+                self.timeouts = []
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, sa):
+                self.sa = sa
+                if sa[0] == "1.1.1.1":
+                    time.sleep(0.05)
+                    raise OSError("tcp ipv4")
+
+            def close(self):
+                pass
+
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        rodziny = []
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            rodziny.append(family)
+            if family == socket.AF_INET6 and host == "wiszace.example":
+                time.sleep(1.2)
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0))]
+            if family == socket.AF_INET and host == "tylko-v6.example":
+                raise socket.gaierror("brak A")
+            if family == socket.AF_INET and host == "po-tcp.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", port))]
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("2.2.2.2", port))]
+            if family == socket.AF_INET6:
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._ostatni_adres.pop("wiszace.example", None)
+        stanowisko._ostatni_adres.pop("tylko-v6.example", None)
+        stanowisko._ostatni_adres.pop("po-tcp.example", None)
+        poprzednia = getattr(stanowisko._watek_deadline, "proba", None)
+        try:
+            rodziny.clear()
+            t0 = time.monotonic()
+            sock = stanowisko._gniazdo_tls("wiszace.example", 443, stanowisko.TIMEOUT_POBRANIA_S)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.4)
+            self.assertEqual(sock.sa[0], "2.2.2.2")
+            self.assertEqual(rodziny, [socket.AF_INET])
+            self.assertNotIn(socket.AF_INET6, rodziny)
+
+            rodziny.clear()
+            t0 = time.monotonic()
+            sock = stanowisko._gniazdo_tls("tylko-v6.example", 443, stanowisko.TIMEOUT_POBRANIA_S)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.4)
+            self.assertEqual(sock.sa[0], "::1")
+            self.assertEqual(rodziny, [socket.AF_INET, socket.AF_INET6])
+
+            rodziny.clear()
+            start = time.monotonic()
+            stanowisko._watek_deadline.proba = stanowisko._ProbaPobrania(
+                "Kraken", 0.9, start, start + 0.9
+            )
+            t0 = time.monotonic()
+            sock = stanowisko._gniazdo_tls("po-tcp.example", 443, 0.9)
+            elapsed = time.monotonic() - t0
+            proba = stanowisko._watek_deadline.proba
+            self.assertLess(elapsed, 0.7)
+            self.assertEqual(sock.sa[0], "::1")
+            self.assertEqual(rodziny, [socket.AF_INET, socket.AF_INET6])
+            self.assertEqual(proba.przerwany, "")
+            self.assertGreater(proba.tcp, 0.04)
+            self.assertLess(proba.dns + proba.tcp + proba.tls + proba.naglowki + proba.body, elapsed + 0.05)
+        finally:
+            stanowisko._watek_deadline.proba = poprzednia
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            for host in ("wiszace.example", "tylko-v6.example", "po-tcp.example"):
+                stanowisko._ostatni_adres.pop(host, None)
 
 
 if __name__ == "__main__":
