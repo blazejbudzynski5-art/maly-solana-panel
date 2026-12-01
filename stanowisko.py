@@ -46,8 +46,14 @@ INTERWAL_POBRANIA_S = 1.0
 # maksymalnie 0,550 s. OKX dostaje ten sam limit co Binance. Kraken zostaje
 # przy 0,9 s. Próg świeżości zostaje 2,5 s. Każde źródło ma jeden deadline.
 # Binance, trzy pary HTTP 200: nowe połączenie 1,151 / 1,314 / 1,255 s,
-# to samo połączenie ponownie 0,319 / 0,330 / 0,321 s. Tylko Binance
-# utrzymuje jedno połączenie na host. Reszta źródeł bez zmian.
+# to samo połączenie ponownie 0,319 / 0,330 / 0,321 s.
+# Kraken, trzy pary HTTP 200 i error=[]: nowe 0,297 / 0,301 / 0,502 s,
+# ponownie użyte 0,071 / 0,097 / 0,073 s. Binance i Kraken trzymają po jednym
+# połączeniu na host. Każde żądanie HTTP Krakena — zwykłe, ponowione i
+# ponowienie — jest sprawdzane i zapisywane tuż przed wysłaniem, po TCP/TLS.
+# Odstęp to 1 s, a czekanie wchodzi w deadline 0,9 s. Żądanie, które się nie
+# mieści, idzie w następnym cyklu; zdrowe połączenie zostaje. OKX i Jupiter
+# bez zmian.
 TIMEOUT_POBRANIA_S = 0.9
 TIMEOUT_BINANCE_S = 2.2
 TIMEOUT_OKX_S = 2.2
@@ -312,6 +318,11 @@ def parsuj_okx(payload: dict) -> float:
 
 
 def parsuj_kraken(payload: dict) -> float:
+    bledy = payload.get("error") or []
+    if isinstance(bledy, str):
+        bledy = [bledy]
+    if bledy:
+        raise ValueError("Kraken: " + "; ".join(str(item) for item in bledy))
     wynik = payload["result"]
     pierwszy = next(iter(wynik.values()))
     return _cena(pierwszy["c"][0])
@@ -825,6 +836,8 @@ class _UtrzymanyHost:
 
 _utrzymane: dict[tuple[str, int], _UtrzymanyHost] = {}
 _utrzymane_lock = threading.Lock()
+# Czas ostatniego żądania HTTP do Krakena. Liczy się każde, także ponowienie.
+_ostatnie_zadanie_kraken: float | None = None
 
 
 def _slot_utrzymany(klucz: tuple[str, int]) -> _UtrzymanyHost:
@@ -943,7 +956,54 @@ def _sciezka_http(url: str) -> str:
     return sciezka
 
 
-def _zapytanie_utrzymane(conn: _PolaczenieTLS, url: str, koniec: float):
+def _odlozone_zadanie(exc: BaseException) -> bool:
+    return isinstance(exc, URLError) and "odłożone żądanie" in str(getattr(exc, "reason", "") or "")
+
+
+def _przed_zadaniem_kraken(koniec: float) -> None:
+    """Po TCP/TLS, tuż przed HTTP. Czekanie zużywa deadline tego pobrania."""
+    ostatnie = _ostatnie_zadanie_kraken
+    if ostatnie is None:
+        return
+    granica = ostatnie + INTERWAL_POBRANIA_S
+    if time.monotonic() + 0.001 < granica:
+        if granica > koniec - 0.05:
+            raise URLError("odłożone żądanie: limit żądań Kraken")
+        while True:
+            zostalo = granica - time.monotonic()
+            if zostalo <= 0.001:
+                break
+            if time.monotonic() + zostalo > koniec - 0.05:
+                raise URLError("odłożone żądanie: limit żądań Kraken")
+            time.sleep(min(0.05, zostalo))
+    if time.monotonic() > koniec - 0.05:
+        raise URLError("odłożone żądanie: deadline")
+
+
+def _zostaw_zdrowe_polaczenie(slot: _UtrzymanyHost) -> None:
+    """Odłożone żądanie nie zamyka gniazda, które nadal nadaje się do wysłania."""
+    conn = slot.conn
+    if conn is None:
+        return
+    if not _polaczenie_otwarte(conn) or _budzik_odpalony(conn):
+        _porzuc_polaczenie(slot)
+        return
+    _rozbroj_polaczenie(conn)
+    conn._maly_koniec = None
+
+
+def _zapytanie_utrzymane(
+    conn: _PolaczenieTLS,
+    url: str,
+    koniec: float,
+    limituj_zadania: bool = False,
+):
+    if conn.sock is None:
+        conn.timeout = max(0.05, koniec - time.monotonic())
+        conn.connect()
+    if limituj_zadania:
+        _przed_zadaniem_kraken(koniec)
+        _zarejestruj_zadanie_kraken()
     conn.timeout = max(0.05, koniec - time.monotonic())
     conn.request(
         "GET",
@@ -977,8 +1037,24 @@ def _zachowaj_albo_usun(slot: _UtrzymanyHost, utrzymac: bool) -> None:
     _porzuc_polaczenie(slot)
 
 
-def _uzyj_utrzymanego(slot: _UtrzymanyHost, url: str, host: str, port: int, koniec: float):
-    """Jedno gniazdo. Po zamknięciu przez serwer najwyżej jedno nowe w tym samym budżecie."""
+def _zarejestruj_zadanie_kraken() -> None:
+    global _ostatnie_zadanie_kraken
+    _ostatnie_zadanie_kraken = time.monotonic()
+
+
+def _uzyj_utrzymanego(
+    slot: _UtrzymanyHost,
+    url: str,
+    host: str,
+    port: int,
+    koniec: float,
+    limituj_zadania: bool = False,
+):
+    """Jedno gniazdo. Po zamknięciu przez serwer najwyżej jedno nowe w tym samym budżecie.
+
+    Kraken sprawdza limit tuż przed HTTP, już po TCP/TLS. Żądanie, które nie
+    mieści się w sekundzie albo w deadline, nie wychodzi, a zdrowe gniazdo zostaje.
+    """
     ponowienie = False
     while True:
         if koniec - time.monotonic() <= 0.05:
@@ -1012,7 +1088,9 @@ def _uzyj_utrzymanego(slot: _UtrzymanyHost, url: str, host: str, port: int, koni
                 _resetuj_etap_url("połączenie zamknięte")
                 continue
         try:
-            wynik, utrzymac = _zapytanie_utrzymane(conn, url, koniec)
+            wynik, utrzymac = _zapytanie_utrzymane(
+                conn, url, koniec, limituj_zadania=limituj_zadania
+            )
         except HTTPError as error:
             _zachowaj_albo_usun(slot, bool(getattr(error, "utrzymac", False)))
             raise
@@ -1020,6 +1098,9 @@ def _uzyj_utrzymanego(slot: _UtrzymanyHost, url: str, host: str, port: int, koni
             _porzuc_polaczenie(slot)
             raise
         except BaseException as exc:
+            if _odlozone_zadanie(exc):
+                _zostaw_zdrowe_polaczenie(slot)
+                raise
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 _porzuc_polaczenie(slot)
                 raise
@@ -1035,9 +1116,7 @@ def _uzyj_utrzymanego(slot: _UtrzymanyHost, url: str, host: str, port: int, koni
             return wynik
 
 
-def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: float = 5.0):
-    """Cena Binance po utrzymanym HTTPS. Inne źródła zostają przy urllib."""
-    del data
+def _pobierz_utrzymane(url: str, timeout: float, *, limituj_zadania: bool):
     parsed = urlparse(url)
     host = parsed.hostname
     if not host:
@@ -1050,9 +1129,23 @@ def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: flo
         _przerwij_etap("deadline")
         raise _KoniecCzasu("koniec czasu oczekiwania na połączenie")
     try:
-        return _uzyj_utrzymanego(slot, url, host, port, koniec)
+        return _uzyj_utrzymanego(
+            slot, url, host, port, koniec, limituj_zadania=limituj_zadania
+        )
     finally:
         slot.lock.release()
+
+
+def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: float = 5.0):
+    """Cena Binance po utrzymanym HTTPS. OKX i Jupiter zostają przy urllib."""
+    del data
+    return _pobierz_utrzymane(url, timeout, limituj_zadania=False)
+
+
+def _pobierz_kraken_utrzymane(url: str, data: bytes | None = None, timeout: float = 5.0):
+    """Cena Kraken po utrzymanym HTTPS. Deadline obejmuje zamek i limit żądań."""
+    del data
+    return _pobierz_utrzymane(url, timeout, limituj_zadania=True)
 
 
 def _pobierz_surowe(url: str, data: bytes | None, timeout: float) -> tuple[bytes, object]:
@@ -1322,8 +1415,10 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
     koniec = start + budzet
     _watek_deadline.proba = _ProbaPobrania(nazwa, budzet, start, koniec)
     poprzedni_deadline = _ustaw_deadline(koniec)
-    if nazwa == "Binance" and otwieracz is pobierz_z_naglowkami:
+    if otwieracz is pobierz_z_naglowkami and nazwa == "Binance":
         otwieracz = _pobierz_binance_utrzymane
+    elif otwieracz is pobierz_z_naglowkami and nazwa == "Kraken":
+        otwieracz = _pobierz_kraken_utrzymane
     wynik = None
     try:
         wynik = _pobierz_zrodlo_do_deadline(
