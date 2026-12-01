@@ -107,6 +107,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._diagnostyka.clear()
         stanowisko._zamknij_utrzymane()
         stanowisko._ostatnie_zadanie_kraken = None
+        stanowisko._ostatnie_zadanie_jupiter = None
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -2493,6 +2494,8 @@ class TestStanowisko(unittest.TestCase):
         bez_odpowiedzi_od=None,
         odbiory=None,
         opoznienie_tls=0,
+        status=200,
+        naglowki=None,
     ):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2556,13 +2559,27 @@ class TestStanowisko(unittest.TestCase):
                                 b'{"error":["EService:Unavailable"],'
                                 b'"result":{"SOLUSD":{"c":["150","1"]}}}'
                             )
+                        elif rodzaj == "jupiter":
+                            cialo = (
+                                '{"%s":{"usdPrice":"%s"}}' % (stanowisko.SOL_MINT, cena)
+                            ).encode()
                         else:
                             cialo = ('{"price":"%s"}' % cena).encode()
+                        if status == 429:
+                            linia = b"HTTP/1.1 429 Too Many Requests\r\n"
+                        else:
+                            linia = b"HTTP/1.1 200 OK\r\n"
+                        dodatkowe = b""
+                        pary = naglowki() if callable(naglowki) else (naglowki or {})
+                        for nazwa, wartosc in pary.items():
+                            dodatkowe += f"{nazwa}: {wartosc}\r\n".encode()
                         tls.sendall(
-                            b"HTTP/1.1 200 OK\r\n"
-                            b"Content-Type: application/json\r\n"
+                            linia
+                            + b"Content-Type: application/json\r\n"
                             + f"Content-Length: {len(cialo)}\r\n".encode()
-                            + b"Connection: keep-alive\r\n\r\n"
+                            + b"Connection: keep-alive\r\n"
+                            + dodatkowe
+                            + b"\r\n"
                             + cialo
                         )
                         if zamknij_po_odpowiedzi:
@@ -2885,6 +2902,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._otwieracz_tls = None
         stanowisko._zamknij_utrzymane()
         stanowisko._ostatnie_zadanie_kraken = None
+        stanowisko._ostatnie_zadanie_jupiter = None
         return oryginal
 
     def _wylacz_tls_testu(self, oryginal, zamknij):
@@ -2893,6 +2911,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._kontekst_tls = oryginal
         stanowisko._otwieracz_tls = None
         stanowisko._ostatnie_zadanie_kraken = None
+        stanowisko._ostatnie_zadanie_jupiter = None
 
     def test_dwa_odczyty_kraken_tym_samym_polaczeniem(self):
         self.assertEqual(stanowisko.timeout_pobrania("Kraken"), 0.9)
@@ -3273,6 +3292,434 @@ class TestStanowisko(unittest.TestCase):
             self.assertEqual(len(przyjecia), 1)
         finally:
             self._przywroc_cache(poprzedni)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def _pobierz_jupiter_lokalnie(self, port, timeout):
+        return stanowisko._pobierz_zrodlo(
+            "Jupiter",
+            f"https://localhost:{port}/price/v3?ids={stanowisko.SOL_MINT}",
+            "parsuj_jupiter",
+            stanowisko.pobierz_z_naglowkami,
+            timeout,
+        )
+
+    def test_dwa_odczyty_jupiter_tym_samym_polaczeniem(self):
+        self.assertEqual(stanowisko.timeout_pobrania("Jupiter"), 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter"
+        )
+        try:
+            stanowisko._diagnostyka.clear()
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.9)
+            time.sleep(2.05)
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertFalse(drugi["nieudane"])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(len(ceny), 2)
+            proby = [item for item in stanowisko._diagnostyka if item["zrodlo"] == "Jupiter"]
+            self.assertEqual([item["polaczenie"] for item in proby], ["nowe", "ponowione"])
+            self.assertEqual(proby[0]["budzet_s"], 0.9)
+            self.assertEqual(proby[1]["budzet_s"], 0.9)
+            self.assertGreater(proby[0]["tls_s"], 0)
+            self.assertEqual(proby[1]["dns_s"], 0)
+            self.assertEqual(proby[1]["tcp_s"], 0)
+            self.assertEqual(proby[1]["tls_s"], 0)
+            self.assertEqual(len(stanowisko._utrzymane), 1)
+
+            def otwieracz(url, timeout=1):
+                return {"data": [{"last": "3"}]}
+
+            okx = stanowisko._pobierz_zrodlo("OKX", stanowisko._OKX, "parsuj_okx", otwieracz, 0.9)
+            self.assertAlmostEqual(okx["cena"], 3)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_budzik_jupiter_nie_zrywa_nastepnego_odczytu(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter"
+        )
+        try:
+            stanowisko._diagnostyka.clear()
+            t0 = time.monotonic()
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.4)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            time.sleep(2.05)
+            self.assertGreater(time.monotonic() - t0, 2.0)
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertFalse(drugi["nieudane"])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(
+                [item["polaczenie"] for item in stanowisko._diagnostyka if item["zrodlo"] == "Jupiter"],
+                ["nowe", "ponowione"],
+            )
+            self.assertEqual(stanowisko._diagnostyka[0]["budzet_s"], 0.4)
+            self.assertEqual(stanowisko._diagnostyka[-1]["budzet_s"], 0.9)
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_zamkniecie_polaczenia_jupiter_nie_wysyla_drugiego_zadania(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odbiory = []
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, True, rodzaj="jupiter", odbiory=odbiory
+        )
+        try:
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertEqual(len(odbiory), 1)
+            self.assertEqual(len(przyjecia), 1)
+            przed_odbiory = len(odbiory)
+            przed_przyjecia = len(przyjecia)
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertTrue(drugi["nieudane"])
+            self.assertIsNone(drugi["cena"])
+            self.assertIn("odłożone żądanie", drugi["blad"])
+            self.assertIn("harmonogram Jupiter", drugi["blad"])
+            self.assertEqual(len(odbiory), przed_odbiory)
+            self.assertEqual(len(przyjecia), przed_przyjecia)
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertTrue(stanowisko._polaczenie_otwarte(slot.conn))
+            slot.conn.sock.close()
+            time.sleep(2.05)
+            trzeci = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertFalse(trzeci["nieudane"])
+            self.assertEqual(len(odbiory), przed_odbiory + 1)
+            self.assertEqual(len(przyjecia), przed_przyjecia + 1)
+            self.assertGreaterEqual(odbiory[-1] - odbiory[0], 1.98)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "nowe")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_oczekiwanie_na_zamek_jupiter_respektuje_deadline(self):
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odebrano = threading.Event()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0.5, False, odebrano, rodzaj="jupiter"
+        )
+        wynik_pierwszego = {}
+
+        def pierwszy():
+            t0 = time.monotonic()
+            wynik_pierwszego["wynik"] = self._pobierz_jupiter_lokalnie(port, 0.9)
+            wynik_pierwszego["czas"] = time.monotonic() - t0
+
+        watek = threading.Thread(target=pierwszy)
+        try:
+            watek.start()
+            self.assertTrue(odebrano.wait(2))
+            slot = stanowisko._utrzymane[("localhost", port)]
+            zachowane = slot.conn
+            self.assertIsNotNone(zachowane)
+            self.assertTrue(slot.lock.locked())
+            t1 = time.monotonic()
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.15)
+            czekanie = time.monotonic() - t1
+            self.assertTrue(drugi["blad"].startswith("deadline:"))
+            self.assertIn("oczekiwania na połączenie", drugi["blad"])
+            self.assertIsNone(drugi["cena"])
+            self.assertGreater(czekanie, 0.1)
+            self.assertLess(czekanie, 0.35)
+            self.assertIs(slot.conn, zachowane)
+            self.assertTrue(slot.lock.locked())
+            watek.join(3)
+            self.assertFalse(watek.is_alive())
+            self.assertAlmostEqual(wynik_pierwszego["wynik"]["cena"], 101)
+            self.assertFalse(wynik_pierwszego["wynik"]["nieudane"])
+            self.assertGreater(wynik_pierwszego["czas"], 0.4)
+            self.assertLess(wynik_pierwszego["czas"], 0.85)
+            self.assertFalse(slot.lock.locked())
+            time.sleep(max(0.0, 2.05 - wynik_pierwszego["czas"]))
+            trzeci = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertFalse(trzeci["nieudane"])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "ponowione")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+            watek.join(2)
+
+    def test_reset_okna_jupiter_z_utrzymanego_polaczenia(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert,
+            klucz,
+            0,
+            False,
+            rodzaj="jupiter",
+            naglowki=lambda: {
+                "x-ratelimit-remaining": "1",
+                "x-ratelimit-reset": str(time.time() + 3),
+            },
+        )
+        poprzedni = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            wynik = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(wynik["cena"], 101)
+            self.assertEqual(wynik["pozostalo"], 1.0)
+            self.assertGreater(wynik["reset_za"], 1)
+            self.assertLess(wynik["reset_za"], 4)
+            self.assertEqual(
+                stanowisko.czekanie_po_odpowiedzi("Jupiter", wynik, 0),
+                wynik["reset_za"] + stanowisko.ZAPAS_OKNA_S,
+            )
+            stanowisko._inflight.add("Jupiter")
+            przed = time.monotonic()
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(wynik))
+            self.assertAlmostEqual(stanowisko._cache["Jupiter"]["cena"], 101)
+            zostalo = stanowisko._nastepne["Jupiter"] - przed
+            self.assertGreater(zostalo, stanowisko.INTERWAL_JUPITER_S)
+            self.assertLess(zostalo, 5)
+            self.assertEqual(len(przyjecia), 1)
+            self.assertIsNotNone(stanowisko._utrzymane[("localhost", port)].conn)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(poprzedni)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_http_429_jupiter_nie_odswieza_cache_i_czeka(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert,
+            klucz,
+            0,
+            False,
+            rodzaj="jupiter",
+            status=429,
+            naglowki=lambda: {
+                "Retry-After": "5",
+                "x-ratelimit-remaining": "0",
+                "x-ratelimit-reset": str(time.time() + 3),
+            },
+        )
+        poprzedni = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+        nastepne = dict(stanowisko._nastepne)
+        seria = dict(stanowisko._serie_429)
+        licznik = stanowisko._liczniki.get("jupiter_429", 0)
+        stanowisko._cache["Jupiter"] = {
+            "zrodlo": "Jupiter",
+            "cena": 77.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": 33.0,
+            "host": "localhost",
+        }
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            wynik = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertEqual(wynik["blad"], "HTTP 429")
+            self.assertIsNone(wynik["cena"])
+            self.assertIsNone(wynik["pobrano"])
+            self.assertEqual(wynik["retry_after"], 5.0)
+            self.assertEqual(wynik["pozostalo"], 0.0)
+            self.assertGreater(wynik["reset_za"], 1)
+            self.assertEqual(stanowisko.czekanie_po_odpowiedzi("Jupiter", wynik, 1), 5.0)
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._serie_429["Jupiter"] = 0
+            przed = time.monotonic()
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Jupiter"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Jupiter"]["pobrano"], 33.0)
+            self.assertTrue(stanowisko._cache["Jupiter"]["nieudane"])
+            self.assertEqual(stanowisko._liczniki["jupiter_429"], licznik + 1)
+            zostalo = stanowisko._nastepne["Jupiter"] - przed
+            self.assertGreater(zostalo, 4.5)
+            self.assertLess(zostalo, 5.5)
+            self.assertEqual(len(przyjecia), 1)
+            self.assertIsNotNone(stanowisko._utrzymane[("localhost", port)].conn)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(poprzedni)
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._serie_429.clear()
+            stanowisko._serie_429.update(seria)
+            stanowisko._liczniki["jupiter_429"] = licznik
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_spozniona_odpowiedz_jupiter_nie_odswieza_cache(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0.7, False, rodzaj="jupiter"
+        )
+        poprzedni = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+        stanowisko._cache["Jupiter"] = {
+            "zrodlo": "Jupiter",
+            "cena": 77.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": 33.0,
+            "host": "localhost",
+        }
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            wynik = self._pobierz_jupiter_lokalnie(port, 0.35)
+            self.assertTrue(wynik["blad"].startswith("deadline:"))
+            self.assertIsNone(wynik["cena"])
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Jupiter"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Jupiter"]["pobrano"], 33.0)
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertIsNone(slot.conn)
+            self.assertEqual(len(przyjecia), 1)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(poprzedni)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_harmonogram_jupiter_liczy_odstep_od_wyslania_http(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odbiory = []
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter", odbiory=odbiory, opoznienie_tls=0.5
+        )
+        pool = ThreadPoolExecutor(max_workers=2)
+        poprzedni_pool = stanowisko._pool
+        specyfikacje = stanowisko.SPECYFIKACJE
+        lokalny = f"https://localhost:{port}/price/v3?ids={stanowisko.SOL_MINT}"
+        stanowisko.SPECYFIKACJE = tuple(
+            (nazwa, lokalny if nazwa == "Jupiter" else url, parser)
+            for nazwa, url, parser in specyfikacje
+        )
+        nastepne = dict(stanowisko._nastepne)
+        inflight = set(stanowisko._inflight)
+        liczniki = dict(stanowisko._liczniki)
+
+        def czekaj(warunek, limit):
+            koniec = time.monotonic() + limit
+            while time.monotonic() < koniec:
+                if warunek():
+                    return True
+                time.sleep(0.01)
+            return warunek()
+
+        try:
+            stanowisko._pool = pool
+            teraz = time.monotonic()
+            for nazwa, _url, _parser in stanowisko.SPECYFIKACJE:
+                stanowisko._nastepne[nazwa] = teraz + 1000
+            stanowisko._nastepne["Jupiter"] = 0
+            stanowisko._inflight.clear()
+            stanowisko._start_due(stanowisko.pobierz_z_naglowkami)
+            self.assertTrue(czekaj(lambda: len(odbiory) >= 1 and "Jupiter" not in stanowisko._inflight, 3))
+            start = stanowisko._nastepne["Jupiter"] - stanowisko.INTERWAL_JUPITER_S
+            self.assertGreater(odbiory[0] - start, 0.45)
+            cel = start + 2.020
+            time.sleep(max(0.0, cel - time.monotonic()))
+            self.assertGreaterEqual(time.monotonic() - start, 2.020)
+            self.assertLess(time.monotonic() - odbiory[0], 1.70)
+            stanowisko._start_due(stanowisko.pobierz_z_naglowkami)
+            self.assertTrue(czekaj(lambda: len(odbiory) >= 2 and "Jupiter" not in stanowisko._inflight, 3))
+            self.assertGreaterEqual(odbiory[1] - odbiory[0], 1.98)
+            self.assertEqual(len(przyjecia), 1)
+            proby = [item for item in stanowisko._diagnostyka if item["zrodlo"] == "Jupiter"]
+            self.assertEqual([item["polaczenie"] for item in proby], ["nowe", "ponowione"])
+            self.assertTrue(proby[0]["udane"])
+            self.assertTrue(proby[1]["udane"])
+            self.assertEqual(proby[1]["tls_s"], 0)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+            stanowisko._pool = poprzedni_pool
+            stanowisko.SPECYFIKACJE = specyfikacje
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            stanowisko._inflight.clear()
+            stanowisko._inflight.update(inflight)
+            stanowisko._liczniki.clear()
+            stanowisko._liczniki.update(liczniki)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_odlozony_jupiter_zostawia_cene_i_gniazdo(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odbiory = []
+        port, _przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter", odbiory=odbiory
+        )
+        poprzedni = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.9)
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(pierwszy))
+            cena = stanowisko._cache["Jupiter"]["cena"]
+            pobrano = stanowisko._cache["Jupiter"]["pobrano"]
+            self.assertAlmostEqual(cena, 101)
+            t0 = time.monotonic()
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertLess(time.monotonic() - t0, 0.4)
+            self.assertIn("odłożone żądanie", drugi["blad"])
+            self.assertIn("harmonogram Jupiter", drugi["blad"])
+            self.assertIsNone(drugi["cena"])
+            self.assertEqual(len(odbiory), 1)
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(drugi))
+            self.assertEqual(stanowisko._cache["Jupiter"]["cena"], cena)
+            self.assertEqual(stanowisko._cache["Jupiter"]["pobrano"], pobrano)
+            slot = stanowisko._utrzymane[("localhost", port)]
+            self.assertTrue(stanowisko._polaczenie_otwarte(slot.conn))
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(poprzedni)
             self._wylacz_tls_testu(oryginal, zamknij)
 
 
