@@ -7,6 +7,43 @@ Lokalny panel WWW statusu sieci skanera Solana: status usług, historia i alerty
 - Python 3.10 lub nowszy
 - wyłącznie biblioteka standardowa (bez dodatkowych pakietów)
 
+## How Coingecko API is used
+
+Panel czyta CoinGecko tylko do odczytu. Główne zapytanie to cena SOL z pul DEX na Solanie:
+
+`GET /onchain/simple/networks/solana/token_price/So11111111111111111111111111111111111111112?include_24hr_price_change=true`
+
+Drugie, opcjonalne zapytanie to odniesienie `GET /simple/price?ids=solana&vs_currencies=usd&include_last_updated_at=true`. Ta liczba nie zastępuje ceny z pul i nie wchodzi do mediany jako drugie SOL.
+
+Plan Analyst używa bazy `https://pro-api.coingecko.com/api/v3` i nagłówka `x-cg-pro-api-key`. Przy `COINGECKO_DEMO=1` panel przełącza się na `https://api.coingecko.com/api/v3` i nagłówek `x-cg-demo-api-key`. Klucz jest wyłącznie w zmiennej `COINGECKO_API_KEY`. Nie trafia do adresu URL, logu, testu ani repozytorium. Brak klucza zostawia źródło jako niedostępne, a reszta panelu działa.
+
+Pobranie idzie własnym taktem co 1,5 s, z własnym limitem 1,5 s. Nie wchodzi w porównanie co 400 ms. Spóźniona, starsza albo błędna odpowiedź nie nadpisuje ostatniej poprawnej ceny ani jej czasu. W medianie i w luce CoinGecko jest tylko kolejnym źródłem, obok Binance, OKX i Krakena. Do sygnału nadal potrzebne są świeże ceny Jupitera oraz tych trzech giełd.
+
+Panel nie woła `/onchain/networks/solana/tokens/{address}/info` ani `/pools`. To dodatkowe zapytania o tokeny ze skanera i większe ryzyko limitu, a do ceny SOL nie są potrzebne.
+
+Napis „Data by Coingecko API” stoi tylko przy danych CoinGecko. Ceny Jupitera, Binance, OKX i Krakena nie są przypisywane do CoinGecko.
+
+## How Solana is used
+
+Solana jest tu tylko do odczytu. CoinGecko oddaje cenę SOL liczoną z pul DEX na Solanie, po adresie `So11111111111111111111111111111111111111112`. Shield nadal czyta publiczne dane mintu i posiadaczy przez RPC, bez portfela. Nie ma połączenia z portfelem, podpisu, transakcji ani wysyłki na sieć. `DRY_RUN` zostaje, `WYSLANO_ON_CHAIN` zostaje `nie`, a wypłaty są zablokowane.
+
+## How to run
+
+W katalogu z `app.py`:
+
+```bash
+cp .env.example .env
+python3 app.py
+```
+
+W przeglądarce na tym samym komputerze: http://127.0.0.1:8766
+
+Plik `.env` zostaje lokalnie. W `.env.example` jest tylko puste miejsce na klucz. Bez uzupełnionego `COINGECKO_API_KEY` panel wstaje, a wiersz CoinGecko pokazuje stan niedostępny. Przy `COINGECKO_DEMO=1` i braku klucza widać tryb demo oraz ten sam stan niedostępny.
+
+## What's new since Dec 1, 2026
+
+Od 1 grudnia 2026 panel ma źródło CoinGecko: cena SOL z pul DEX na Solanie, odniesienie `simple/price`, osobny takt 1,5 s i atrybucja „Data by Coingecko API”. Doszedł plik `.env.example`. Limity Jupitera, Binance, OKX i Krakena są te same. Wypłaty i wysyłka on-chain pozostają wyłączone.
+
 ## Uruchomienie na Linux Mint
 
 W terminalu wejdź do katalogu, w którym leży `app.py`, i uruchom panel. Nasłuch jest tylko na tym komputerze.
@@ -70,7 +107,7 @@ Istniejący plik `~/maly-solana-panel/historia/uzasadnienia.csv` zostaje. Aktual
 
 ## Stanowisko transakcyjne
 
-Osiem agentów (Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor) porównuje cenę SOL z Jupitera z Binance, OKX i Krakenem co 400 ms. To porównanie nie wysyła zapytań HTTP. Binance, OKX i Kraken są pobierane co 1 s. Jupiter idzie na `https://lite-api.jup.ag/price/v3` co 2 s, bo keyless ma budżet 0,5 zapytania na sekundę (5 zapytań w oknie około 10 s). Gdy zostaje co najwyżej jeden wolny slot, następne zapytanie czeka do `x-ratelimit-reset` plus 1 s, żeby nie wejść w pełne okno. Po HTTP 429 źródło czeka co najmniej tyle, ile wskaże Retry-After albo ten sam reset z zapasem, a kolejne odmowy wydłużają przerwę. Próg świeżości zostaje 2,5 s. Ta sama pętla liczy, w ilu ocenach wszystkie cztery ceny są świeże, oraz przerwy przez błędne albo nieświeże dane, z rozbiciem na źródło i przyczynę. Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie. Brak danych na starcie i zwykły brak sygnału strategii są liczone osobno. Binance czyta `data-api.binance.vision` z limitem 2,2 s, bo krótszy limit ucinał odpowiedź, a `api.binance.com` zwraca HTTP 451 i nie zastępuje ceny. Binance, Kraken i Jupiter utrzymują po jednym połączeniu HTTPS na host. Każde żądanie HTTP Krakena, także przez istniejące połączenie i przy ponowieniu, jest sprawdzane po TCP/TLS tuż przed wysłaniem: najwyżej jedno na sekundę, a czekanie wchodzi w limit 0,9 s. Żądanie, które się nie mieści, idzie w następnym cyklu i zostawia zdrowe połączenie. Jupiter ma deadline 0,9 s. Między faktycznymi wysłaniami HTTP, już po TCP/TLS, zostaje co najmniej 2,0 s, także na zachowanym połączeniu. Czekanie wchodzi w ten deadline; gdy się nie mieści, żądanie jest odłożone, a zdrowe gniazdo oraz poprzednia cena zostają. Po zerwaniu nie wychodzi drugie żądanie w tym samym pobraniu. Gdy zostaje co najwyżej jeden slot, następne czeka do resetu plus 1 s. HTTP 429 nadal czeka Retry-After albo reset z zapasem. OKX otwiera połączenie przy każdym pobraniu. Błędna albo nieświeża cena nie wchodzi do sygnału, a Conductor podaje powód wstrzymania. Wiek liczy się od ostatniego poprawnego pobrania. Panel pokazuje liczbę zapytań Jupitera, liczbę odpowiedzi 429, czas kolejnego ponowienia i czas ostatniego poprawnego pobrania. OKX jest łączone najpierw po IPv4, z włączonym sprawdzaniem certyfikatu TLS. Scanner V2 i Monitor V4 czytają lokalne CSV i nie wołają Jupitera. Monety ze skanera są oceniane w pięciu wymiarach: luki, płynność, dynamika, przepływy i hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i oznaki honeypotu.
+Osiem agentów (Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor) porównuje cenę SOL z Jupitera z Binance, OKX i Krakenem co 400 ms. CoinGecko jest dodatkowym odczytem onchain co 1,5 s i wchodzi do mediany tylko jako kolejna cena. To porównanie nie wysyła zapytań HTTP. Binance, OKX i Kraken są pobierane co 1 s. Jupiter idzie na `https://lite-api.jup.ag/price/v3` co 2 s, bo keyless ma budżet 0,5 zapytania na sekundę (5 zapytań w oknie około 10 s). Gdy zostaje co najwyżej jeden wolny slot, następne zapytanie czeka do `x-ratelimit-reset` plus 1 s, żeby nie wejść w pełne okno. Po HTTP 429 źródło czeka co najmniej tyle, ile wskaże Retry-After albo ten sam reset z zapasem, a kolejne odmowy wydłużają przerwę. Próg świeżości zostaje 2,5 s. Ta sama pętla liczy, w ilu ocenach wszystkie cztery ceny są świeże, oraz przerwy przez błędne albo nieświeże dane, z rozbiciem na źródło i przyczynę. Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie. Brak danych na starcie i zwykły brak sygnału strategii są liczone osobno. Binance czyta `data-api.binance.vision` z limitem 2,2 s, bo krótszy limit ucinał odpowiedź, a `api.binance.com` zwraca HTTP 451 i nie zastępuje ceny. Binance, Kraken i Jupiter utrzymują po jednym połączeniu HTTPS na host. Każde żądanie HTTP Krakena, także przez istniejące połączenie i przy ponowieniu, jest sprawdzane po TCP/TLS tuż przed wysłaniem: najwyżej jedno na sekundę, a czekanie wchodzi w limit 0,9 s. Żądanie, które się nie mieści, idzie w następnym cyklu i zostawia zdrowe połączenie. Jupiter ma deadline 0,9 s. Między faktycznymi wysłaniami HTTP, już po TCP/TLS, zostaje co najmniej 2,0 s, także na zachowanym połączeniu. Czekanie wchodzi w ten deadline; gdy się nie mieści, żądanie jest odłożone, a zdrowe gniazdo oraz poprzednia cena zostają. Po zerwaniu nie wychodzi drugie żądanie w tym samym pobraniu. Gdy zostaje co najwyżej jeden slot, następne czeka do resetu plus 1 s. HTTP 429 nadal czeka Retry-After albo reset z zapasem. OKX otwiera połączenie przy każdym pobraniu. Błędna albo nieświeża cena nie wchodzi do sygnału, a Conductor podaje powód wstrzymania. Wiek liczy się od ostatniego poprawnego pobrania. Panel pokazuje liczbę zapytań Jupitera, liczbę odpowiedzi 429, czas kolejnego ponowienia i czas ostatniego poprawnego pobrania. OKX jest łączone najpierw po IPv4, z włączonym sprawdzaniem certyfikatu TLS. Scanner V2 i Monitor V4 czytają lokalne CSV i nie wołają Jupitera. Monety ze skanera są oceniane w pięciu wymiarach: luki, płynność, dynamika, przepływy i hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i oznaki honeypotu.
 
 Tripwire przepuszcza wyłącznie decyzje KUP albo SPRZEDAJ: maksymalnie 35% kapitału, poślizg 1,5%, stop-loss −5%. Harvest zapisuje uzasadnienie w dzienniku. Wypłata środków jest zablokowana, a panel nie podpisuje transakcji on-chain.
 
@@ -97,3 +134,5 @@ Gdy zmienne nie są ustawione (albo są puste), panel używa dotychczasowych war
 | `PANEL_TELEGRAM_ENV` | `/home/maly/trading-bots/solana-scanner/telegram.env` | Ścieżka do pliku `telegram.env` |
 | `PANEL_KAPITAL_USD` | `1000` | Kapitał, od którego liczony jest udział decyzji (nie saldo portfela) |
 | `PANEL_DZIENNIK` | `~/maly-solana-panel/historia/uzasadnienia.csv` | Dziennik uzasadnień decyzji |
+| `COINGECKO_API_KEY` | puste | Klucz CoinGecko. Pusty: źródło niedostępne. Wartość zostaje poza repozytorium |
+| `COINGECKO_DEMO` | wyłączone | `1` wybiera bazę Demo i nagłówek `x-cg-demo-api-key` |
