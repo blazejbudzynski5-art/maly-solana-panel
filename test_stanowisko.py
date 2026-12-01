@@ -106,6 +106,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._jupiter_reset_do = None
         stanowisko._diagnostyka.clear()
         stanowisko._zamknij_utrzymane()
+        stanowisko._ostatnie_zadanie_kraken = None
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -203,6 +204,15 @@ class TestStanowisko(unittest.TestCase):
             parsuj_kraken({"result": {"SOLUSD": {"c": ["71.93", "0.2"]}}}),
             71.93,
         )
+        self.assertAlmostEqual(
+            parsuj_kraken({"error": [], "result": {"SOLUSD": {"c": ["71.93", "0.2"]}}}),
+            71.93,
+        )
+        with self.assertRaises(ValueError):
+            parsuj_kraken({
+                "error": ["EService:Unavailable"],
+                "result": {"SOLUSD": {"c": ["150", "1"]}},
+            })
 
     def test_blad_nie_odswieza_znacznika_czasu(self):
         teraz = 1000.0
@@ -2471,7 +2481,17 @@ class TestStanowisko(unittest.TestCase):
             return ctx
         return kontekst
 
-    def _serwer_utrzymany(self, cert, klucz, opoznienie, zamknij_po_odpowiedzi, po_zadaniu=None):
+    def _serwer_utrzymany(
+        self,
+        cert,
+        klucz,
+        opoznienie,
+        zamknij_po_odpowiedzi,
+        po_zadaniu=None,
+        rodzaj="binance",
+        zadania=None,
+        bez_odpowiedzi_od=None,
+    ):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
@@ -2480,6 +2500,8 @@ class TestStanowisko(unittest.TestCase):
         port = srv.getsockname()[1]
         przyjecia = []
         ceny = []
+        if zadania is None:
+            zadania = []
         stop = threading.Event()
         otwarte = []
 
@@ -2509,13 +2531,26 @@ class TestStanowisko(unittest.TestCase):
                         if b"\r\n\r\n" not in buf:
                             break
                         buf = buf.split(b"\r\n\r\n", 1)[1]
+                        zadania.append(1)
                         if po_zadaniu is not None:
                             po_zadaniu.set()
+                        if bez_odpowiedzi_od is not None and len(zadania) == bez_odpowiedzi_od:
+                            break
                         if opoznienie:
                             time.sleep(opoznienie)
                         cena = 100 + len(ceny) + 1
                         ceny.append(cena)
-                        cialo = ('{"price":"%s"}' % cena).encode()
+                        if rodzaj == "kraken":
+                            cialo = (
+                                '{"error":[],"result":{"SOLUSD":{"c":["%s","1"]}}}' % cena
+                            ).encode()
+                        elif rodzaj == "kraken-blad":
+                            cialo = (
+                                b'{"error":["EService:Unavailable"],'
+                                b'"result":{"SOLUSD":{"c":["150","1"]}}}'
+                            )
+                        else:
+                            cialo = ('{"price":"%s"}' % cena).encode()
                         tls.sendall(
                             b"HTTP/1.1 200 OK\r\n"
                             b"Content-Type: application/json\r\n"
@@ -2827,6 +2862,315 @@ class TestStanowisko(unittest.TestCase):
             stanowisko._zamknij_utrzymane()
             stanowisko._kontekst_tls = oryginal
             stanowisko._otwieracz_tls = None
+
+    def _pobierz_kraken_lokalnie(self, port, timeout):
+        return stanowisko._pobierz_zrodlo(
+            "Kraken",
+            f"https://localhost:{port}/0/public/Ticker?pair=SOLUSD",
+            "parsuj_kraken",
+            stanowisko.pobierz_z_naglowkami,
+            timeout,
+        )
+
+    def _wlacz_tls_testu(self, cert):
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        stanowisko._ostatnie_zadanie_kraken = None
+        return oryginal
+
+    def _wylacz_tls_testu(self, oryginal, zamknij):
+        zamknij()
+        stanowisko._zamknij_utrzymane()
+        stanowisko._kontekst_tls = oryginal
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatnie_zadanie_kraken = None
+
+    def test_dwa_odczyty_kraken_tym_samym_polaczeniem(self):
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="kraken"
+        )
+        try:
+            stanowisko._diagnostyka.clear()
+            t0 = time.monotonic()
+            pierwszy = self._pobierz_kraken_lokalnie(port, 0.4)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            time.sleep(1.05)
+            self.assertGreater(time.monotonic() - t0, 1.0)
+            drugi = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertFalse(drugi["nieudane"])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(len(ceny), 2)
+            proby = [item for item in stanowisko._diagnostyka if item["zrodlo"] == "Kraken"]
+            self.assertEqual([item["polaczenie"] for item in proby], ["nowe", "ponowione"])
+            self.assertEqual(proby[0]["budzet_s"], 0.4)
+            self.assertEqual(proby[1]["budzet_s"], 0.9)
+            self.assertGreater(proby[0]["tls_s"], 0)
+            self.assertEqual(proby[1]["dns_s"], 0)
+            self.assertEqual(proby[1]["tcp_s"], 0)
+            self.assertEqual(proby[1]["tls_s"], 0)
+            self.assertEqual(proby[1]["etap"], "koniec")
+            kraken = next(
+                item for item in stanowisko.widok_diagnostyki()["wedlug_zrodla"]
+                if item["zrodlo"] == "Kraken"
+            )
+            self.assertEqual(kraken["nowe"], 1)
+            self.assertEqual(kraken["ponowione"], 1)
+            self.assertEqual(len(stanowisko._utrzymane), 1)
+            self.assertIsNotNone(next(iter(stanowisko._utrzymane.values())).conn)
+
+            wywolano = []
+
+            def otwieracz(url, timeout=1):
+                wywolano.append(url)
+                return {"data": [{"last": "3"}]}
+
+            okx = stanowisko._pobierz_zrodlo(
+                "OKX", stanowisko._OKX, "parsuj_okx", otwieracz, 0.9
+            )
+            self.assertEqual(wywolano, [stanowisko._OKX])
+            self.assertAlmostEqual(okx["cena"], 3)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "")
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "OKX")
+            jupiter = stanowisko._pobierz_zrodlo(
+                "Jupiter",
+                "https://lite-api.jup.ag/price/v3?ids=sol",
+                "parsuj_jupiter",
+                lambda url, timeout=1: {stanowisko.SOL_MINT: {"usdPrice": 4}},
+                0.9,
+            )
+            self.assertAlmostEqual(jupiter["cena"], 4)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_zamkniecie_polaczenia_kraken_czeka_na_nastepny_cykl(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, True, rodzaj="kraken"
+        )
+        try:
+            pierwszy = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertEqual(len(przyjecia), 1)
+            t0 = time.monotonic()
+            drugi = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertLess(time.monotonic() - t0, 0.45)
+            self.assertTrue(drugi["nieudane"])
+            self.assertIsNone(drugi["cena"])
+            self.assertIn("odłożone ponowienie", drugi["blad"])
+            self.assertIn("limit żądań Kraken", drugi["blad"])
+            self.assertEqual(len(przyjecia), 1)
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertIsNone(slot.conn)
+            time.sleep(1.05)
+            trzeci = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertFalse(trzeci["nieudane"])
+            self.assertEqual(len(przyjecia), 2)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "nowe")
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "Kraken")
+            slot = stanowisko._utrzymane[("localhost", port)]
+            self.assertIsNotNone(slot.conn)
+            self.assertIsNotNone(slot.conn.sock)
+            slot.conn.sock.close()
+            time.sleep(1.05)
+            przed = len(przyjecia)
+            czwarty = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(czwarty["cena"], 103)
+            self.assertFalse(czwarty["nieudane"])
+            self.assertEqual(len(przyjecia), przed + 1)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "nowe")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_ponowienie_kraken_nie_lamie_limitu_zadan(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        zadania = []
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="kraken", zadania=zadania, bez_odpowiedzi_od=2
+        )
+        try:
+            pierwszy = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertEqual(len(zadania), 1)
+            self.assertEqual(len(przyjecia), 1)
+            t0 = time.monotonic()
+            drugi = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertLess(time.monotonic() - t0, 0.45)
+            self.assertTrue(drugi["nieudane"])
+            self.assertIsNone(drugi["cena"])
+            self.assertIn("odłożone ponowienie", drugi["blad"])
+            self.assertIn("limit żądań Kraken", drugi["blad"])
+            self.assertEqual(len(zadania), 2)
+            self.assertEqual(len(przyjecia), 1)
+            slot = stanowisko._utrzymane[("localhost", port)]
+            self.assertIsNone(slot.conn)
+            time.sleep(1.05)
+            trzeci = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertFalse(trzeci["nieudane"])
+            self.assertEqual(len(zadania), 3)
+            self.assertEqual(len(przyjecia), 2)
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_oczekiwanie_na_zamek_kraken_respektuje_deadline(self):
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), stanowisko.TIMEOUT_POBRANIA_S)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odebrano = threading.Event()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0.5, False, odebrano, rodzaj="kraken"
+        )
+        wynik_pierwszego = {}
+
+        def pierwszy():
+            t0 = time.monotonic()
+            wynik_pierwszego["wynik"] = self._pobierz_kraken_lokalnie(port, 0.9)
+            wynik_pierwszego["czas"] = time.monotonic() - t0
+
+        watek = threading.Thread(target=pierwszy)
+        try:
+            watek.start()
+            self.assertTrue(odebrano.wait(2))
+            slot = stanowisko._utrzymane[("localhost", port)]
+            zachowane = slot.conn
+            self.assertIsNotNone(zachowane)
+            self.assertTrue(slot.lock.locked())
+            t1 = time.monotonic()
+            drugi = self._pobierz_kraken_lokalnie(port, 0.15)
+            czekanie = time.monotonic() - t1
+            self.assertTrue(drugi["blad"].startswith("deadline:"))
+            self.assertIn("oczekiwania na połączenie", drugi["blad"])
+            self.assertIsNone(drugi["cena"])
+            self.assertGreater(czekanie, 0.1)
+            self.assertLess(czekanie, 0.35)
+            self.assertIs(slot.conn, zachowane)
+            self.assertTrue(slot.lock.locked())
+            watek.join(3)
+            self.assertFalse(watek.is_alive())
+            self.assertAlmostEqual(wynik_pierwszego["wynik"]["cena"], 101)
+            self.assertFalse(wynik_pierwszego["wynik"]["nieudane"])
+            self.assertGreater(wynik_pierwszego["czas"], 0.4)
+            self.assertLess(wynik_pierwszego["czas"], 0.85)
+            self.assertFalse(slot.lock.locked())
+            time.sleep(1.05)
+            trzeci = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertAlmostEqual(trzeci["cena"], 102)
+            self.assertFalse(trzeci["nieudane"])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "ponowione")
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "Kraken")
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
+            watek.join(2)
+
+    def _cache_kraken(self):
+        poprzedni = {
+            klucz: dict(wartosc) for klucz, wartosc in stanowisko._cache.items()
+        }
+        stara = 33.0
+        stanowisko._cache["Kraken"] = {
+            "zrodlo": "Kraken",
+            "cena": 77.0,
+            "blad": "",
+            "nieudane": False,
+            "pobrano": stara,
+            "host": "localhost",
+        }
+        return poprzedni, stara
+
+    def _przywroc_cache(self, poprzedni):
+        stanowisko._cache.clear()
+        stanowisko._cache.update(poprzedni)
+
+    def test_spozniona_odpowiedz_kraken_nie_odswieza_cache(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0.7, False, rodzaj="kraken"
+        )
+        poprzedni, stara = self._cache_kraken()
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            t0 = time.monotonic()
+            wynik = self._pobierz_kraken_lokalnie(port, 0.35)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(wynik["blad"].startswith("deadline:"))
+            self.assertIsNone(wynik["cena"])
+            self.assertGreater(elapsed, 0.2)
+            self.assertLess(elapsed, 0.7)
+            stanowisko._inflight.add("Kraken")
+            stanowisko._po_pobraniu("Kraken", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Kraken"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Kraken"]["pobrano"], stara)
+            self.assertTrue(stanowisko._cache["Kraken"]["nieudane"])
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertIsNone(slot.conn)
+            self.assertEqual(len(przyjecia), 1)
+        finally:
+            self._przywroc_cache(poprzedni)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_blad_api_kraken_nie_odswieza_cache(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="kraken-blad"
+        )
+        poprzedni, stara = self._cache_kraken()
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            wynik = self._pobierz_kraken_lokalnie(port, 0.9)
+            self.assertTrue(wynik["nieudane"])
+            self.assertIsNone(wynik["cena"])
+            self.assertIn("EService:Unavailable", wynik["blad"])
+            stanowisko._inflight.add("Kraken")
+            stanowisko._po_pobraniu("Kraken", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Kraken"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Kraken"]["pobrano"], stara)
+            self.assertTrue(stanowisko._cache["Kraken"]["nieudane"])
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertIsNotNone(slot.conn)
+            self.assertEqual(len(przyjecia), 1)
+        finally:
+            self._przywroc_cache(poprzedni)
+            self._wylacz_tls_testu(oryginal, zamknij)
 
 
 if __name__ == "__main__":
