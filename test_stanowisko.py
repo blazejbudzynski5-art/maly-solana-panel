@@ -105,6 +105,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._cooldown.clear()
         stanowisko._jupiter_reset_do = None
         stanowisko._diagnostyka.clear()
+        stanowisko._zamknij_utrzymane()
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -2442,6 +2443,327 @@ class TestStanowisko(unittest.TestCase):
             socket.socket = oryginal_socket
             for host in ("wiszace.example", "tylko-v6.example", "po-tcp.example"):
                 stanowisko._ostatni_adres.pop(host, None)
+
+    def _certyfikat_localhost(self):
+        katalog = Path(self._tmp.name) / "tls-binance-utrzymane"
+        katalog.mkdir(exist_ok=True)
+        cert = katalog / "cert.pem"
+        klucz = katalog / "key.pem"
+        if not cert.exists():
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", str(klucz), "-out", str(cert),
+                    "-days", "1", "-nodes",
+                    "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost",
+                ],
+                check=True,
+                capture_output=True,
+            )
+        return cert, klucz
+
+    def _kontekst_testu(self, cert):
+        def kontekst():
+            ctx = ssl.create_default_context(cafile=str(cert))
+            if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+                raise RuntimeError("weryfikacja TLS jest wymagana")
+            return ctx
+        return kontekst
+
+    def _serwer_utrzymany(self, cert, klucz, opoznienie, zamknij_po_odpowiedzi):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5)
+        port = srv.getsockname()[1]
+        przyjecia = []
+        ceny = []
+        stop = threading.Event()
+        otwarte = []
+
+        def praca():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(klucz))
+            while not stop.is_set():
+                try:
+                    polaczenie, _adres = srv.accept()
+                except OSError:
+                    return
+                otwarte.append(polaczenie)
+                przyjecia.append(1)
+                tls = None
+                try:
+                    tls = ctx.wrap_socket(polaczenie, server_side=True)
+                    otwarte.append(tls)
+                    tls.settimeout(4)
+                    buf = b""
+                    while not stop.is_set():
+                        while b"\r\n\r\n" not in buf:
+                            blok = tls.recv(4096)
+                            if not blok:
+                                buf = b""
+                                break
+                            buf += blok
+                        if b"\r\n\r\n" not in buf:
+                            break
+                        buf = buf.split(b"\r\n\r\n", 1)[1]
+                        if opoznienie:
+                            time.sleep(opoznienie)
+                        cena = 100 + len(ceny) + 1
+                        ceny.append(cena)
+                        cialo = ('{"price":"%s"}' % cena).encode()
+                        tls.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + f"Content-Length: {len(cialo)}\r\n".encode()
+                            + b"Connection: keep-alive\r\n\r\n"
+                            + cialo
+                        )
+                        if zamknij_po_odpowiedzi:
+                            break
+                except OSError:
+                    pass
+                finally:
+                    for gniazdo in (tls, polaczenie):
+                        if gniazdo is None:
+                            continue
+                        try:
+                            gniazdo.close()
+                        except OSError:
+                            pass
+
+        watek = threading.Thread(target=praca, daemon=True)
+        watek.start()
+
+        def zamknij():
+            stop.set()
+            for gniazdo in otwarte:
+                try:
+                    gniazdo.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    gniazdo.close()
+                except OSError:
+                    pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            watek.join(timeout=1)
+
+        return port, przyjecia, ceny, zamknij
+
+    def _pobierz_binance_lokalnie(self, port, timeout):
+        return stanowisko._pobierz_zrodlo(
+            "Binance",
+            f"https://localhost:{port}/api/v3/ticker/price?symbol=SOLUSDT",
+            "parsuj_binance",
+            stanowisko.pobierz_z_naglowkami,
+            timeout,
+        )
+
+    def test_dwa_odczyty_binance_tym_samym_polaczeniem(self):
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.ZAPAS_OKNA_S, 1.0)
+        self.assertEqual(stanowisko.LIMIT_DNS, 8)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("ponownie użyte", html)
+        self.assertIn("połączenia nowe", html)
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        port, przyjecia, ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0, False)
+        try:
+            stanowisko._diagnostyka.clear()
+            pierwszy = self._pobierz_binance_lokalnie(port, 2.2)
+            drugi = self._pobierz_binance_lokalnie(port, 2.2)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(len(ceny), 2)
+            proby = list(stanowisko._diagnostyka)
+            self.assertEqual([item["polaczenie"] for item in proby], ["nowe", "ponowione"])
+            self.assertGreater(proby[0]["tls_s"], 0)
+            self.assertEqual(proby[1]["dns_s"], 0)
+            self.assertEqual(proby[1]["tcp_s"], 0)
+            self.assertEqual(proby[1]["tls_s"], 0)
+            self.assertEqual(proby[1]["etap"], "koniec")
+            binance = next(
+                item for item in stanowisko.widok_diagnostyki()["wedlug_zrodla"]
+                if item["zrodlo"] == "Binance"
+            )
+            self.assertEqual(binance["nowe"], 1)
+            self.assertEqual(binance["ponowione"], 1)
+            sloty = list(stanowisko._utrzymane.values())
+            self.assertEqual(len(sloty), 1)
+            self.assertIsNotNone(sloty[0].conn)
+
+            wywolano = []
+
+            def otwieracz(url, timeout=1):
+                wywolano.append(url)
+                return {"data": [{"last": "3"}]}
+
+            okx = stanowisko._pobierz_zrodlo(
+                "OKX", stanowisko._OKX, "parsuj_okx", otwieracz, 1
+            )
+            self.assertEqual(wywolano, [stanowisko._OKX])
+            self.assertAlmostEqual(okx["cena"], 3)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "")
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "OKX")
+        finally:
+            zamknij()
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+
+    def test_zamkniecie_polaczenia_binance_ma_jedno_ponowienie(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0, True)
+        try:
+            stanowisko._diagnostyka.clear()
+            pierwszy = self._pobierz_binance_lokalnie(port, 2.2)
+            drugi = self._pobierz_binance_lokalnie(port, 2.2)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertFalse(drugi["nieudane"])
+            self.assertEqual(len(przyjecia), 2)
+            self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "nowe")
+            self.assertTrue(stanowisko._diagnostyka[-1]["udane"])
+        finally:
+            zamknij()
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+
+    def test_budzik_poprzedniego_pobrania_nie_zrywa_nastepnego(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0, False)
+        try:
+            stanowisko._diagnostyka.clear()
+            t0 = time.monotonic()
+            pierwszy = self._pobierz_binance_lokalnie(port, 0.45)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            time.sleep(0.6)
+            self.assertGreater(time.monotonic() - t0, 0.45)
+            drugi = self._pobierz_binance_lokalnie(port, 1.5)
+            self.assertAlmostEqual(drugi["cena"], 102)
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(
+                [item["polaczenie"] for item in stanowisko._diagnostyka],
+                ["nowe", "ponowione"],
+            )
+            self.assertEqual(stanowisko._diagnostyka[-1]["budzet_s"], 1.5)
+            self.assertEqual(stanowisko._diagnostyka[0]["budzet_s"], 0.45)
+        finally:
+            zamknij()
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+
+    def test_spozniona_odpowiedz_binance_nie_odswieza_cache(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        cache = {klucz_cache: dict(wartosc) for klucz_cache, wartosc in stanowisko._cache.items()}
+        stara_pobrano = 33.0
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0.9, False)
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            stanowisko._cache["Binance"] = {
+                "zrodlo": "Binance",
+                "cena": 77.0,
+                "blad": "",
+                "nieudane": False,
+                "pobrano": stara_pobrano,
+                "host": "localhost",
+            }
+            t0 = time.monotonic()
+            wynik = self._pobierz_binance_lokalnie(port, 0.4)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(wynik["blad"].startswith("deadline:"))
+            self.assertIsNone(wynik["cena"])
+            self.assertGreater(elapsed, 0.25)
+            self.assertLess(elapsed, 0.85)
+            stanowisko._inflight.add("Binance")
+            stanowisko._po_pobraniu("Binance", _Gotowe(wynik))
+            self.assertEqual(stanowisko._cache["Binance"]["cena"], 77.0)
+            self.assertEqual(stanowisko._cache["Binance"]["pobrano"], stara_pobrano)
+            slot = stanowisko._utrzymane.get(("localhost", port))
+            self.assertIsNotNone(slot)
+            self.assertIsNone(slot.conn)
+            self.assertEqual(len(przyjecia), 1)
+        finally:
+            zamknij()
+            stanowisko._cache.clear()
+            stanowisko._cache.update(cache)
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
+
+    def test_rownolegle_odczyty_binance_zostaja_na_jednym_gniezdzie(self):
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = stanowisko._kontekst_tls
+        stanowisko._kontekst_tls = self._kontekst_testu(cert)
+        stanowisko._otwieracz_tls = None
+        stanowisko._zamknij_utrzymane()
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(cert, klucz, 0.2, False)
+        wyniki = []
+        bledy = []
+
+        def praca():
+            try:
+                wyniki.append(self._pobierz_binance_lokalnie(port, 2.2))
+            except Exception as exc:
+                bledy.append(exc)
+
+        pierwszy = threading.Thread(target=praca)
+        drugi = threading.Thread(target=praca)
+        try:
+            pierwszy.start()
+            drugi.start()
+            pierwszy.join(3)
+            drugi.join(3)
+            self.assertFalse(pierwszy.is_alive())
+            self.assertFalse(drugi.is_alive())
+            self.assertEqual(bledy, [])
+            self.assertEqual(sorted(item["cena"] for item in wyniki), [101, 102])
+            self.assertEqual(len(przyjecia), 1)
+            self.assertEqual(len(stanowisko._utrzymane), 1)
+        finally:
+            zamknij()
+            stanowisko._zamknij_utrzymane()
+            stanowisko._kontekst_tls = oryginal
+            stanowisko._otwieracz_tls = None
 
 
 if __name__ == "__main__":
