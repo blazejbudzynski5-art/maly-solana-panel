@@ -531,55 +531,39 @@ def _getaddrinfo_limit(host: str, port: int, family: int, timeout: float) -> lis
     return list(holder.get("adresy") or [])
 
 
-def _adresy_hosta(host: str, port: int, timeout: float | None = None) -> list:
-    """Najpierw IPv4, potem IPv6. Czas DNS wchodzi w budżet połączenia."""
-    koniec = time.monotonic() + _sekundy(timeout)
-    adresy = []
-    for family in (socket.AF_INET, socket.AF_INET6):
-        zostalo = koniec - time.monotonic()
-        if zostalo <= 0.05:
-            if not adresy:
-                _przerwij_etap("dns")
-                raise _KoniecCzasu(f"DNS {host}")
-            break
-        t_dns = time.monotonic()
-        try:
-            paczka = _getaddrinfo_limit(host, port, family, zostalo)
-        except TimeoutError:
-            _dolicz_etap("dns", t_dns)
-            _przerwij_etap("dns")
-            if not adresy:
-                raise
-            break
-        else:
-            _dolicz_etap("dns", t_dns)
-        adresy.extend(paczka)
-    return adresy
+def _adresy_hosta(
+    host: str,
+    port: int,
+    timeout: float | None = None,
+    family: int = socket.AF_INET,
+) -> list:
+    """Jedna rodzina adresów. IPv6 nie wchodzi do tego wywołania."""
+    zostalo = _sekundy(timeout)
+    if zostalo <= 0.05:
+        _przerwij_etap("dns")
+        raise _KoniecCzasu(f"DNS {host}")
+    t_dns = time.monotonic()
+    try:
+        paczka = _getaddrinfo_limit(host, port, family, zostalo)
+    except TimeoutError:
+        _dolicz_etap("dns", t_dns)
+        _przerwij_etap("dns")
+        raise
+    else:
+        _dolicz_etap("dns", t_dns)
+    return list(paczka)
 
 
 _adres_lock = threading.Lock()
 _ostatni_adres: dict[str, tuple] = {}
 
 
-def _gniazdo_tls(host: str, port: int, timeout: float | None):
-    """OKX ogłasza AAAA przed A, więc IPv4 idzie pierwsze. Jeden martwy adres
-    dostaje co najwyżej LIMIT_ADRESU_S, a po udanym połączeniu reszta budżetu
-    zostaje na TLS i odczyt. DNS wchodzi w ten sam budżet. Ostatni działający
-    adres jest próbkowany pierwszy. Certyfikat i nazwa hosta są nadal sprawdzane.
-    """
-    koniec = _koniec_pobrania(timeout)
-    try:
-        adresy = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()))
-    except TimeoutError as exc:
-        _przerwij_etap("dns")
-        raise URLError(exc) from exc
-    if not adresy:
-        _przerwij_etap("dns")
-        raise URLError(f"brak adresu dla {host}")
+def _sprobuj_polaczenia(host: str, adresy: list, koniec: float):
+    """TCP po kolei. Zwraca gniazdo albo ostatni błąd. Nie woła DNS."""
     with _adres_lock:
         wybrany = _ostatni_adres.get(host)
     if wybrany is not None:
-        adresy.sort(key=lambda item: 0 if item[4] == wybrany else 1)
+        adresy = sorted(adresy, key=lambda item: 0 if item[4] == wybrany else 1)
     ostatni: Exception | None = None
     for af, socktype, proto, _canon, sa in adresy:
         pozostalo = koniec - time.monotonic()
@@ -603,7 +587,45 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
         with _adres_lock:
             _ostatni_adres[host] = sa
         _koniec_gniazda[sock] = koniec
-        return sock
+        return sock, None
+    return None, ostatni
+
+
+def _gniazdo_tls(host: str, port: int, timeout: float | None):
+    """Po adresach IPv4 od razu TCP. IPv6 tylko gdy nie ma IPv4 albo IPv4
+    nie połączyło się i został budżet. Jeden deadline obejmuje DNS, TCP,
+    TLS i odczyt. Martwy adres dostaje co najwyżej LIMIT_ADRESU_S.
+    Certyfikat i nazwa hosta są nadal sprawdzane.
+    """
+    koniec = _koniec_pobrania(timeout)
+    try:
+        v4 = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()), socket.AF_INET)
+    except TimeoutError as exc:
+        raise URLError(exc) from exc
+    sock = None
+    ostatni: Exception | None = None
+    if v4:
+        sock, ostatni = _sprobuj_polaczenia(host, v4, koniec)
+        if sock is not None:
+            return sock
+    if time.monotonic() >= koniec - 0.05:
+        if ostatni is not None:
+            _przerwij_etap("tcp")
+            raise URLError(ostatni)
+        _przerwij_etap("dns")
+        raise URLError(_KoniecCzasu(f"DNS {host}"))
+    try:
+        v6 = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()), socket.AF_INET6)
+    except TimeoutError as exc:
+        raise URLError(exc) from exc
+    if v6:
+        sock, ostatni_v6 = _sprobuj_polaczenia(host, v6, koniec)
+        if sock is not None:
+            return sock
+        ostatni = ostatni_v6 or ostatni
+    if not v4 and not v6:
+        _przerwij_etap("dns")
+        raise URLError(f"brak adresu dla {host}")
     _przerwij_etap("tcp")
     raise URLError(ostatni or TimeoutError(host))
 
