@@ -184,7 +184,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko dochodzi osobnym taktem 1,5 s, jako cena SOL z pul DEX na Solanie, i wchodzi do mediany tylko jako kolejna cena. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -192,6 +192,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="scroll"><table>
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
+<p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
 <p class="muted" id="pomiar-przerwy"></p>
@@ -214,6 +215,17 @@ footer{margin:30px 0;color:#94a3b8}
 function cell(row,value){
  const td=document.createElement("td");
  td.textContent=value ?? "";
+ row.appendChild(td);
+}
+function cellZrodlo(row,item){
+ const td=document.createElement("td");
+ td.textContent=item.zrodlo ?? "";
+ if(item.zrodlo==="CoinGecko"){
+  const dopisek=document.createElement("span");
+  dopisek.className="muted";
+  dopisek.textContent=" · Data by Coingecko API";
+  td.appendChild(dopisek);
+ }
  row.appendChild(td);
 }
 function renderTable(id,rows,keys){
@@ -364,18 +376,19 @@ function renderCeny(radar){
   blad: radar.jupiter_blad,
   baza: true
  }].concat(radar.zrodla || []);
- if(!radar.jupiter && !(radar.zrodla || []).length){
+  if(!radar.jupiter && !(radar.zrodla || []).length){
   const tr = document.createElement("tr");
   const td = document.createElement("td");
   td.colSpan = 5;
   td.textContent = "Brak kwotowań";
   tr.appendChild(td);
   body.appendChild(tr);
+  renderLiniaCoinGecko(radar);
   return;
  }
  for(const item of rows){
   const tr = document.createElement("tr");
-  cell(tr, item.zrodlo);
+  cellZrodlo(tr, item);
   cell(tr, plNum(item.cena, 4));
   cell(tr, item.baza ? "baza" : plPct(item.luka));
   cell(tr, item.wiek_ms == null ? "brak" : item.wiek_ms + " ms");
@@ -402,6 +415,27 @@ function renderCeny(radar){
    ". Przy ostatnim wolnym slocie czekanie obejmuje x-ratelimit-reset plus " +
    (budzet.zapas_s ?? 1) + " s.";
  }
+ renderLiniaCoinGecko(radar);
+}
+function renderLiniaCoinGecko(radar){
+ const linia = document.getElementById("coingecko-linia");
+ if(!linia) return;
+ const meta = radar.coingecko || {};
+ const wiersz = (radar.zrodla || []).find(item => item.zrodlo === "CoinGecko") || {};
+ const stan = wiersz.blad
+  ? wiersz.blad
+  : wiersz.swieza
+    ? "świeże"
+    : (wiersz.cena == null ? "niedostępne" : "nieświeże");
+ const tryb = meta.tryb || "brak";
+ const ref = meta.odniesienie_usd == null ? "brak" : plNum(meta.odniesienie_usd, 4);
+ const zmiana = meta.zmiana_24h == null ? "brak" : plNum(meta.zmiana_24h, 2) + "%";
+ linia.textContent =
+  "CoinGecko, onchain SOL (pule DEX Solana), tryb " + tryb +
+  ", stan " + stan +
+  ". Odniesienie simple/price: " + ref +
+  ". Zmiana 24h: " + zmiana +
+  ". Data by Coingecko API";
 }
 function renderPomiar(pomiar){
  const linia = document.getElementById("pomiar-swiezosci");
@@ -564,6 +598,7 @@ async function refreshDesk(){
    " | porównanie " + (data.interwal_ms ?? 400) + " ms" +
    " | giełdy " + (data.pobranie_co_ms ?? "brak") + " ms" +
    " | Jupiter " + (data.jupiter_co_ms ?? "brak") + " ms" +
+   " | CoinGecko " + (data.coingecko_co_ms ?? "brak") + " ms" +
    " | takt " + (data.cykl_ms ?? "brak") + " ms" +
    " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
    " | wypłaty " + (limity.wyplaty || "ZAKAZANE");
@@ -643,7 +678,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
+def _laduj_plik_env(sciezka: Path) -> None:
+    """Uzupełnia brakujące zmienne z pliku .env. Nie wypisuje wartości."""
+    if not sciezka.is_file():
+        return
+    try:
+        tekst = sciezka.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for linia in tekst.splitlines():
+        linia = linia.strip()
+        if not linia or linia.startswith("#") or "=" not in linia:
+            continue
+        klucz, _, wartosc = linia.partition("=")
+        klucz = klucz.strip()
+        if not klucz or klucz in os.environ:
+            continue
+        wartosc = wartosc.strip()
+        if len(wartosc) >= 2 and wartosc[0] == wartosc[-1] and wartosc[0] in {'"', "'"}:
+            wartosc = wartosc[1:-1]
+        os.environ[klucz] = wartosc
+
+
 if __name__ == "__main__":
+    _laduj_plik_env(Path(__file__).resolve().parent / ".env")
     start()
     print(f"MALY SOLANA PANEL: http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

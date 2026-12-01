@@ -108,6 +108,19 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._zamknij_utrzymane()
         stanowisko._ostatnie_zadanie_kraken = None
         stanowisko._ostatnie_zadanie_jupiter = None
+        self._cg_env = {}
+        for nazwa in ("COINGECKO_API_KEY", "COINGECKO_DEMO"):
+            self._cg_env[nazwa] = os.environ.pop(nazwa, None)
+        stanowisko._cache.pop("CoinGecko", None)
+        stanowisko._cg_stan_logu["klucz"] = None
+
+    def tearDown(self):
+        for nazwa, wartosc in getattr(self, "_cg_env", {}).items():
+            if wartosc is None:
+                os.environ.pop(nazwa, None)
+            else:
+                os.environ[nazwa] = wartosc
+        stanowisko._cache.pop("CoinGecko", None)
 
     def test_limity_sa_twarde(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
@@ -3721,6 +3734,270 @@ class TestStanowisko(unittest.TestCase):
             stanowisko._cache.clear()
             stanowisko._cache.update(poprzedni)
             self._wylacz_tls_testu(oryginal, zamknij)
+
+    def _marker_cg(self) -> str:
+        # Znacznik testowy, nie klucz API.
+        return "marker-" + "test-cg"
+
+    def test_parser_coingecko_onchain_i_odniesienie(self):
+        onchain = {
+            "data": {
+                "id": "solana",
+                "type": "simple_token_price",
+                "attributes": {
+                    "token_prices": {SOL_MINT: "142.5"},
+                    "h24_price_change_percentage": {SOL_MINT: "1.25"},
+                    "last_trade_timestamp": {SOL_MINT: "1700000000"},
+                },
+            }
+        }
+        sparsowane = stanowisko.parsuj_coingecko_onchain(onchain)
+        self.assertAlmostEqual(sparsowane["cena"], 142.5)
+        self.assertAlmostEqual(sparsowane["zmiana_24h"], 1.25)
+        self.assertEqual(sparsowane["ostatni_handel"], 1700000000)
+        proste = stanowisko.parsuj_coingecko_simple(
+            {"solana": {"usd": 141.2, "last_updated_at": 1700000001}}
+        )
+        self.assertAlmostEqual(proste["cena"], 141.2)
+        self.assertEqual(proste["last_updated_at"], 1700000001)
+        with self.assertRaises(ValueError):
+            stanowisko.parsuj_coingecko_onchain({"data": {"attributes": {}}})
+        with self.assertRaises(ValueError):
+            stanowisko.parsuj_coingecko_simple({"bitcoin": {"usd": 1}})
+
+    def test_coingecko_nie_nadpisuje_cache_gdy_odpowiedz_jest_spozniona_albo_stara(self):
+        poprzednia = {
+            "zrodlo": "CoinGecko",
+            "cena": 80.0,
+            "pobrano": 10.0,
+            "ostatni_handel": 1_700_000_000,
+            "czas_utc": "2026-12-01T00:00:00+00:00",
+            "blad": "",
+            "nieudane": False,
+            "odniesienie_usd": 79.0,
+            "odniesienie_at": 1_700_000_000,
+        }
+        stanowisko._cache["CoinGecko"] = dict(poprzednia)
+        os.environ["COINGECKO_API_KEY"] = self._marker_cg()
+
+        def spi(url, timeout=1, naglowki=None):
+            time.sleep(float(timeout) + 0.05)
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "999"},
+                        "last_trade_timestamp": {SOL_MINT: "1700000999"},
+                    }
+                }
+            }
+
+        pozno = stanowisko.pobierz_coingecko_raz(otwieracz=spi, timeout=0.15)
+        self.assertEqual(pozno["cena"], 80.0)
+        self.assertEqual(pozno["pobrano"], 10.0)
+        self.assertEqual(pozno["ostatni_handel"], 1_700_000_000)
+
+        def starsza(url, timeout=1, naglowki=None):
+            if "simple/price" in url:
+                return {"solana": {"usd": 1, "last_updated_at": 1}}
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "50"},
+                        "last_trade_timestamp": {SOL_MINT: "1600000000"},
+                    }
+                }
+            }
+
+        stara = stanowisko.pobierz_coingecko_raz(otwieracz=starsza, timeout=1.0)
+        self.assertEqual(stara["cena"], 80.0)
+        self.assertEqual(stara["pobrano"], 10.0)
+        self.assertEqual(stara["ostatni_handel"], 1_700_000_000)
+        self.assertEqual(stara["odniesienie_usd"], 79.0)
+
+        def awaria(url, timeout=1, naglowki=None):
+            raise URLError("awaria sieci")
+
+        blad = stanowisko.pobierz_coingecko_raz(otwieracz=awaria, timeout=0.5)
+        self.assertEqual(blad["cena"], 80.0)
+        self.assertEqual(blad["pobrano"], 10.0)
+        self.assertIn("awaria sieci", blad["blad"])
+        self.assertTrue(blad["nieudane"])
+
+        wyprzedzone = stanowisko.scal_coingecko(
+            poprzednia,
+            {
+                "cena": 90.0,
+                "pobrano": 30.0,
+                "ostatni_handel": 1_700_000_000,
+                "start": 5.0,
+                "blad": "",
+                "nieudane": False,
+            },
+        )
+        self.assertEqual(wyprzedzone["cena"], 80.0)
+        self.assertEqual(wyprzedzone["pobrano"], 10.0)
+        nowsza_cena = stanowisko.scal_coingecko(
+            {
+                **poprzednia,
+                "odniesienie_usd": 79.0,
+                "odniesienie_at": 1_700_000_050,
+            },
+            {
+                "cena": 88.0,
+                "pobrano": 40.0,
+                "ostatni_handel": 1_700_000_100,
+                "blad": "",
+                "nieudane": False,
+                "odniesienie_odswiezone": True,
+                "odniesienie_usd": 10.0,
+                "odniesienie_at": 1_700_000_000,
+                "tryb": "analyst",
+            },
+        )
+        self.assertAlmostEqual(nowsza_cena["cena"], 88.0)
+        self.assertEqual(nowsza_cena["pobrano"], 40.0)
+        self.assertEqual(nowsza_cena["odniesienie_usd"], 79.0)
+        self.assertEqual(nowsza_cena["odniesienie_at"], 1_700_000_050)
+
+    def test_coingecko_bez_klucza_jest_niedostepne(self):
+        os.environ.pop("COINGECKO_API_KEY", None)
+        os.environ["COINGECKO_DEMO"] = "1"
+        wywolania = []
+
+        def otwieracz(url, timeout=1, naglowki=None):
+            wywolania.append(url)
+            raise AssertionError(url)
+
+        wynik = stanowisko.pobierz_coingecko_raz(otwieracz=otwieracz, timeout=0.2)
+        self.assertEqual(wywolania, [])
+        self.assertFalse(wynik["dostepne"])
+        self.assertEqual(wynik["tryb"], "demo")
+        self.assertEqual(wynik["blad"], "niedostępne")
+        self.assertIsNone(wynik["cena"])
+        self.assertIsNone(wynik["pobrano"])
+        radar = stanowisko.ocen_radar({}, teraz=time.monotonic())
+        self.assertFalse(radar["swieze"])
+        wiersz = next(item for item in radar["zrodla"] if item["zrodlo"] == "CoinGecko")
+        self.assertEqual(wiersz["blad"], "niedostępne")
+        self.assertNotIn("CoinGecko", radar["powod_wstrzymania"])
+
+    def test_klucz_coingecko_nie_wchodzi_do_url_ani_logu(self):
+        marker = self._marker_cg()
+        os.environ["COINGECKO_API_KEY"] = marker
+        os.environ.pop("COINGECKO_DEMO", None)
+        url_pro = stanowisko.url_coingecko_onchain()
+        url_ref = stanowisko.url_coingecko_simple()
+        self.assertTrue(url_pro.startswith(
+            "https://pro-api.coingecko.com/api/v3/onchain/simple/networks/solana/token_price/"
+            + SOL_MINT
+        ))
+        self.assertIn("include_24hr_price_change=true", url_pro)
+        self.assertIn("include_last_updated_at=true", url_ref)
+        self.assertNotIn(marker, url_pro)
+        self.assertNotIn(marker, url_ref)
+        self.assertNotIn("x_cg_", url_pro)
+        self.assertNotIn("api_key", url_pro.lower())
+        zadanie = stanowisko._zadanie(url_pro, None, {stanowisko.COINGECKO_NAGLOWEK_PRO: marker})
+        self.assertNotIn(marker, zadanie.full_url)
+        self.assertNotIn(marker, str(zadanie.headers))
+        self.assertIn(marker, zadanie.unredirected_hdrs.values())
+        widziane = []
+
+        def otwieracz(url, timeout=1, naglowki=None):
+            widziane.append((url, dict(naglowki or {})))
+            raise URLError(marker + " " + url)
+
+        with self.assertLogs("maly.coingecko", level="INFO") as dziennik:
+            wynik = stanowisko.pobierz_coingecko_raz(otwieracz=otwieracz, timeout=0.4)
+        self.assertTrue(widziane)
+        self.assertTrue(widziane[0][0].startswith("https://pro-api.coingecko.com/"))
+        self.assertNotIn(marker, widziane[0][0])
+        self.assertEqual(widziane[0][1].get(stanowisko.COINGECKO_NAGLOWEK_PRO), marker)
+        self.assertNotIn(stanowisko.COINGECKO_NAGLOWEK_DEMO, widziane[0][1])
+        zlozone = "\n".join(dziennik.output)
+        self.assertNotIn(marker, zlozone)
+        self.assertNotIn(marker, wynik["blad"])
+        self.assertNotIn(marker, json.dumps(stanowisko._cache["CoinGecko"]))
+        stanowisko._cykl_cen()
+        self.assertNotIn(marker, json.dumps(stanowisko.snapshot()))
+
+        os.environ["COINGECKO_DEMO"] = "1"
+        widziane.clear()
+
+        def demo(url, timeout=1, naglowki=None):
+            widziane.append((url, dict(naglowki or {})))
+            if "simple/price" in url:
+                return {"solana": {"usd": 101.5, "last_updated_at": 1_700_000_100}}
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "101.25"},
+                        "h24_price_change_percentage": {SOL_MINT: "0.4"},
+                        "last_trade_timestamp": {SOL_MINT: "1700000100"},
+                    }
+                }
+            }
+
+        demo_wynik = stanowisko.pobierz_coingecko_raz(otwieracz=demo, timeout=1.0)
+        self.assertAlmostEqual(demo_wynik["cena"], 101.25)
+        self.assertTrue(widziane[0][0].startswith("https://api.coingecko.com/api/v3/"))
+        self.assertNotIn(marker, widziane[0][0])
+        self.assertEqual(widziane[0][1].get(stanowisko.COINGECKO_NAGLOWEK_DEMO), marker)
+        self.assertNotIn(stanowisko.COINGECKO_NAGLOWEK_PRO, widziane[0][1])
+        self.assertNotIn(marker, json.dumps(demo_wynik))
+
+    def test_coingecko_w_medianie_i_poza_petla_400ms(self):
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertGreaterEqual(stanowisko.INTERWAL_COINGECKO_S, 1.0)
+        self.assertLessEqual(stanowisko.INTERWAL_COINGECKO_S, 2.0)
+        self.assertEqual(stanowisko.TIMEOUT_COINGECKO_S, stanowisko.timeout_pobrania("CoinGecko"))
+        self.assertNotIn("CoinGecko", [item[0] for item in stanowisko.SPECYFIKACJE])
+        self.assertNotIn("CoinGecko", stanowisko.zrodla_do_pobrania(0.0, {}, set()))
+        przed_pobrania = stanowisko._liczniki["pobrania"]
+        przed_cg = stanowisko._liczniki["coingecko_zapytania"]
+        stanowisko._cykl_cen()
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed_pobrania)
+        self.assertEqual(stanowisko._liczniki["coingecko_zapytania"], przed_cg)
+        ceny = {
+            "Jupiter": _swieze(100.0, "lite-api.jup.ag"),
+            "Binance": _swieze(101.0, "binance"),
+            "OKX": _swieze(102.0, "okx"),
+            "Kraken": _swieze(103.0, "kraken"),
+            "CoinGecko": _swieze(110.0, "pro-api.coingecko.com"),
+        }
+        radar = stanowisko.ocen_radar(ceny, teraz=time.monotonic())
+        self.assertTrue(radar["swieze"])
+        self.assertAlmostEqual(radar["mediana_cex"], 102.5)
+        self.assertAlmostEqual(radar["luka"], (100.0 - radar["mediana_cex"]) / radar["mediana_cex"])
+        coingecko = next(item for item in radar["zrodla"] if item["zrodlo"] == "CoinGecko")
+        self.assertEqual(coingecko["atrybucja"], "Data by Coingecko API")
+        self.assertAlmostEqual(coingecko["luka"], (100.0 - 110.0) / 110.0)
+        for item in radar["zrodla"]:
+            if item["zrodlo"] != "CoinGecko":
+                self.assertNotIn("atrybucja", item)
+        self.assertEqual(radar["coingecko"]["atrybucja"], "Data by Coingecko API")
+        bez = _radar(100.0, (101.0, 102.0, 103.0))
+        self.assertAlmostEqual(bez["mediana_cex"], 102.0)
+
+    def test_atrybucja_coingecko_w_html_a_dry_run_zostaje(self):
+        app_tekst = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+        kod = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertIn("Data by Coingecko API", app_tekst)
+        self.assertIn('item.zrodlo==="CoinGecko"', app_tekst)
+        self.assertNotIn("<th>Data by Coingecko API</th>", app_tekst)
+        self.assertIn("DRY_RUN", app_tekst)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        self.assertIn('WYSLANO_ON_CHAIN = "nie"', kod)
+        self.assertNotIn("send_transaction", kod + app_tekst)
+        self.assertNotIn("sign_transaction", kod + app_tekst)
+        self.assertNotIn("Keypair", kod + app_tekst)
+        self.assertNotIn(self._marker_cg(), kod + app_tekst)
 
 
 if __name__ == "__main__":
