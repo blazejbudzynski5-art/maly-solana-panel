@@ -12,6 +12,7 @@ Panel nie podpisuje i nie wysyła transakcji on-chain.
 from __future__ import annotations
 
 import csv
+from collections import deque
 import fcntl
 import http.client
 import io
@@ -51,6 +52,8 @@ LIMIT_ADRESU_S = 0.8
 # getaddrinfo nie da się przerwać. Wiszące odpytanie zajmuje miejsce
 # i nie wolno po timeoutcie odpalać kolejnego wątku bez końca.
 LIMIT_DNS = 8
+# Ostatnie próby pobrania cen. Pomiar czyta te same zapytania, bez dodatkowego HTTP.
+LIMIT_DIAGNOSTYKI = 500
 # Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań. x-ratelimit-reset
 # jest w pełnych sekundach i przy remaining 1 bywa późniejszy niż następne
 # zapytanie co 2 s, więc start wpada w pełne okno. Zapas 1 s jest tylko na tej
@@ -351,6 +354,91 @@ def _czysc_deadline(poprzedni) -> None:
         _watek_deadline.koniec = poprzedni
 
 
+class _ProbaPobrania:
+    """Czasy etapów jednego istniejącego zapytania. Bez dodatkowego HTTP."""
+
+    def __init__(self, nazwa: str, budzet: float, start: float, koniec: float):
+        self.nazwa = nazwa
+        self.budzet = budzet
+        self.start = start
+        self.koniec = koniec
+        self.dns = 0.0
+        self.tcp = 0.0
+        self.tls = 0.0
+        self.naglowki = 0.0
+        self.body = 0.0
+        self.przerwany = ""
+        self.wczesniejsze: list[dict] = []
+
+
+def _proba_biezaca() -> _ProbaPobrania | None:
+    return getattr(_watek_deadline, "proba", None)
+
+
+def _dolicz_etap(pole: str, start: float) -> None:
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    setattr(proba, pole, getattr(proba, pole) + max(0.0, time.monotonic() - start))
+
+
+def _przerwij_etap(pole: str) -> None:
+    proba = _proba_biezaca()
+    if proba is None or proba.przerwany:
+        return
+    proba.przerwany = pole
+
+
+def _resetuj_etap_url(poprzedni_blad: str = "") -> None:
+    """Zapasowy URL zaczyna etap od nowa. Wcześniejszy błąd zostaje obok."""
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    if proba.przerwany or poprzedni_blad:
+        proba.wczesniejsze.append({
+            "etap": proba.przerwany or etap_przerwania(poprzedni_blad),
+            "blad": poprzedni_blad,
+        })
+        if len(proba.wczesniejsze) > 8:
+            del proba.wczesniejsze[:-8]
+    proba.przerwany = ""
+
+
+def _czas_polaczenia(proba: _ProbaPobrania | None) -> float:
+    if proba is None:
+        return 0.0
+    return proba.dns + proba.tcp + proba.tls
+
+
+def _dolicz_naglowki_poza_polaczeniem(start: float, polaczenie_przed: float) -> None:
+    """Czas request() obejmuje DNS, TCP i TLS. Do nagłówków idzie tylko reszta."""
+    proba = _proba_biezaca()
+    if proba is None or proba.przerwany:
+        return
+    polaczenie = max(0.0, _czas_polaczenia(proba) - polaczenie_przed)
+    proba.naglowki += max(0.0, time.monotonic() - start - polaczenie)
+
+
+def etap_przerwania(blad: str, zmierzony: str = "") -> str:
+    """Etap, na którym próba stanęła. Zmierzony etap wygrywa z samą etykietą błędu."""
+    if zmierzony in ("dns", "tcp", "tls", "naglowki", "body", "deadline"):
+        return zmierzony
+    tekst = str(blad or "").strip()
+    if tekst.startswith("deadline") and "DNS" in tekst:
+        return "dns"
+    if tekst.startswith("deadline"):
+        return "deadline"
+    if tekst.startswith("rozłączenie"):
+        return "rozłączenie"
+    if tekst.startswith("HTTP"):
+        return "http"
+    if tekst.startswith("TimeoutError"):
+        return "timeout"
+    if tekst:
+        return "pobranie"
+    return ""
+
+
 def _koniec_pobrania(timeout: float | None, domyslny: float = 10.0) -> float:
     """Jeden zegar na DNS, TCP, TLS, nagłówki i całe body."""
     z_timeoutu = time.monotonic() + _sekundy(timeout, domyslny)
@@ -451,14 +539,20 @@ def _adresy_hosta(host: str, port: int, timeout: float | None = None) -> list:
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
             if not adresy:
+                _przerwij_etap("dns")
                 raise _KoniecCzasu(f"DNS {host}")
             break
+        t_dns = time.monotonic()
         try:
             paczka = _getaddrinfo_limit(host, port, family, zostalo)
         except TimeoutError:
+            _dolicz_etap("dns", t_dns)
+            _przerwij_etap("dns")
             if not adresy:
                 raise
             break
+        else:
+            _dolicz_etap("dns", t_dns)
         adresy.extend(paczka)
     return adresy
 
@@ -477,8 +571,10 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     try:
         adresy = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()))
     except TimeoutError as exc:
+        _przerwij_etap("dns")
         raise URLError(exc) from exc
     if not adresy:
+        _przerwij_etap("dns")
         raise URLError(f"brak adresu dla {host}")
     with _adres_lock:
         wybrany = _ostatni_adres.get(host)
@@ -489,20 +585,26 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
         pozostalo = koniec - time.monotonic()
         if pozostalo <= 0.05:
             ostatni = _KoniecCzasu(f"koniec czasu na {host}")
+            _przerwij_etap("deadline")
             break
         sock = socket.socket(af, socktype, proto)
+        t_tcp = time.monotonic()
         try:
             sock.settimeout(min(LIMIT_ADRESU_S, pozostalo))
             sock.connect(sa)
-            zostalo = koniec - time.monotonic()
-            sock.settimeout(zostalo if zostalo > 0.05 else 0.05)
-            with _adres_lock:
-                _ostatni_adres[host] = sa
-            _koniec_gniazda[sock] = koniec
-            return sock
         except OSError as exc:
+            _dolicz_etap("tcp", t_tcp)
             ostatni = exc
             sock.close()
+            continue
+        _dolicz_etap("tcp", t_tcp)
+        zostalo = koniec - time.monotonic()
+        sock.settimeout(zostalo if zostalo > 0.05 else 0.05)
+        with _adres_lock:
+            _ostatni_adres[host] = sa
+        _koniec_gniazda[sock] = koniec
+        return sock
+    _przerwij_etap("tcp")
     raise URLError(ostatni or TimeoutError(host))
 
 
@@ -514,15 +616,20 @@ class _PolaczenieTLS(http.client.HTTPSConnection):
             koniec = _koniec_pobrania(self.timeout)
         fd = surow.fileno()
         budzik = _Budzik(fd, koniec)
+        t_tls = time.monotonic()
         try:
             kontekst = self._context or _kontekst_tls()
             self.sock = kontekst.wrap_socket(surow, server_hostname=self.host)
         except BaseException as exc:
+            _dolicz_etap("tls", t_tls)
+            if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _przerwij_etap("tls")
             nasze = budzik.odpalony or isinstance(exc, TimeoutError)
             budzik.anuluj()
             if nasze and not isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise _KoniecCzasu("koniec czasu pobrania") from exc
             raise
+        _dolicz_etap("tls", t_tls)
         self._maly_budzik = budzik
         self._maly_koniec = koniec
         _budzik_gniazda[self.sock] = budzik
@@ -552,16 +659,29 @@ class _PolaczenieTLS(http.client.HTTPSConnection):
         raise
 
     def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
+        proba = _proba_biezaca()
+        przed = _czas_polaczenia(proba)
+        t0 = time.monotonic()
         try:
             super().request(method, url, body, headers, encode_chunked=encode_chunked)
         except BaseException as exc:
+            _dolicz_naglowki_poza_polaczeniem(t0, przed)
+            if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _przerwij_etap("naglowki")
             self._przeksztalc_przerwanie(exc, naglowki=False)
 
     def getresponse(self):
+        t0 = time.monotonic()
         try:
-            return super().getresponse()
+            odpowiedz = super().getresponse()
         except BaseException as exc:
+            _dolicz_etap("naglowki", t0)
+            if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _przerwij_etap("naglowki")
             self._przeksztalc_przerwanie(exc, naglowki=True)
+        else:
+            _dolicz_etap("naglowki", t0)
+            return odpowiedz
 
 
 class _ObslugaTLS(HTTPSHandler):
@@ -618,6 +738,18 @@ def _czytaj_tresc(response, koniec: float | None, limit: int = 2_000_000) -> byt
     """Całe body. Kolejne fragmenty nie przedłużają deadline jak timeout gniazda."""
     if koniec is None:
         return response.read(limit)
+    t_body = time.monotonic()
+    try:
+        return _czytaj_tresc_do_deadline(response, koniec, limit)
+    except BaseException as exc:
+        if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            _przerwij_etap("body")
+        raise
+    finally:
+        _dolicz_etap("body", t_body)
+
+
+def _czytaj_tresc_do_deadline(response, koniec: float, limit: int) -> bytes:
     czesci = []
     razem = 0
     while razem < limit:
@@ -720,24 +852,29 @@ def _tekst_rozlaczenia(tekst: str) -> bool:
     )
 
 
+def _rdzen_bledu(error):
+    """Jedna warstwa URLError nie wystarcza: urllib owija URLError jeszcze raz."""
+    powod = error
+    while isinstance(powod, URLError) and isinstance(getattr(powod, "reason", None), BaseException):
+        powod = powod.reason
+    return powod
+
+
 def _blad_pobrania(error: Exception) -> str:
     if _czy_nasz_deadline(error):
-        powod = error.reason if isinstance(error, URLError) else error
+        powod = _rdzen_bledu(error)
         tekst = str(powod or error)
         if not tekst.startswith("koniec czasu") and not tekst.startswith("DNS "):
             tekst = "koniec czasu pobrania"
         return f"deadline: {tekst}"
     if _czy_rozlaczenie(error):
-        if isinstance(error, URLError):
-            powod = error.reason
-            tekst = str(powod) if powod else str(error)
-        else:
-            tekst = str(error)
+        powod = _rdzen_bledu(error)
+        tekst = str(powod) if powod else str(error)
         return f"rozłączenie: URLError: {tekst}"
     if isinstance(error, HTTPError):
         return f"HTTP {error.code}"
     if isinstance(error, URLError):
-        powod = error.reason
+        powod = _rdzen_bledu(error)
         tekst = str(powod) if powod else str(error)
         return f"URLError: {tekst}"
     if isinstance(error, TimeoutError):
@@ -914,23 +1051,33 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
     retry_after = None
     reset_za = None
     pozostalo = None
-    koniec = time.monotonic() + _sekundy(timeout, domyslny=0.0)
+    budzet = _sekundy(timeout, domyslny=0.0)
+    start = time.monotonic()
+    koniec = start + budzet
+    _watek_deadline.proba = _ProbaPobrania(nazwa, budzet, start, koniec)
     poprzedni_deadline = _ustaw_deadline(koniec)
+    wynik = None
     try:
-        return _pobierz_zrodlo_do_deadline(
+        wynik = _pobierz_zrodlo_do_deadline(
             nazwa, parser, urls, otwieracz, koniec, blad, retry_after, reset_za, pozostalo
         )
+        return wynik
     finally:
         _czysc_deadline(poprzedni_deadline)
+        _zapisz_probe(wynik)
+        _watek_deadline.proba = None
 
 
 def _pobierz_zrodlo_do_deadline(
     nazwa, parser, urls, otwieracz, koniec, blad, retry_after, reset_za, pozostalo
 ):
+    poprzedni_blad = ""
     for url in urls:
+        _resetuj_etap_url(poprzedni_blad)
         zostalo = koniec - time.monotonic()
         if zostalo <= 0.05:
             blad = "deadline: koniec czasu pobrania"
+            _przerwij_etap("deadline")
             break
         try:
             surowe = otwieracz(url, timeout=zostalo)
@@ -944,6 +1091,7 @@ def _pobierz_zrodlo_do_deadline(
             teraz = time.monotonic()
             if teraz > koniec:
                 blad = "deadline: koniec czasu pobrania"
+                _przerwij_etap("deadline")
                 break
             _udane_url[nazwa] = url
             return {
@@ -964,12 +1112,14 @@ def _pobierz_zrodlo_do_deadline(
             retry_after = retry_after_z_naglowka(naglowki) if error.code == 429 else None
             reset_za = reset_za_z_naglowka(naglowki)
             pozostalo = pozostalo_z_naglowka(naglowki)
+            poprzedni_blad = blad
             continue
         except Exception as error:
             blad = _blad_pobrania(error)
             retry_after = None
             reset_za = None
             pozostalo = None
+            poprzedni_blad = blad
             continue
     return {
         "zrodlo": nazwa,
@@ -1104,6 +1254,11 @@ def nowy_pomiar_swiezosci() -> dict:
         "otwarta_przyczyna": "",
         "zrodla": {},
         "przyczyny": {},
+        "jupiter_diag": {
+            "nieswiezosc_reset": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "nakladanie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+        },
     }
 
 
@@ -1197,6 +1352,33 @@ def _dopisz_zrodla(pomiar: dict, radar: dict, teraz: float) -> None:
             _otworz_przyczyne(pomiar, klucz, teraz)
 
 
+def _aktualizuj_odcinek(rekord: dict, aktywny: bool, teraz: float) -> None:
+    if aktywny:
+        if rekord.get("otwarta_od") is None:
+            rekord["otwarta_od"] = teraz
+        return
+    if rekord.get("otwarta_od") is not None:
+        _domknij_odcinek(rekord, teraz)
+
+
+def _dopisz_jupiter_diag(pomiar: dict, radar: dict, teraz: float) -> None:
+    """Czas Jupitera z pętli 400 ms. Nie wysyła zapytań."""
+    diag = pomiar.setdefault("jupiter_diag", {
+        "nieswiezosc_reset": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+        "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+        "nakladanie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+    })
+    swieza = bool(radar.get("jupiter_swieza"))
+    blad = str(radar.get("jupiter_blad") or "").strip()
+    reset_do = _jupiter_reset_do
+    czeka_reset = reset_do is not None and teraz < float(reset_do)
+    nieswiezy_reset = (not swieza) and czeka_reset
+    blad_aktywny = bool(blad)
+    _aktualizuj_odcinek(diag["nieswiezosc_reset"], nieswiezy_reset, teraz)
+    _aktualizuj_odcinek(diag["blad_pobrania"], blad_aktywny, teraz)
+    _aktualizuj_odcinek(diag["nakladanie"], nieswiezy_reset and blad_aktywny, teraz)
+
+
 def _najdluzsza_przerwa(pomiar: dict, czas: float, przyczyna: str) -> None:
     if czas > pomiar["najdluzsza_s"] or not pomiar["najdluzsza_przyczyna"]:
         pomiar["najdluzsza_s"] = czas
@@ -1217,6 +1399,7 @@ def dopisz_pomiar_swiezosci(pomiar: dict, radar: dict, teraz: float, czas_utc: s
         pomiar["byl_komplet"] = True
         pomiar["koniec_startu"] = teraz
     _dopisz_zrodla(pomiar, radar, teraz)
+    _dopisz_jupiter_diag(pomiar, radar, teraz)
     if swieze:
         pomiar["oceny_swieze"] += 1
         luka = radar.get("luka")
@@ -1305,10 +1488,86 @@ def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
         "oceny_sygnal": int(pomiar.get("oceny_sygnal") or 0),
         "wedlug_zrodla": wedlug_zrodla,
         "wedlug_przyczyny": wedlug_przyczyny,
+        "jupiter": _widok_jupiter_diag(pomiar, teraz),
+    }
+
+
+def _widok_jupiter_diag(pomiar: dict, teraz: float | None) -> dict:
+    diag = pomiar.get("jupiter_diag") or {}
+
+    def czas(klucz: str) -> float:
+        return round(_czas_rekordu(diag.get(klucz) or {}, teraz), 3)
+
+    return {
+        "nieswiezosc_reset_s": czas("nieswiezosc_reset"),
+        "blad_pobrania_s": czas("blad_pobrania"),
+        "nakladanie_s": czas("nakladanie"),
     }
 
 
 _pomiar = nowy_pomiar_swiezosci()
+_diagnostyka: deque = deque(maxlen=LIMIT_DIAGNOSTYKI)
+
+
+def _zapisz_probe(wynik: dict | None) -> None:
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    teraz = time.monotonic()
+    blad = "" if wynik is None else str(wynik.get("blad") or "")
+    udane = bool(wynik) and wynik.get("cena") is not None and not blad and not wynik.get("nieudane")
+    rekord = {
+        "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "zrodlo": proba.nazwa,
+        "udane": udane,
+        "blad": blad,
+        "etap": "koniec" if udane else etap_przerwania(blad, proba.przerwany),
+        "dns_s": round(proba.dns, 6),
+        "tcp_s": round(proba.tcp, 6),
+        "tls_s": round(proba.tls, 6),
+        "naglowki_s": round(proba.naglowki, 6),
+        "body_s": round(proba.body, 6),
+        "uzyto_s": round(max(0.0, teraz - proba.start), 6),
+        "zostalo_s": round(max(0.0, proba.koniec - teraz), 6),
+        "budzet_s": round(proba.budzet, 6),
+        "wczesniejsze": [dict(item) for item in proba.wczesniejsze],
+    }
+    with _lock:
+        _diagnostyka.append(rekord)
+
+
+def _srednia_etapu(wiersze: list[dict], pole: str) -> float:
+    if not wiersze:
+        return 0.0
+    return round(sum(float(item.get(pole) or 0.0) for item in wiersze) / len(wiersze), 4)
+
+
+def widok_diagnostyki() -> dict:
+    """Podgląd bufora. Nie odpytuje giełd."""
+    with _lock:
+        proby = list(_diagnostyka)
+    grupy: dict[str, list[dict]] = {}
+    for proba in proby:
+        grupy.setdefault(str(proba.get("zrodlo") or ""), []).append(proba)
+    wedlug = []
+    for nazwa in ("Jupiter", "Binance", "OKX", "Kraken"):
+        wiersze = grupy.get(nazwa) or []
+        wedlug.append({
+            "zrodlo": nazwa,
+            "proby": len(wiersze),
+            "dns_s": _srednia_etapu(wiersze, "dns_s"),
+            "tcp_s": _srednia_etapu(wiersze, "tcp_s"),
+            "tls_s": _srednia_etapu(wiersze, "tls_s"),
+            "naglowki_s": _srednia_etapu(wiersze, "naglowki_s"),
+            "body_s": _srednia_etapu(wiersze, "body_s"),
+        })
+    return {
+        "limit": LIMIT_DIAGNOSTYKI,
+        "proby": len(proby),
+        "wedlug_zrodla": wedlug,
+        "ostatnie_bledy": [item for item in proby if not item.get("udane")][-5:],
+        "ostatnie": proby[-8:],
+    }
 
 
 def luka_pul(pary: list[dict]) -> float | None:
@@ -2712,6 +2971,7 @@ def snapshot() -> dict:
         ostatnia_ocena = _state.get("ostatnia_ocena")
         blad_oceny = _state.get("blad_oceny") or ""
         pomiar = widok_pomiaru_swiezosci(_pomiar, time.monotonic())
+        diagnostyka = widok_diagnostyki()
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
@@ -2738,6 +2998,7 @@ def snapshot() -> dict:
         "ostatnia_ocena": ostatnia_ocena,
         "blad_oceny": blad_oceny,
         "pomiar_swiezosci": pomiar,
+        "diagnostyka_pobrania": diagnostyka,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

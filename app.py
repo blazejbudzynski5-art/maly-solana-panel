@@ -195,6 +195,7 @@ footer{margin:30px 0;color:#94a3b8}
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
 <p class="muted" id="pomiar-przerwy"></p>
+<p class="muted" id="diagnostyka-pobrania">Diagnostyka pobierania: ładowanie.</p>
 <h2>Ocena monet</h2>
 <p class="muted" id="ocena-czas">Pięć wymiarów. Przepływ to nierównowaga kupna i sprzedaży na DEX oraz zmiana sald największych kont między odczytami.</p>
 <div class="scroll"><table>
@@ -423,7 +424,11 @@ function renderPomiar(pomiar){
   "Najdłuższa: " + najdluzsza + ". " +
   "Brak danych na starcie: " + (pomiar.oceny_start ?? 0) + " ocen, " +
   plNum(pomiar.czas_startu_s, 1) + " s. " +
-  "Brak sygnału strategii przy świeżych cenach: " + (pomiar.oceny_bez_sygnalu ?? 0) + " ocen.";
+  "Brak sygnału strategii przy świeżych cenach: " + (pomiar.oceny_bez_sygnalu ?? 0) + " ocen. " +
+  "Jupiter: nieświeżość podczas oczekiwania na reset " +
+  plNum((pomiar.jupiter || {}).nieswiezosc_reset_s, 1) + " s. Błąd pobrania " +
+  plNum((pomiar.jupiter || {}).blad_pobrania_s, 1) + " s. Nakładanie " +
+  plNum((pomiar.jupiter || {}).nakladanie_s, 1) + " s.";
  const przerwy = document.getElementById("pomiar-przerwy");
  if(przerwy){
   przerwy.textContent =
@@ -431,6 +436,32 @@ function renderPomiar(pomiar){
    ". Według przyczyny: " + opisPrzerw(pomiar.wedlug_przyczyny, "przyczyna") +
    ". Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie.";
  }
+}
+function renderDiagnostyka(diag){
+ const linia = document.getElementById("diagnostyka-pobrania");
+ if(!linia) return;
+ if(!diag){
+  linia.textContent = "Diagnostyka pobierania: brak prób.";
+  return;
+ }
+ const zrodla = (diag.wedlug_zrodla || []).filter(item => (item.proby || 0) > 0).map(item =>
+  item.zrodlo + ": DNS " + plNum(item.dns_s, 4) + " s, TCP " + plNum(item.tcp_s, 4) +
+  " s, TLS " + plNum(item.tls_s, 4) + " s, nagłówki " + plNum(item.naglowki_s, 4) +
+  " s, body " + plNum(item.body_s, 4) + " s (" + item.proby + " prób)"
+ );
+ const bledy = (diag.ostatnie_bledy || []).map(item => {
+  const wczesniej = (item.wczesniejsze || []).map(poprzedni =>
+   (poprzedni.etap || "brak") + (poprzedni.blad ? ": " + poprzedni.blad : "")
+  );
+  return item.zrodlo + ", etap " + (item.etap || "brak") +
+   ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
+   (item.blad ? " — " + item.blad : "") +
+   (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");
+ });
+ linia.textContent =
+  "Diagnostyka pobierania, " + (diag.proby ?? 0) + " z " + (diag.limit ?? 500) +
+  " ostatnich prób. " + (zrodla.length ? zrodla.join("; ") : "brak pomiaru etapów") +
+  ". Ostatnie błędy: " + (bledy.length ? bledy.join("; ") : "brak") + ".";
 }
 function opisPrzerw(rows, pole){
  const istotne = (rows || []).filter(item => (item.przerwy || 0) > 0 || (item.czas_s || 0) > 0);
@@ -514,6 +545,7 @@ async function refreshDesk(){
   renderAgenci(data.agenci);
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
+  renderDiagnostyka(data.diagnostyka_pobrania);
   renderMonety(data.monety);
   renderDziennik(data.dziennik);
   const limity = data.limity || {};
