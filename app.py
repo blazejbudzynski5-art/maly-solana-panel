@@ -444,16 +444,24 @@ function renderDiagnostyka(diag){
   linia.textContent = "Diagnostyka pobierania: brak prób.";
   return;
  }
- const zrodla = (diag.wedlug_zrodla || []).filter(item => (item.proby || 0) > 0).map(item =>
-  item.zrodlo + ": DNS " + plNum(item.dns_s, 4) + " s, TCP " + plNum(item.tcp_s, 4) +
+ const zrodla = (diag.wedlug_zrodla || []).filter(item => (item.proby || 0) > 0).map(item => {
+  const nowe = item.nowe || 0;
+  const ponowione = item.ponowione || 0;
+  const polaczenia = (nowe || ponowione)
+   ? ", połączenia nowe " + nowe + ", ponownie użyte " + ponowione
+   : "";
+  return item.zrodlo + ": DNS " + plNum(item.dns_s, 4) + " s, TCP " + plNum(item.tcp_s, 4) +
   " s, TLS " + plNum(item.tls_s, 4) + " s, nagłówki " + plNum(item.naglowki_s, 4) +
-  " s, body " + plNum(item.body_s, 4) + " s (" + item.proby + " prób)"
- );
+  " s, body " + plNum(item.body_s, 4) + " s (" + item.proby + " prób)" + polaczenia;
+ });
  const bledy = (diag.ostatnie_bledy || []).map(item => {
   const wczesniej = (item.wczesniejsze || []).map(poprzedni =>
    (poprzedni.etap || "brak") + (poprzedni.blad ? ": " + poprzedni.blad : "")
   );
-  return item.zrodlo + ", etap " + (item.etap || "brak") +
+  const rodzaj = item.polaczenie === "ponowione"
+   ? ", połączenie ponownie użyte"
+   : item.polaczenie === "nowe" ? ", połączenie nowe" : "";
+  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj +
    ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
    (item.blad ? " — " + item.blad : "") +
    (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");

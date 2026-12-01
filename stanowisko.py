@@ -45,6 +45,9 @@ INTERWAL_POBRANIA_S = 1.0
 # Laptop, 12/12 zapytań OK: jedna odpowiedź OKX trwała 1,420 s, Kraken
 # maksymalnie 0,550 s. OKX dostaje ten sam limit co Binance. Kraken zostaje
 # przy 0,9 s. Próg świeżości zostaje 2,5 s. Każde źródło ma jeden deadline.
+# Binance, trzy pary HTTP 200: nowe połączenie 1,151 / 1,314 / 1,255 s,
+# to samo połączenie ponownie 0,319 / 0,330 / 0,321 s. Tylko Binance
+# utrzymuje jedno połączenie na host. Reszta źródeł bez zmian.
 TIMEOUT_POBRANIA_S = 0.9
 TIMEOUT_BINANCE_S = 2.2
 TIMEOUT_OKX_S = 2.2
@@ -369,6 +372,7 @@ class _ProbaPobrania:
         self.body = 0.0
         self.przerwany = ""
         self.wczesniejsze: list[dict] = []
+        self.polaczenie = ""
 
 
 def _proba_biezaca() -> _ProbaPobrania | None:
@@ -811,6 +815,246 @@ def _odczytaj_odpowiedz(response, koniec: float | None, limit: int = 2_000_000) 
         _anuluj_budzik(response)
 
 
+class _UtrzymanyHost:
+    """Jedno połączenie HTTPS na host. Zamek nie puszcza drugiego wątku na to samo gniazdo."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn: _PolaczenieTLS | None = None
+
+
+_utrzymane: dict[tuple[str, int], _UtrzymanyHost] = {}
+_utrzymane_lock = threading.Lock()
+
+
+def _slot_utrzymany(klucz: tuple[str, int]) -> _UtrzymanyHost:
+    with _utrzymane_lock:
+        slot = _utrzymane.get(klucz)
+        if slot is None:
+            slot = _UtrzymanyHost()
+            _utrzymane[klucz] = slot
+        return slot
+
+
+def _oznacz_polaczenie(rodzaj: str) -> None:
+    proba = _proba_biezaca()
+    if proba is not None:
+        proba.polaczenie = rodzaj
+
+
+def _polaczenie_otwarte(conn) -> bool:
+    sock = getattr(conn, "sock", None)
+    if conn is None or sock is None:
+        return False
+    try:
+        return sock.fileno() >= 0
+    except OSError:
+        return False
+
+
+def _budzik_odpalony(conn) -> bool:
+    budzik = getattr(conn, "_maly_budzik", None)
+    return budzik is not None and budzik.odpalony
+
+
+def _rozbroj_polaczenie(conn) -> None:
+    """Budzik poprzedniego pobrania nie może zamknąć gniazda w następnym."""
+    if conn is None:
+        return
+    budzik = getattr(conn, "_maly_budzik", None)
+    if budzik is not None:
+        budzik.anuluj()
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return
+    wpis = _budzik_gniazda.get(sock)
+    if wpis is not None and wpis is not budzik:
+        wpis.anuluj()
+    _budzik_gniazda.pop(sock, None)
+
+
+def _porzuc_polaczenie(slot: _UtrzymanyHost) -> None:
+    conn = slot.conn
+    slot.conn = None
+    if conn is None:
+        return
+    _rozbroj_polaczenie(conn)
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _zamknij_utrzymane() -> None:
+    with _utrzymane_lock:
+        sloty = list(_utrzymane.values())
+        _utrzymane.clear()
+    for slot in sloty:
+        with slot.lock:
+            _porzuc_polaczenie(slot)
+
+
+def _przezbroj_polaczenie(conn: _PolaczenieTLS, koniec: float) -> None:
+    _rozbroj_polaczenie(conn)
+    sock = conn.sock
+    if sock is None:
+        raise ConnectionError("połączenie zamknięte")
+    zostalo = koniec - time.monotonic()
+    if zostalo <= 0.05:
+        raise _KoniecCzasu("koniec czasu pobrania")
+    try:
+        sock.settimeout(zostalo)
+        fd = sock.fileno()
+    except OSError as exc:
+        raise ConnectionError("połączenie zamknięte") from exc
+    budzik = _Budzik(fd, koniec)
+    conn._maly_budzik = budzik
+    conn._maly_koniec = koniec
+    conn.timeout = zostalo
+    _budzik_gniazda[sock] = budzik
+    _koniec_gniazda[sock] = koniec
+
+
+def _zamkniecie_polaczenia(exc: BaseException) -> bool:
+    if isinstance(exc, (KeyboardInterrupt, SystemExit, _KoniecCzasu)) or _czy_nasz_deadline(exc):
+        return False
+    if isinstance(exc, (http.client.CannotSendRequest, http.client.ResponseNotReady)):
+        return True
+    rdzen = _rdzen_bledu(exc)
+    if isinstance(
+        rdzen,
+        (
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            ssl.SSLEOFError,
+            http.client.RemoteDisconnected,
+        ),
+    ):
+        return True
+    return _tekst_rozlaczenia(str(rdzen or exc))
+
+
+def _sciezka_http(url: str) -> str:
+    parsed = urlparse(url)
+    sciezka = parsed.path or "/"
+    if parsed.query:
+        sciezka += "?" + parsed.query
+    return sciezka
+
+
+def _zapytanie_utrzymane(conn: _PolaczenieTLS, url: str, koniec: float):
+    conn.timeout = max(0.05, koniec - time.monotonic())
+    conn.request(
+        "GET",
+        _sciezka_http(url),
+        headers={
+            "User-Agent": "MalyPanel/1.0",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        },
+    )
+    odpowiedz = conn.getresponse()
+    raw = _odczytaj_odpowiedz(odpowiedz, koniec)
+    utrzymac = (not odpowiedz.will_close) and conn.sock is not None and not _budzik_odpalony(conn)
+    if odpowiedz.status >= 400:
+        error = HTTPError(url, odpowiedz.status, odpowiedz.reason, odpowiedz.headers, None)
+        error.utrzymac = utrzymac
+        raise error
+    return OdpowiedzHTTP(json.loads(raw.decode("utf-8")), odpowiedz.headers), utrzymac
+
+
+def _zachowaj_albo_usun(slot: _UtrzymanyHost, utrzymac: bool) -> None:
+    conn = slot.conn
+    if conn is None:
+        return
+    if utrzymac and _budzik_odpalony(conn):
+        utrzymac = False
+    _rozbroj_polaczenie(conn)
+    if utrzymac and _polaczenie_otwarte(conn):
+        conn._maly_koniec = None
+        return
+    _porzuc_polaczenie(slot)
+
+
+def _uzyj_utrzymanego(slot: _UtrzymanyHost, url: str, host: str, port: int, koniec: float):
+    """Jedno gniazdo. Po zamknięciu przez serwer najwyżej jedno nowe w tym samym budżecie."""
+    ponowienie = False
+    while True:
+        if koniec - time.monotonic() <= 0.05:
+            _porzuc_polaczenie(slot)
+            _przerwij_etap("deadline")
+            raise _KoniecCzasu("koniec czasu pobrania")
+        conn = slot.conn
+        ponownie = _polaczenie_otwarte(conn)
+        if not ponownie:
+            if conn is not None:
+                _porzuc_polaczenie(slot)
+                if ponowienie:
+                    raise URLError("połączenie zamknięte")
+                ponowienie = True
+            zostalo = max(0.05, koniec - time.monotonic())
+            conn = _PolaczenieTLS(host, port, timeout=zostalo, context=_kontekst_tls())
+            slot.conn = conn
+            _oznacz_polaczenie("nowe")
+        else:
+            _oznacz_polaczenie("ponowione")
+            try:
+                _przezbroj_polaczenie(conn, koniec)
+            except _KoniecCzasu:
+                _porzuc_polaczenie(slot)
+                raise
+            except OSError:
+                _porzuc_polaczenie(slot)
+                if ponowienie:
+                    raise
+                ponowienie = True
+                _resetuj_etap_url("połączenie zamknięte")
+                continue
+        try:
+            wynik, utrzymac = _zapytanie_utrzymane(conn, url, koniec)
+        except HTTPError as error:
+            _zachowaj_albo_usun(slot, bool(getattr(error, "utrzymac", False)))
+            raise
+        except _KoniecCzasu:
+            _porzuc_polaczenie(slot)
+            raise
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _porzuc_polaczenie(slot)
+                raise
+            zamkniete = _zamkniecie_polaczenia(exc) and ponownie and not ponowienie
+            _porzuc_polaczenie(slot)
+            if zamkniete and koniec - time.monotonic() > 0.05:
+                ponowienie = True
+                _resetuj_etap_url(_blad_pobrania(exc))
+                continue
+            raise
+        else:
+            _zachowaj_albo_usun(slot, utrzymac)
+            return wynik
+
+
+def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: float = 5.0):
+    """Cena Binance po utrzymanym HTTPS. Inne źródła zostają przy urllib."""
+    del data
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        raise URLError("brak hosta")
+    port = parsed.port or 443
+    koniec = _koniec_pobrania(timeout)
+    slot = _slot_utrzymany((host, port))
+    zostalo = max(0.0, koniec - time.monotonic())
+    if not slot.lock.acquire(timeout=zostalo):
+        _przerwij_etap("deadline")
+        raise _KoniecCzasu("koniec czasu oczekiwania na połączenie")
+    try:
+        return _uzyj_utrzymanego(slot, url, host, port, koniec)
+    finally:
+        slot.lock.release()
+
+
 def _pobierz_surowe(url: str, data: bytes | None, timeout: float) -> tuple[bytes, object]:
     koniec = _koniec_pobrania(timeout)
     poprzedni = _ustaw_deadline(koniec)
@@ -1078,6 +1322,8 @@ def _pobierz_zrodlo(nazwa: str, url_lub_lista, parser_nazwa: str, otwieracz, tim
     koniec = start + budzet
     _watek_deadline.proba = _ProbaPobrania(nazwa, budzet, start, koniec)
     poprzedni_deadline = _ustaw_deadline(koniec)
+    if nazwa == "Binance" and otwieracz is pobierz_z_naglowkami:
+        otwieracz = _pobierz_binance_utrzymane
     wynik = None
     try:
         wynik = _pobierz_zrodlo_do_deadline(
@@ -1553,6 +1799,7 @@ def _zapisz_probe(wynik: dict | None) -> None:
         "zostalo_s": round(max(0.0, proba.koniec - teraz), 6),
         "budzet_s": round(proba.budzet, 6),
         "wczesniejsze": [dict(item) for item in proba.wczesniejsze],
+        "polaczenie": proba.polaczenie,
     }
     with _lock:
         _diagnostyka.append(rekord)
@@ -1582,6 +1829,8 @@ def widok_diagnostyki() -> dict:
             "tls_s": _srednia_etapu(wiersze, "tls_s"),
             "naglowki_s": _srednia_etapu(wiersze, "naglowki_s"),
             "body_s": _srednia_etapu(wiersze, "body_s"),
+            "nowe": sum(1 for item in wiersze if item.get("polaczenie") == "nowe"),
+            "ponowione": sum(1 for item in wiersze if item.get("polaczenie") == "ponowione"),
         })
     return {
         "limit": LIMIT_DIAGNOSTYKI,
@@ -2937,6 +3186,7 @@ def stop() -> None:
         _inflight.clear()
     if pool is not None:
         pool.shutdown(wait=False, cancel_futures=True)
+    _zamknij_utrzymane()
     with _start_lock:
         _started = False
 
