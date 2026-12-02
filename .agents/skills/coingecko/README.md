@@ -55,21 +55,9 @@ Then go to [claude.ai/settings/capabilities](https://claude.ai/settings/capabili
 
 [Share feedback](https://tally.so/r/2EgG4p) or [open a GitHub issue](https://github.com/coingecko/skills/issues/new?labels=community).
 
-## Maintainers
+## Source
 
-### Publishing
-
-Every push to `main` publishes to [ClawHub](https://clawhub.ai/coingecko/skills/coingecko-api) via [`.github/workflows/publish.yml`](.github/workflows/publish.yml), using the `CLAWHUB_PUBLISH_TOKEN` Actions secret. Running the workflow manually does a dry run. Files in [`.clawhubignore`](.clawhubignore) are not shipped.
-
-### Manual publish
-
-From the repo root:
-
-```bash
-clawhub skill publish . --owner @coingecko --slug coingecko-api --name "CoinGecko API"
-```
-
-Add `--dry-run` to preview.
+This copy comes from [coingecko/skills](https://github.com/coingecko/skills). The pinned commit is in `skills-lock.json`.
 
 ## License
 

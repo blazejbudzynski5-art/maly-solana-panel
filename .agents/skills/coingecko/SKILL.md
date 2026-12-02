@@ -67,13 +67,21 @@ Add `.md` to any docs URL to get markdown.
 2. Fetch the chosen endpoint's page, linked from the overview, for its parameters, Notes
    and Warnings. Then build the call.
 3. If the right endpoint isn't obvious, or the question is about concepts (IDs, errors,
-   how-to), search the docs:
+   how-to), search the docs. Call `tools/list` first and use the search tool name it
+   returns. The live docs server currently names that tool `search_coingecko_api`:
 
    ```bash
    curl -s https://docs.coingecko.com/mcp \
      -H "Content-Type: application/json" \
      -H "Accept: application/json, text/event-stream" \
-     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_coin_gecko_api","arguments":{"query":"wallet pnl"}}}'
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+   ```
+
+   ```bash
+   curl -s https://docs.coingecko.com/mcp \
+     -H "Content-Type: application/json" \
+     -H "Accept: application/json, text/event-stream" \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_coingecko_api","arguments":{"query":"wallet pnl"}}}'
    ```
 
    Replace `wallet pnl` with your keywords. The reply is one `data:` line of JSON in which
