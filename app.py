@@ -437,6 +437,7 @@ function renderLiniaCoinGecko(radar){
  const zmiana = meta.zmiana_24h == null ? "brak" : plNum(meta.zmiana_24h, 2) + "%";
  const pobranie = meta.czas_pobrania_utc || "brak";
  const aktualizacja = meta.czas_aktualizacji_utc || "API nie podało";
+ const handel = meta.czas_ostatniego_handlu_utc || "API nie podało";
  const rola = referencyjna
   ? "cena referencyjna, poza porównaniem czterech źródeł"
   : "onchain SOL (pule DEX Solana)";
@@ -446,7 +447,8 @@ function renderLiniaCoinGecko(radar){
   ". Odniesienie simple/price: " + ref +
   ". Zmiana 24h: " + zmiana +
   ". Czas pobrania: " + pobranie +
-  ". Czas aktualizacji danych: " + aktualizacja +
+  ". Czas aktualizacji simple/price: " + aktualizacja +
+  ". Czas ostatniego handlu: " + handel +
   ". Interwał: " + (meta.interwal_s ?? "brak") + " s" +
   ". Żądania HTTP na cykl: " + (meta.zadania_na_cykl ?? "brak") +
   ", w tym ponowienia: " + (meta.ponowienia_na_cykl ?? 0) +
