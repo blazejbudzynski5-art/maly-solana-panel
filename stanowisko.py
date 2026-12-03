@@ -11,7 +11,9 @@ Panel nie podpisuje i nie wysyła transakcji on-chain.
 CoinGecko jest źródłem tylko do odczytu. Cena SOL pochodzi z pul DEX
 na Solanie. Klucz zostaje w COINGECKO_API_KEY i w nagłówku HTTP.
 Pobranie ma własny takt i nie wchodzi w porównanie co 400 ms.
-Przy COINGECKO_DEMO=1 takt wynosi 600 s, a cena jest tylko odniesieniem.
+COINGECKO_DEMO wybiera bazę i nagłówek. Domyślnie Analyst idzie co 1,5 s
+i wchodzi do mediany, a Demo co 600 s zostaje ceną referencyjną.
+COINGECKO_INTERWAL_S i COINGECKO_REFERENCYJNA rozdzielają te ustawienia.
 """
 
 from __future__ import annotations
@@ -95,7 +97,8 @@ WYSLANO_ON_CHAIN = "nie"
 # Deadline jest osobny: nie zmienia 0,9 s ani 2,2 s.
 # Plan Analyst zostaje przy 1,5 s. Plan Demo (COINGECKO_DEMO=1) ma 600 s,
 # żeby pełny cykl — cena onchain i odniesienie simple/price — mieścił się
-# w bezpłatnym limicie. Po HTTP 429 dolną granicą czekania jest Retry-After.
+# w bezpłatnym limicie. COINGECKO_INTERWAL_S nadpisuje ten domyślny takt
+# niezależnie od bazy. Po HTTP 429 dolną granicą czekania jest Retry-After.
 INTERWAL_COINGECKO_S = 1.5
 INTERWAL_COINGECKO_DEMO_S = 600.0
 TIMEOUT_COINGECKO_S = 1.5
@@ -1489,9 +1492,33 @@ def pozostalo_z_naglowka(naglowki) -> float | None:
         return None
 
 
+def _demo_wlaczone() -> bool:
+    """Tylko COINGECKO_DEMO=1 wybiera bazę Demo. 0 i brak zmiennej zostają przy Pro."""
+    return os.environ.get("COINGECKO_DEMO", "").strip() == "1"
+
+
+def _odczytaj_interwal_coingecko(surowe: str) -> float:
+    """Dodatnia, skończona liczba sekund. Zero, ujemna, inf i tekst odpadają."""
+    try:
+        wartosc = float(str(surowe).strip())
+    except (TypeError, ValueError):
+        raise ValueError(
+            "COINGECKO_INTERWAL_S musi być dodatnią, skończoną liczbą"
+        ) from None
+    if not math.isfinite(wartosc) or wartosc <= 0:
+        raise ValueError("COINGECKO_INTERWAL_S musi być dodatnią, skończoną liczbą")
+    return wartosc
+
+
 def interwal_coingecko() -> float:
-    """Analyst: 1,5 s. Demo: 600 s. Próg świeżości czterech źródeł zostaje 2,5 s."""
-    if os.environ.get("COINGECKO_DEMO", "").strip() == "1":
+    """Analyst: 1,5 s. Demo: 600 s. COINGECKO_INTERWAL_S ustawia takt niezależnie od API.
+
+    Pusta zmienna zostawia domyślne. Próg świeżości czterech źródeł zostaje 2,5 s.
+    """
+    surowe = os.environ.get("COINGECKO_INTERWAL_S")
+    if surowe is not None and surowe.strip() != "":
+        return _odczytaj_interwal_coingecko(surowe)
+    if _demo_wlaczone():
         return INTERWAL_COINGECKO_DEMO_S
     return INTERWAL_COINGECKO_S
 
@@ -1717,26 +1744,28 @@ def _log_coingecko(wiadomosc: str, *, klucz: str | None = None) -> None:
 
 
 def tryb_coingecko() -> str:
-    demo = os.environ.get("COINGECKO_DEMO", "").strip() == "1"
+    demo = _demo_wlaczone()
     if not _sekret_coingecko():
         return "demo" if demo else "brak"
     return "demo" if demo else "analyst"
 
 
 def _demo_coingecko(zrodlo: dict | None) -> bool:
-    """Demo jest ceną referencyjną i nie wchodzi do mediany czterech źródeł."""
+    """Poza medianą: plan Demo albo COINGECKO_REFERENCYJNA=1, także przy Pro."""
+    if os.environ.get("COINGECKO_REFERENCYJNA", "").strip() == "1":
+        return True
     tryb = (zrodlo or {}).get("tryb") or tryb_coingecko()
     return tryb == "demo"
 
 
 def baza_coingecko() -> str:
-    if os.environ.get("COINGECKO_DEMO", "").strip() == "1":
+    if _demo_wlaczone():
         return COINGECKO_DEMO_BASE
     return COINGECKO_PRO_BASE
 
 
 def naglowek_coingecko() -> str:
-    if os.environ.get("COINGECKO_DEMO", "").strip() == "1":
+    if _demo_wlaczone():
         return COINGECKO_NAGLOWEK_DEMO
     return COINGECKO_NAGLOWEK_PRO
 
@@ -2263,7 +2292,7 @@ def _widok_coingecko(zrodlo: dict | None) -> dict:
     return {
         "dostepne": bool(zrodlo.get("dostepne")),
         "tryb": tryb,
-        "referencyjna": tryb == "demo",
+        "referencyjna": _demo_coingecko(zrodlo),
         "odniesienie_usd": zrodlo.get("odniesienie_usd"),
         "zmiana_24h": zrodlo.get("zmiana_24h"),
         "czas_pobrania_utc": zrodlo.get("czas_pobrania_utc"),
