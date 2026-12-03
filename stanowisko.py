@@ -1208,28 +1208,16 @@ def _zarejestruj_zadanie_kraken() -> None:
 
 
 def _zarejestruj_zadanie_jupiter() -> None:
-    """Znacznik tuż przed request(), po TCP/TLS, dla nowego i utrzymanego gniazda."""
-    global _ostatnie_zadanie_jupiter, _jupiter_slad
+    """Znacznik tuż przed request(). Bez _lock, żeby czekanie na niego nie skróciło odstępu."""
+    global _ostatnie_zadanie_jupiter
     teraz = time.monotonic()
     poprzednie = _ostatnie_zadanie_jupiter
     _ostatnie_zadanie_jupiter = teraz
-    odstep = None if poprzednie is None else round(teraz - poprzednie, 6)
-    wyslano = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     proba = _proba_biezaca()
-    polaczenie = ""
-    if proba is not None:
-        proba.wyslano_utc = wyslano
-        proba.odstep_s = odstep
-        polaczenie = proba.polaczenie
-    with _lock:
-        _jupiter_slad = {
-            **_jupiter_slad,
-            "wyslano_utc": wyslano,
-            "odstep_s": odstep,
-            "polaczenie": polaczenie,
-            "status": None,
-            "naglowki_limitu": {},
-        }
+    if proba is None:
+        return
+    proba.wyslano_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    proba.odstep_s = None if poprzednie is None else round(teraz - poprzednie, 6)
 
 
 def _uzyj_utrzymanego(
@@ -1498,20 +1486,12 @@ def _naglowki_limitu(naglowki) -> dict:
 
 
 def _odnotuj_status_limitu(status, naglowki) -> None:
-    global _jupiter_slad
-    wybrane = _naglowki_limitu(naglowki)
+    """Tylko próba bieżącego wątku. Publikacja śladu czeka na koniec pobrania."""
     proba = _proba_biezaca()
-    if proba is not None:
-        proba.status = status
-        proba.naglowki_limitu = wybrane
-    if proba is None or proba.nazwa != "Jupiter":
+    if proba is None:
         return
-    with _lock:
-        _jupiter_slad = {
-            **_jupiter_slad,
-            "status": status,
-            "naglowki_limitu": dict(wybrane),
-        }
+    proba.status = status
+    proba.naglowki_limitu = _naglowki_limitu(naglowki)
 
 
 def retry_after_z_naglowka(naglowki) -> float | None:
@@ -2680,6 +2660,7 @@ _diagnostyka: deque = deque(maxlen=LIMIT_DIAGNOSTYKI)
 
 
 def _zapisz_probe(wynik: dict | None) -> None:
+    global _jupiter_slad
     proba = _proba_biezaca()
     if proba is None:
         return
@@ -2719,6 +2700,23 @@ def _zapisz_probe(wynik: dict | None) -> None:
             rekord["czekanie_s"] = _czekanie
     with _lock:
         _diagnostyka.append(rekord)
+        if proba.nazwa == "Jupiter":
+            pola = {
+                "powod_czekania": rekord.get("powod_czekania")
+                or _jupiter_slad.get("powod_czekania")
+                or "",
+            }
+            if proba.wyslano_utc:
+                pola.update(
+                    {
+                        "wyslano_utc": proba.wyslano_utc,
+                        "odstep_s": proba.odstep_s,
+                        "polaczenie": proba.polaczenie,
+                        "status": proba.status,
+                        "naglowki_limitu": dict(proba.naglowki_limitu),
+                    }
+                )
+            _jupiter_slad = {**_jupiter_slad, **pola}
 
 
 def _srednia_etapu(wiersze: list[dict], pole: str) -> float:
@@ -3863,11 +3861,10 @@ def _uzupelnij_powod_jupiter(wynik: dict, blad: str) -> None:
     global _jupiter_slad
     if "odłożone żądanie" in blad:
         powod = blad
-    elif not blad or blad.startswith("HTTP 429"):
-        numer = 0 if not blad.startswith("HTTP 429") else int(_serie_429.get("Jupiter") or 0)
-        powod = plan_czekania("Jupiter", wynik, numer)[1]
+    elif blad.startswith("HTTP 429"):
+        powod = plan_czekania("Jupiter", wynik, int(_serie_429.get("Jupiter") or 0))[1]
     else:
-        powod = str(_jupiter_slad.get("powod_czekania") or "")
+        powod = plan_czekania("Jupiter", wynik, 0)[1]
     _jupiter_slad = {**_jupiter_slad, "powod_czekania": powod}
 
 

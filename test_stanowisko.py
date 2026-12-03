@@ -4515,6 +4515,107 @@ class TestStanowisko(unittest.TestCase):
         finally:
             self._wylacz_tls_testu(oryginal, zamknij)
 
+    def test_blokada_lock_nie_skraca_odstepu_request(self):
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        odbiory = []
+        port, _przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter", odbiory=odbiory
+        )
+        puszczony = threading.Event()
+
+        def trzyma_lock():
+            with stanowisko._lock:
+                puszczony.set()
+                time.sleep(0.55)
+
+        watek = threading.Thread(target=trzyma_lock)
+        watek.start()
+        self.assertTrue(puszczony.wait(1))
+        try:
+            stanowisko._diagnostyka.clear()
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.9)
+            znacznik = stanowisko._ostatnie_zadanie_jupiter
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertIsNotNone(znacznik)
+            self.assertEqual(len(odbiory), 1)
+            self.assertLess(odbiory[0] - znacznik, 0.2)
+            time.sleep(max(0.0, znacznik + 2.03 - time.monotonic()))
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertFalse(drugi["nieudane"])
+            self.assertEqual(len(odbiory), 2)
+            proby = [item for item in stanowisko._diagnostyka if item["zrodlo"] == "Jupiter"]
+            self.assertEqual(len(proby), 2)
+            odstep_request = odbiory[1] - odbiory[0]
+            self.assertGreaterEqual(proby[1]["odstep_s"], 2.0)
+            self.assertGreaterEqual(odstep_request, 2.0)
+            self.assertAlmostEqual(proby[1]["odstep_s"], odstep_request, delta=0.2)
+            self.assertAlmostEqual(proby[1]["odstep_s"], 2.03, delta=0.25)
+        finally:
+            watek.join(timeout=2)
+            self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_blad_dns_jupiter_pokazuje_harmonogram_nie_poprzednie_429(self):
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.interwal_coingecko(), 1.5)
+        self.assertIn("DRY_RUN", Path(__file__).with_name("app.py").read_text(encoding="utf-8"))
+        oryginal_info = socket.getaddrinfo
+        nastepne = dict(stanowisko._nastepne)
+        poprzedni = stanowisko._cache.get("Jupiter")
+
+        def brak_adresow(host, port, family=0, socktype=0, proto=0, flags=0):
+            del host, port, family, socktype, proto, flags
+            raise socket.gaierror("brak adresu")
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        socket.getaddrinfo = brak_adresow
+        stanowisko._otwieracz_tls = None
+        stanowisko._nastepne.pop("Jupiter", None)
+        stanowisko._jupiter_slad["powod_czekania"] = "HTTP 429, Retry-After"
+        stanowisko._jupiter_slad["wyslano_utc"] = "2026-12-02T20:00:00.000+00:00"
+        try:
+            wynik = stanowisko._pobierz_zrodlo(
+                "Jupiter",
+                "https://lite-api.jup.ag/price/v3?ids=" + stanowisko.SOL_MINT,
+                "parsuj_jupiter",
+                stanowisko.pobierz_z_naglowkami,
+                0.9,
+            )
+            self.assertTrue(wynik["nieudane"])
+            self.assertIn("brak adresu", wynik["blad"])
+            self.assertEqual(stanowisko._diagnostyka[-1]["etap"], "dns")
+            self.assertEqual(stanowisko._diagnostyka[-1]["powod_czekania"], "harmonogram 2 s")
+            self.assertEqual(
+                stanowisko._jupiter_slad["wyslano_utc"],
+                "2026-12-02T20:00:00.000+00:00",
+            )
+            stanowisko._jupiter_slad["powod_czekania"] = "HTTP 429, Retry-After"
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(wynik))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["powod_czekania"], "harmonogram 2 s")
+            self.assertNotIn("HTTP 429", budzet["powod_czekania"])
+            self.assertEqual(stanowisko._jupiter_slad["powod_czekania"], "harmonogram 2 s")
+        finally:
+            socket.getaddrinfo = oryginal_info
+            stanowisko._otwieracz_tls = None
+            stanowisko._zamknij_utrzymane()
+            stanowisko._nastepne.clear()
+            stanowisko._nastepne.update(nastepne)
+            if poprzedni is None:
+                stanowisko._cache.pop("Jupiter", None)
+            else:
+                stanowisko._cache["Jupiter"] = poprzedni
+
 
 if __name__ == "__main__":
     unittest.main()
