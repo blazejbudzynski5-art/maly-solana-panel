@@ -484,6 +484,10 @@ class _ProbaPobrania:
         self.przerwany = ""
         self.wczesniejsze: list[dict] = []
         self.polaczenie = ""
+        self.wyslano_utc = None
+        self.odstep_s = None
+        self.status = None
+        self.naglowki_limitu: dict = {}
 
 
 def _proba_biezaca() -> _ProbaPobrania | None:
@@ -979,6 +983,14 @@ _utrzymane_lock = threading.Lock()
 _ostatnie_zadanie_kraken: float | None = None
 # Czas ostatniego faktycznego wysłania HTTP do Jupitera, po TCP/TLS.
 _ostatnie_zadanie_jupiter: float | None = None
+_jupiter_slad: dict = {
+    "wyslano_utc": None,
+    "odstep_s": None,
+    "polaczenie": "",
+    "status": None,
+    "naglowki_limitu": {},
+    "powod_czekania": "",
+}
 
 
 def _slot_utrzymany(klucz: tuple[str, int]) -> _UtrzymanyHost:
@@ -1167,6 +1179,7 @@ def _zapytanie_utrzymane(
         },
     )
     odpowiedz = conn.getresponse()
+    _odnotuj_status_limitu(odpowiedz.status, odpowiedz.headers)
     raw = _odczytaj_odpowiedz(odpowiedz, koniec)
     utrzymac = (not odpowiedz.will_close) and conn.sock is not None and not _budzik_odpalony(conn)
     if odpowiedz.status >= 400:
@@ -1195,8 +1208,16 @@ def _zarejestruj_zadanie_kraken() -> None:
 
 
 def _zarejestruj_zadanie_jupiter() -> None:
+    """Znacznik tuż przed request(). Bez _lock, żeby czekanie na niego nie skróciło odstępu."""
     global _ostatnie_zadanie_jupiter
-    _ostatnie_zadanie_jupiter = time.monotonic()
+    teraz = time.monotonic()
+    poprzednie = _ostatnie_zadanie_jupiter
+    _ostatnie_zadanie_jupiter = teraz
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    proba.wyslano_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    proba.odstep_s = None if poprzednie is None else round(teraz - poprzednie, 6)
 
 
 def _uzyj_utrzymanego(
@@ -1441,6 +1462,38 @@ def _blad_pobrania(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _pary_naglowkow(naglowki):
+    if naglowki is None:
+        return []
+    if hasattr(naglowki, "items"):
+        return list(naglowki.items())
+    return []
+
+
+def _naglowki_limitu(naglowki) -> dict:
+    """Date, Retry-After i x-ratelimit-*. Reszta nagłówków nie wchodzi do zapisu."""
+    wybrane = {}
+    for nazwa, wartosc in _pary_naglowkow(naglowki):
+        klucz = str(nazwa).strip()
+        niski = klucz.lower()
+        if niski not in ("date", "retry-after") and not niski.startswith("x-ratelimit-"):
+            continue
+        tekst = _bez_sekretu(str(wartosc).replace("\r", " ").replace("\n", " ").strip())
+        if not tekst:
+            continue
+        wybrane[klucz] = tekst[:120]
+    return wybrane
+
+
+def _odnotuj_status_limitu(status, naglowki) -> None:
+    """Tylko próba bieżącego wątku. Publikacja śladu czeka na koniec pobrania."""
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    proba.status = status
+    proba.naglowki_limitu = _naglowki_limitu(naglowki)
+
+
 def retry_after_z_naglowka(naglowki) -> float | None:
     if naglowki is None or not hasattr(naglowki, "get"):
         return None
@@ -1562,27 +1615,46 @@ def _okno_resetu(nazwa: str, wynik: dict) -> float | None:
     return None
 
 
-def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
-    """Kolejna próba. Przy 429 zostaje Retry-After i narastające opóźnienie."""
+def _sekundy_tekst(wartosc: float) -> str:
+    if wartosc == int(wartosc):
+        return str(int(wartosc))
+    return str(wartosc)
+
+
+def plan_czekania(nazwa: str, wynik: dict, proba_429: int) -> tuple[float, str]:
+    """Czas do następnego żądania i powód. Liczba zostaje taka jak dotychczas."""
     bazowe = interwal_pobrania(nazwa)
+    harmonogram = "harmonogram " + _sekundy_tekst(bazowe) + " s"
     reset_za = wynik.get("reset_za")
     try:
         reset_za = None if reset_za is None else max(0.0, float(reset_za))
     except (TypeError, ValueError):
         reset_za = None
     if str(wynik.get("blad") or "").startswith("HTTP 429"):
-        delay = opoznienie_ponowienia(max(1, int(proba_429)), wynik.get("retry_after"))
-        if reset_za is not None:
-            delay = max(delay, reset_za + ZAPAS_OKNA_S)
-        return delay
+        karanie = opoznienie_ponowienia(max(1, int(proba_429)), wynik.get("retry_after"))
+        if wynik.get("retry_after") is None:
+            powod = "HTTP 429, narastające opóźnienie"
+        else:
+            powod = "HTTP 429, Retry-After"
+        if reset_za is not None and reset_za + ZAPAS_OKNA_S > karanie:
+            return reset_za + ZAPAS_OKNA_S, "HTTP 429, x-ratelimit-reset plus zapas"
+        return karanie, powod
     pozostalo = wynik.get("pozostalo")
     try:
         pozostalo = None if pozostalo is None else float(pozostalo)
     except (TypeError, ValueError):
         pozostalo = None
     if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 1 and reset_za is not None:
-        return max(bazowe, reset_za + ZAPAS_OKNA_S)
-    return bazowe
+        czekanie = max(bazowe, reset_za + ZAPAS_OKNA_S)
+        if reset_za + ZAPAS_OKNA_S > bazowe:
+            return czekanie, "ostatni slot, x-ratelimit-reset plus zapas"
+        return czekanie, harmonogram
+    return bazowe, harmonogram
+
+
+def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
+    """Kolejna próba. Przy 429 zostaje Retry-After i narastające opóźnienie."""
+    return plan_czekania(nazwa, wynik, proba_429)[0]
 
 
 def odstep_coingecko(minelo: float, kara: float = 0.0) -> float:
@@ -2588,6 +2660,7 @@ _diagnostyka: deque = deque(maxlen=LIMIT_DIAGNOSTYKI)
 
 
 def _zapisz_probe(wynik: dict | None) -> None:
+    global _jupiter_slad
     proba = _proba_biezaca()
     if proba is None:
         return
@@ -2610,9 +2683,40 @@ def _zapisz_probe(wynik: dict | None) -> None:
         "budzet_s": round(proba.budzet, 6),
         "wczesniejsze": [dict(item) for item in proba.wczesniejsze],
         "polaczenie": proba.polaczenie,
+        "wyslano_utc": proba.wyslano_utc,
+        "odstep_s": proba.odstep_s,
+        "status": proba.status,
+        "naglowki_limitu": dict(proba.naglowki_limitu),
     }
+    if proba.nazwa == "Jupiter" and wynik is not None:
+        if "odłożone żądanie" in blad:
+            rekord["powod_czekania"] = blad
+        else:
+            numer = 0
+            if blad.startswith("HTTP 429"):
+                numer = int(_serie_429.get("Jupiter") or 0) + 1
+            _czekanie, powod = plan_czekania("Jupiter", wynik, numer)
+            rekord["powod_czekania"] = powod
+            rekord["czekanie_s"] = _czekanie
     with _lock:
         _diagnostyka.append(rekord)
+        if proba.nazwa == "Jupiter":
+            pola = {
+                "powod_czekania": rekord.get("powod_czekania")
+                or _jupiter_slad.get("powod_czekania")
+                or "",
+            }
+            if proba.wyslano_utc:
+                pola.update(
+                    {
+                        "wyslano_utc": proba.wyslano_utc,
+                        "odstep_s": proba.odstep_s,
+                        "polaczenie": proba.polaczenie,
+                        "status": proba.status,
+                        "naglowki_limitu": dict(proba.naglowki_limitu),
+                    }
+                )
+            _jupiter_slad = {**_jupiter_slad, **pola}
 
 
 def _srednia_etapu(wiersze: list[dict], pole: str) -> float:
@@ -3752,6 +3856,18 @@ def _zapamietaj_reset_jupiter(nazwa: str, wynik: dict) -> None:
     _jupiter_reset_do = None if okno is None else time.monotonic() + okno
 
 
+def _uzupelnij_powod_jupiter(wynik: dict, blad: str) -> None:
+    """Wołane pod _lock. Nie zmienia terminu, tylko nazywa powód już wyliczonego czekania."""
+    global _jupiter_slad
+    if "odłożone żądanie" in blad:
+        powod = blad
+    elif blad.startswith("HTTP 429"):
+        powod = plan_czekania("Jupiter", wynik, int(_serie_429.get("Jupiter") or 0))[1]
+    else:
+        powod = plan_czekania("Jupiter", wynik, 0)[1]
+    _jupiter_slad = {**_jupiter_slad, "powod_czekania": powod}
+
+
 def _po_pobraniu(nazwa: str, future) -> None:
     try:
         wynik = future.result()
@@ -3780,6 +3896,8 @@ def _po_pobraniu(nazwa: str, future) -> None:
             if nazwa == "Jupiter":
                 _liczniki["jupiter_429"] += 1
             _nastepne[nazwa] = time.monotonic() + czekanie_po_odpowiedzi(nazwa, wynik, proba)
+        if nazwa == "Jupiter":
+            _uzupelnij_powod_jupiter(wynik, blad)
         _zapamietaj_reset_jupiter(nazwa, wynik)
         _cache[nazwa] = scal_kwotowanie(_cache.get(nazwa), wynik)
 
@@ -4022,6 +4140,23 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
             reset_zostalo = round(zostalo, 1)
     cache = _cache.get("Jupiter") or {}
     blad = str(cache.get("blad") or "") if cache.get("nieudane") else ""
+    slad = _jupiter_slad
+    powod = str(slad.get("powod_czekania") or "")
+    moment = nastepne
+    if _ostatnie_zadanie_jupiter is not None:
+        brama = _ostatnie_zadanie_jupiter + INTERWAL_JUPITER_S
+        if moment is None or brama > moment + 0.001:
+            moment = brama
+            if not powod or powod.startswith("harmonogram"):
+                powod = "harmonogram 2 s od ostatniego wysłania"
+    nastepne_za = None if moment is None else round(max(0.0, moment - teraz_mono), 1)
+    nastepne_utc = None
+    if nastepne_za is not None:
+        nastepne_utc = (
+            datetime.now(timezone.utc) + timedelta(seconds=nastepne_za)
+        ).isoformat(timespec="seconds")
+    if not powod and nastepne_za is not None:
+        powod = "harmonogram 2 s"
     return {
         "endpoint": "https://lite-api.jup.ag/price/v3",
         "budzet_na_s": 0.5,
@@ -4032,6 +4167,14 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
         "odpowiedzi_429": _liczniki.get("jupiter_429", 0),
         "ponowienie_za_s": za,
         "ponowienie_utc": ponowienie_utc,
+        "nastepne_zadanie_za_s": nastepne_za,
+        "nastepne_zadanie_utc": nastepne_utc,
+        "powod_czekania": powod,
+        "wyslano_utc": slad.get("wyslano_utc"),
+        "odstep_s": slad.get("odstep_s"),
+        "polaczenie": slad.get("polaczenie") or "",
+        "status": slad.get("status"),
+        "naglowki_limitu": dict(slad.get("naglowki_limitu") or {}),
         "oczekiwanie_reset_s": reset_zostalo,
         "blad_pobrania": blad,
         "ostatnie_udane_utc": _ostatnie_udane.get("Jupiter"),

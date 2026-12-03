@@ -405,6 +405,16 @@ function renderCeny(radar){
   const kiedy = budzet.ponowienie_utc ? " (" + budzet.ponowienie_utc + " UTC)" : "";
   const reset = budzet.oczekiwanie_reset_s == null ? "brak" : budzet.oczekiwanie_reset_s + " s";
   const bladPobrania = budzet.blad_pobrania ? budzet.blad_pobrania : "brak";
+  const wyslanie = budzet.wyslano_utc || "brak";
+  const odstep = budzet.odstep_s == null ? "brak" : plNum(budzet.odstep_s, 3) + " s";
+  const polaczenie = budzet.polaczenie === "ponowione"
+   ? "ponownie użyte"
+   : budzet.polaczenie === "nowe" ? "nowe" : "brak";
+  const status = budzet.status == null ? "brak" : String(budzet.status);
+  const nastepneZa = budzet.nastepne_zadanie_za_s == null
+   ? "brak" : budzet.nastepne_zadanie_za_s + " s";
+  const nastepneKiedy = budzet.nastepne_zadanie_utc
+   ? " (" + budzet.nastepne_zadanie_utc + " UTC)" : "";
   linia.textContent =
    "Jupiter " + (budzet.endpoint || "https://lite-api.jup.ag/price/v3") +
    " · budżet " + (budzet.budzet_na_s ?? 0.5) + "/s, " + (budzet.okno || "5 zapytań na około 10 s") +
@@ -413,6 +423,13 @@ function renderCeny(radar){
    ". Oczekiwanie na reset okna: " + reset +
    ". Błąd pobrania: " + bladPobrania +
    ". Kolejne ponowienie za " + za + kiedy +
+   ". Wysłanie HTTP: " + wyslanie +
+   ", odstęp od poprzedniego: " + odstep +
+   ", połączenie " + polaczenie +
+   ", status " + status +
+   ". Nagłówki limitu: " + naglowkiLimitu(budzet.naglowki_limitu) +
+   ". Następne żądanie za " + nastepneZa + nastepneKiedy +
+   ". Powód czekania: " + (budzet.powod_czekania || "brak") +
    ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") +
    ". Przy ostatnim wolnym slocie czekanie obejmuje x-ratelimit-reset plus " +
    (budzet.zapas_s ?? 1) + " s.";
@@ -491,6 +508,11 @@ function renderPomiar(pomiar){
    ". Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie.";
  }
 }
+function naglowkiLimitu(mapa){
+ const pary = Object.entries(mapa || {});
+ if(!pary.length) return "brak";
+ return pary.map(function(para){ return para[0] + "=" + para[1]; }).join(", ");
+}
 function renderDiagnostyka(diag){
  const linia = document.getElementById("diagnostyka-pobrania");
  if(!linia) return;
@@ -515,9 +537,17 @@ function renderDiagnostyka(diag){
   const rodzaj = item.polaczenie === "ponowione"
    ? ", połączenie ponownie użyte"
    : item.polaczenie === "nowe" ? ", połączenie nowe" : "";
-  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj +
+  const wyslanie = item.wyslano_utc
+   ? ", wysłano " + item.wyslano_utc + ", odstęp " +
+     (item.odstep_s == null ? "brak" : plNum(item.odstep_s, 3) + " s")
+   : "";
+  const status = item.status == null ? "" : ", status " + item.status;
+  const limity = item.naglowki_limitu && Object.keys(item.naglowki_limitu).length
+   ? ", nagłówki " + naglowkiLimitu(item.naglowki_limitu) : "";
+  const powod = item.powod_czekania ? ". Powód czekania: " + item.powod_czekania : "";
+  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj + wyslanie + status +
    ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
-   (item.blad ? " — " + item.blad : "") +
+   (item.blad ? " — " + item.blad : "") + limity + powod +
    (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");
  });
  linia.textContent =
