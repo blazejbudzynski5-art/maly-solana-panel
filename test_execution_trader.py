@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -181,9 +182,9 @@ class TestExecutionTraderPortfel(unittest.TestCase):
         self.assertTrue(sprzedaz["wykonano"])
         po = stanowisko.widok_portfela(_radar_ok())
         self.assertAlmostEqual(po["ilosc_sol"], 0.0)
-        self.assertLess(po["gotowka_usd"], 1000.0)
+        self.assertAlmostEqual(po["gotowka_usd"], 998.0, places=6)
         self.assertGreaterEqual(po["gotowka_usd"], 0.0)
-        self.assertLess(po["wynik_zrealizowany_usd"], 0.0)
+        self.assertAlmostEqual(po["wynik_zrealizowany_usd"], -2.0, places=6)
         self.assertGreater(po["koszty_usd"], widok["koszty_usd"])
 
     def test_brak_konfiguracji_kosztow_blokuje_otwarcie(self):
@@ -368,6 +369,137 @@ class TestExecutionTraderPortfel(unittest.TestCase):
         self.assertLess(widok["gotowka_usd"], 1000.0)
         self.assertTrue(self._sciezka.is_file())
         self.assertNotIn(str(self._sciezka.resolve()), Path(stanowisko.__file__).resolve().parts)
+
+    def test_czesciowa_sprzedaz_liczy_koszt_wejscia(self):
+        os.environ["PANEL_PROWIZJA"] = "0.01"
+        os.environ["PANEL_POSLIZG_SYMULACJI"] = "0.01"
+        stanowisko._portfel_gotowy = False
+        self.assertTrue(self._wykonaj(_decyzja("KUP", 0.05))["wykonano"])
+        czesc = self._wykonaj(_decyzja("SPRZEDAJ", 0.025))
+        self.assertTrue(czesc["wykonano"])
+        po = stanowisko.widok_portfela(_radar_ok())
+        self.assertAlmostEqual(po["ilosc_sol"], 0.25)
+        self.assertAlmostEqual(po["wynik_zrealizowany_usd"], -1.0, places=6)
+        self.assertAlmostEqual(po["gotowka_usd"], 973.4975, places=6)
+        self.assertGreaterEqual(po["gotowka_usd"], 0.0)
+        reszta = self._wykonaj(_decyzja("SPRZEDAJ", 0.05))
+        self.assertTrue(reszta["wykonano"])
+        koniec = stanowisko.widok_portfela(_radar_ok())
+        self.assertAlmostEqual(koniec["ilosc_sol"], 0.0)
+        self.assertAlmostEqual(koniec["gotowka_usd"], 998.0, places=6)
+        self.assertAlmostEqual(koniec["wynik_zrealizowany_usd"], -2.0, places=6)
+
+    def test_kwota_niezgodna_z_udzialem_i_kapitalem(self):
+        wiersz = _decyzja("KUP", 0.05)
+        wiersz["kwota_usd"] = "900"
+        wynik = self._wykonaj(wiersz)
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("udziałem", wynik["powod"])
+        widok = stanowisko.widok_portfela(_radar_ok())
+        self.assertAlmostEqual(widok["gotowka_usd"], 1000.0)
+        self.assertAlmostEqual(widok["ilosc_sol"], 0.0)
+
+    def test_zastosowany_poslizg_nie_moze_przekroczyc_limitu(self):
+        os.environ["PANEL_PROWIZJA"] = "0"
+        os.environ["PANEL_POSLIZG_SYMULACJI"] = "0.02"
+        wiersz = _decyzja("KUP", 0.05)
+        self.assertAlmostEqual(float(wiersz["poslizg_max"]), 0.015)
+        wynik = self._wykonaj(wiersz)
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("1,5%", wynik["powod"])
+        widok = stanowisko.widok_portfela(_radar_ok())
+        self.assertAlmostEqual(widok["ilosc_sol"], 0.0)
+        self.assertAlmostEqual(widok["gotowka_usd"], 1000.0)
+
+    def test_stare_przechodzi_nie_wykonuje_po_dziesieciu_sekundach(self):
+        teraz = time.monotonic()
+        stare = _radar_ok(teraz=teraz, wiek=0.2)
+        self.assertEqual(stare["validator"]["kontrola"], "PRZECHODZI")
+        zapis_cache = dict(stanowisko._cache)
+        for nazwa, host in (
+            ("Jupiter", "lite-api.jup.ag"),
+            ("Binance", "binance"),
+            ("OKX", "okx"),
+            ("Kraken", "kraken"),
+        ):
+            stanowisko._cache[nazwa] = _swieze(100.0, host, teraz, wiek=10.0)
+        try:
+            przed_http = stanowisko._liczniki["pobrania"]
+            wynik = execution_trader(
+                _decyzja("KUP", 0.05),
+                radar=stare,
+                shield=_shield_bazowy(),
+                kapital=1000.0,
+                sciezka=self._sciezka,
+                czytaj_stan=True,
+            )
+            self.assertFalse(wynik["wykonano"])
+            self.assertIn("nieświeża", wynik["powod"])
+            self.assertEqual(stanowisko._liczniki["pobrania"], przed_http)
+            widok = stanowisko.widok_portfela(_radar_ok())
+            self.assertAlmostEqual(widok["ilosc_sol"], 0.0)
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(zapis_cache)
+
+    def test_niepelny_stan_bez_wykonane_id_blokuje(self):
+        self.assertTrue(self._wykonaj(_decyzja("KUP", 0.05))["wykonano"])
+        dane = json.loads(self._sciezka.read_text(encoding="utf-8"))
+        self.assertIn("wykonane_id", dane)
+        del dane["wykonane_id"]
+        self._sciezka.write_text(json.dumps(dane), encoding="utf-8")
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
+        stanowisko._laduj_portfel(self._sciezka, wymus=True)
+        self.assertTrue(stanowisko._portfel_blad)
+        self.assertIsNone(stanowisko._portfel)
+        wynik = self._wykonaj(_decyzja("KUP", 0.10))
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("zablokowane", wynik["powod"])
+
+    def test_niepelny_stan_bez_wersji_blokuje(self):
+        self.assertTrue(self._wykonaj(_decyzja("KUP", 0.05))["wykonano"])
+        dane = json.loads(self._sciezka.read_text(encoding="utf-8"))
+        del dane["wersja"]
+        self._sciezka.write_text(json.dumps(dane), encoding="utf-8")
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
+        wynik = self._wykonaj(_decyzja("SPRZEDAJ", 0.05))
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("zablokowane", wynik["powod"])
+        self.assertIsNone(stanowisko._portfel)
+
+    def test_dwa_rowoczesne_wywolania_tego_samego_id(self):
+        wiersz = _decyzja("KUP", 0.05)
+        wyniki = [None, None]
+        bariera = threading.Barrier(2)
+
+        def run(indeks):
+            bariera.wait(timeout=2)
+            wyniki[indeks] = self._wykonaj(wiersz)
+
+        watki = [
+            threading.Thread(target=run, args=(0,)),
+            threading.Thread(target=run, args=(1,)),
+        ]
+        for watek in watki:
+            watek.start()
+        for watek in watki:
+            watek.join(timeout=5)
+            self.assertFalse(watek.is_alive())
+        self.assertTrue(all(item is not None for item in wyniki))
+        wykonane = [item for item in wyniki if item["wykonano"]]
+        pominiete = [item for item in wyniki if not item["wykonano"]]
+        self.assertEqual(len(wykonane), 1)
+        self.assertEqual(len(pominiete), 1)
+        self.assertIn("już wykonana", pominiete[0]["powod"])
+        widok = stanowisko.widok_portfela(_radar_ok())
+        self.assertAlmostEqual(widok["ilosc_sol"], 0.5)
+        self.assertAlmostEqual(widok["gotowka_usd"], 950.0)
+        dane = json.loads(self._sciezka.read_text(encoding="utf-8"))
+        self.assertEqual(dane["wykonane_id"].count(wiersz["id_decyzji"]), 1)
 
 
 if __name__ == "__main__":
