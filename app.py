@@ -197,14 +197,24 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
-<p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
 <div class="card" id="risk-karta">Risk Engine: ładowanie limitów.</div>
+<div class="card" id="execution-karta">ExecutionTrader: ładowanie wykonania symulacyjnego.</div>
+<div class="card" id="portfel-karta">Portfolio Manager: ładowanie portfela symulacyjnego.</div>
 </div>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
+<h2>Portfel symulacyjny SOL</h2>
+<p class="muted">Osobny portfel DRY_RUN. Kapitał początkowy z PANEL_KAPITAL_USD. ExecutionTrader otwiera jedną pozycję SOL. SPRZEDAJ sprzedaje tylko posiadane SOL i nie otwiera shorta. Zlecenie próbne zostaje w dzienniku i nie zmienia salda. Stan portfela jest poza repozytorium. Wypłaty zablokowane.</p>
+<div class="scroll"><table>
+<thead><tr>
+<th>Gotówka USD</th><th>Ilość SOL</th><th>Cena wejścia</th>
+<th>Wartość pozycji</th><th>Niezrealizowany</th><th>Zrealizowany</th><th>Koszty</th>
+</tr></thead>
+<tbody id="portfel-tabela"></tbody></table></div>
 <h2>Cena SOL</h2>
 <div class="scroll"><table>
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
@@ -398,6 +408,58 @@ function renderKontrole(data){
    + ". Wypłaty " + (risk.wyplaty || "ZAKAZANE")
    + ". WYSLANO_ON_CHAIN=" + (risk.wyslano_on_chain || "nie") + ".";
  }
+ const execution = data.execution || {};
+ const executionKarta = document.getElementById("execution-karta");
+ if(executionKarta){
+  executionKarta.textContent = "ExecutionTrader: " + (execution.kontrola || "CZEKA") + ". "
+   + (execution.powod || "Czeka na zatwierdzoną decyzję KUP albo SPRZEDAJ SOL.")
+   + " Bez nowych zapytań HTTP."
+   + " Wypłaty " + (execution.wyplaty || "ZAKAZANE")
+   + ". WYSLANO_ON_CHAIN=" + (execution.wyslano_on_chain || "nie") + ".";
+ }
+ const portfel = data.portfel || {};
+ const portfelKarta = document.getElementById("portfel-karta");
+ if(portfelKarta){
+  const koszty = portfel.koszty_skonfigurowane
+   ? ("prowizja " + plPct(portfel.prowizja) + ", poślizg " + plPct(portfel.poslizg))
+   : "brak konfiguracji kosztów — nowe otwarcia zablokowane";
+  portfelKarta.textContent = portfel.blokada
+   ? ("Portfolio Manager: BLOKADA. " + (portfel.blad || "Błąd odczytu stanu.")
+      + " Saldo nie zostało zresetowane. Wypłaty ZAKAZANE. WYSLANO_ON_CHAIN=nie.")
+   : ("Portfolio Manager: gotówka " + plNum(portfel.gotowka_usd, 2) + " USD"
+      + ", SOL " + plNum(portfel.ilosc_sol, 6)
+      + ", wejście " + plNum(portfel.cena_wejscia, 4)
+      + ", wartość " + plNum(portfel.wartosc_pozycji_usd, 2)
+      + ", niezrealizowany " + plNum(portfel.wynik_niezrealizowany_usd, 2)
+      + ", zrealizowany " + plNum(portfel.wynik_zrealizowany_usd, 2)
+      + ", koszty " + plNum(portfel.koszty_usd, 2)
+      + ". " + koszty
+      + ". Wypłaty " + (portfel.wyplaty || "ZAKAZANE")
+      + ". WYSLANO_ON_CHAIN=" + (portfel.wyslano_on_chain || "nie") + ".");
+ }
+ renderPortfelTabela(portfel);
+}
+function renderPortfelTabela(portfel){
+ const body = document.getElementById("portfel-tabela");
+ if(!body) return;
+ body.replaceChildren();
+ const tr = document.createElement("tr");
+ if(portfel && portfel.blokada){
+  const td = document.createElement("td");
+  td.colSpan = 7;
+  td.textContent = portfel.blad || "Błąd odczytu stanu portfela. Wykonanie zablokowane.";
+  tr.appendChild(td);
+  body.appendChild(tr);
+  return;
+ }
+ cell(tr, plNum(portfel.gotowka_usd, 2));
+ cell(tr, plNum(portfel.ilosc_sol, 6));
+ cell(tr, plNum(portfel.cena_wejscia, 4));
+ cell(tr, plNum(portfel.wartosc_pozycji_usd, 2));
+ cell(tr, plNum(portfel.wynik_niezrealizowany_usd, 2));
+ cell(tr, plNum(portfel.wynik_zrealizowany_usd, 2));
+ cell(tr, plNum(portfel.koszty_usd, 2));
+ body.appendChild(tr);
 }
 function renderAgenci(list){
  const cards = document.getElementById("agenci");
@@ -706,7 +768,8 @@ async function refreshDesk(){
    " | CoinGecko " + (data.coingecko_co_ms ?? "brak") + " ms" +
    " | takt " + (data.cykl_ms ?? "brak") + " ms" +
    " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
-   " | wypłaty " + (limity.wyplaty || "ZAKAZANE");
+   " | wypłaty " + (limity.wyplaty || "ZAKAZANE") +
+   " | WYSLANO_ON_CHAIN=" + (limity.wyslano_on_chain || "nie");
   const ocena = document.getElementById("ocena-czas");
   ocena.textContent =
    "Ostatnia ocena monet: " + (data.ostatnia_ocena || "jeszcze trwa") +

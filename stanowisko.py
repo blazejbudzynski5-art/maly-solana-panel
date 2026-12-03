@@ -3,8 +3,10 @@
 Osiem agentów porównuje cenę SOL i ocenia monety. Validator sprawdza
 poprawność, błędy i świeżość czterech cen używanych do decyzji SOL.
 Risk Engine spina Shield i Tripwire: wyłącznie KUP albo SPRZEDAJ,
-35% kapitału, poślizg 1,5%, stop-loss −5%. Każda taka decyzja
-ląduje w dzienniku z uzasadnieniem.
+35% kapitału, poślizg 1,5%, stop-loss −5%. ExecutionTrader wykonuje
+zatwierdzone KUP i SPRZEDAJ wyłącznie na osobnym portfelu
+symulacyjnym. Portfolio Manager trzyma gotówkę, SOL i wynik.
+Każda taka decyzja ląduje w dzienniku z uzasadnieniem.
 
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
@@ -33,6 +35,7 @@ import socket
 import ssl
 import threading
 import time
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -147,6 +150,8 @@ AGENCI = (
     "Tripwire",
     "Risk Engine",
     "Harvest",
+    "ExecutionTrader",
+    "Portfolio Manager",
     "Pulse",
     "Conductor",
 )
@@ -195,6 +200,9 @@ _liczniki = {
 _ostatnie_udane: dict[str, str] = {}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
+_portfel: dict | None = None
+_portfel_gotowy = False
+_portfel_blad = ""
 _cooldown: dict[tuple[str, str], float] = {}
 _stany_kont: dict[str, dict[str, float]] = {}
 _state: dict = {
@@ -229,6 +237,16 @@ def sciezka_dziennika() -> Path:
     )
 
 
+def sciezka_portfela() -> Path:
+    """Stan portfela symulacyjnego. Zostaje poza repozytorium."""
+    return Path(
+        _from_env(
+            "PANEL_PORTFEL",
+            str(Path.home() / "maly-solana-panel/historia/portfel.json"),
+        )
+    )
+
+
 def katalog_skanera() -> Path:
     return Path(_from_env("PANEL_BASE_DIR", "/home/maly/trading-bots/solana-scanner"))
 
@@ -239,6 +257,30 @@ def kapital_usd() -> float:
     if value is None or value <= 0:
         return KAPITAL_DOMYSLNY
     return value
+
+
+def _koszt_z_env(nazwa: str) -> float | None:
+    """Jawna liczba kosztu. Pusta albo błędna wartość to brak konfiguracji."""
+    raw = os.environ.get(nazwa)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    value = _liczba(raw)
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def koszty_symulacji() -> tuple[float | None, float | None]:
+    """Prowizja i poślizg portfela. Oba muszą być ustawione, żeby otworzyć pozycję."""
+    return _koszt_z_env("PANEL_PROWIZJA"), _koszt_z_env("PANEL_POSLIZG_SYMULACJI")
+
+
+def koszty_skonfigurowane() -> bool:
+    prowizja, poslizg = koszty_symulacji()
+    return prowizja is not None and poslizg is not None
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -3242,6 +3284,7 @@ def _wiersz_decyzji(moneta, akcja, udzial, kwota, status, uzasadnienie, stop=STO
         "status": status,
         "wyslano_on_chain": WYSLANO_ON_CHAIN,
         "uzasadnienie": uzasadnienie,
+        "id_decyzji": uuid.uuid4().hex,
     }
 
 
@@ -3287,6 +3330,524 @@ def _moneta_sol() -> dict:
 def _radar_sol() -> dict:
     with _lock:
         return dict(_state.get("radar") or {})
+
+
+def id_decyzji(wiersz: dict | None) -> str:
+    wiersz = wiersz or {}
+    gotowe = str(wiersz.get("id_decyzji") or "").strip()
+    if gotowe:
+        return gotowe
+    return "|".join(
+        str(wiersz.get(pole) or "")
+        for pole in (
+            "czas_utc",
+            "moneta",
+            "akcja",
+            "udzial_kapitalu",
+            "kwota_usd",
+            "status",
+        )
+    )
+
+
+def _pieniadze(value: float) -> float:
+    return round(float(value), 10)
+
+
+def _stan_portfela_pusty(kapital: float | None = None) -> dict:
+    kapital_f = _liczba(kapital) if kapital is not None else kapital_usd()
+    if kapital_f is None or kapital_f <= 0:
+        kapital_f = KAPITAL_DOMYSLNY
+    return {
+        "wersja": 1,
+        "gotowka_usd": _pieniadze(kapital_f),
+        "ilosc_sol": 0.0,
+        "cena_wejscia": None,
+        "zrealizowany_usd": 0.0,
+        "koszty_usd": 0.0,
+        "kapital_poczatkowy": _pieniadze(kapital_f),
+        "wykonane_id": [],
+    }
+
+
+def _poprawny_stan_portfela(dane) -> dict | None:
+    if not isinstance(dane, dict):
+        return None
+    gotowka = _liczba(dane.get("gotowka_usd"))
+    ilosc = _liczba(dane.get("ilosc_sol"))
+    zrealizowany = _liczba(dane.get("zrealizowany_usd"))
+    koszty = _liczba(dane.get("koszty_usd"))
+    kapital = _liczba(dane.get("kapital_poczatkowy"))
+    if None in (gotowka, ilosc, zrealizowany, koszty, kapital):
+        return None
+    if gotowka < -1e-12 or ilosc < -1e-12 or koszty < -1e-12 or kapital <= 0:
+        return None
+    cena = dane.get("cena_wejscia")
+    if cena is None or cena == "":
+        cena_f = None
+    else:
+        cena_f = _liczba(cena)
+        if cena_f is None or cena_f <= 0:
+            return None
+    if ilosc > 1e-12 and cena_f is None:
+        return None
+    ids = dane.get("wykonane_id")
+    if ids is None:
+        ids = []
+    if not isinstance(ids, list) or any(not isinstance(item, str) or not item for item in ids):
+        return None
+    return {
+        "wersja": 1,
+        "gotowka_usd": _pieniadze(max(0.0, gotowka)),
+        "ilosc_sol": _pieniadze(max(0.0, ilosc)),
+        "cena_wejscia": None if cena_f is None else _pieniadze(cena_f),
+        "zrealizowany_usd": _pieniadze(zrealizowany),
+        "koszty_usd": _pieniadze(max(0.0, koszty)),
+        "kapital_poczatkowy": _pieniadze(kapital),
+        "wykonane_id": list(ids),
+    }
+
+
+def zapisz_portfel(stan: dict, sciezka: Path | None = None) -> None:
+    sciezka = sciezka or sciezka_portfela()
+    sciezka.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sciezka.with_name(sciezka.name + ".tmp")
+    tekst = json.dumps(stan, ensure_ascii=False, indent=2)
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(tekst)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(sciezka)
+
+
+def _laduj_portfel(sciezka: Path | None = None, *, wymus: bool = False) -> None:
+    """Odczyt stanu. Uszkodzony plik blokuje wykonanie i nie resetuje salda."""
+    global _portfel, _portfel_gotowy, _portfel_blad
+    if _portfel_gotowy and not wymus:
+        return
+    sciezka = sciezka or sciezka_portfela()
+    if not sciezka.is_file():
+        with _lock:
+            if not _portfel_gotowy or wymus:
+                _portfel = _stan_portfela_pusty()
+                _portfel_blad = ""
+                _portfel_gotowy = True
+        return
+    try:
+        tekst = sciezka.read_text(encoding="utf-8")
+        dane = json.loads(tekst)
+        stan = _poprawny_stan_portfela(dane)
+        if stan is None:
+            raise ValueError("uszkodzony stan portfela")
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError) as error:
+        with _lock:
+            _portfel_blad = (
+                "Błąd odczytu stanu portfela: "
+                + str(error)
+                + ". Wykonanie zablokowane. Saldo nie zostało zresetowane."
+            )
+            _portfel_gotowy = True
+        return
+    with _lock:
+        _portfel = stan
+        _portfel_blad = ""
+        _portfel_gotowy = True
+
+
+def _ustaw_execution(kontrola: str, powod: str, stan: str, wykonano: bool = False) -> None:
+    _state["execution"] = {
+        "kontrola": kontrola,
+        "powod": powod,
+        "wykonano": wykonano,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "wyplaty": "ZAKAZANE",
+    }
+    _ustaw_agenta("ExecutionTrader", stan, "Kontrola " + kontrola + ". " + powod)
+
+
+def _ustaw_portfel_agenta(widok: dict) -> None:
+    if widok.get("blokada"):
+        _ustaw_agenta(
+            "Portfolio Manager",
+            "BLAD",
+            widok.get("blad") or "Błąd odczytu stanu portfela. Wykonanie zablokowane.",
+        )
+        return
+    gotowka = _fmt_usd(widok.get("gotowka_usd"))
+    ilosc = widok.get("ilosc_sol")
+    ilosc_txt = "brak" if ilosc is None else f"{ilosc:.6f}".replace(".", ",") + " SOL"
+    _ustaw_agenta(
+        "Portfolio Manager",
+        "AKTYWNY",
+        "Gotówka "
+        + gotowka
+        + ", ilość "
+        + ilosc_txt
+        + ", wynik zrealizowany "
+        + _fmt_usd(widok.get("wynik_zrealizowany_usd"))
+        + ". Wypłata zablokowana.",
+    )
+
+
+def widok_portfela(radar: dict | None = None) -> dict:
+    """Widok portfela symulacyjnego. Nie woła HTTP."""
+    _laduj_portfel()
+    prowizja, poslizg = koszty_symulacji()
+    with _lock:
+        blad = _portfel_blad
+        stan = None if _portfel is None else dict(_portfel)
+        if radar is None:
+            radar = dict(_state.get("radar") or {})
+    mark = _liczba((radar or {}).get("jupiter"))
+    baza = {
+        "prowizja": prowizja,
+        "poslizg": poslizg,
+        "koszty_skonfigurowane": prowizja is not None and poslizg is not None,
+        "wyplaty": "ZAKAZANE",
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "symulacja": True,
+    }
+    if blad or stan is None:
+        return {
+            **baza,
+            "blokada": True,
+            "blad": blad or "Błąd odczytu stanu portfela. Wykonanie zablokowane.",
+            "gotowka_usd": None,
+            "ilosc_sol": None,
+            "cena_wejscia": None,
+            "wartosc_pozycji_usd": None,
+            "wynik_niezrealizowany_usd": None,
+            "wynik_zrealizowany_usd": None,
+            "koszty_usd": None,
+            "kapital_poczatkowy": None,
+            "wykonane": 0,
+        }
+    ilosc = float(stan["ilosc_sol"])
+    wartosc = None if mark is None else _pieniadze(ilosc * mark)
+    niezrealizowany = None
+    if mark is not None and stan["cena_wejscia"] is not None:
+        niezrealizowany = _pieniadze((mark - float(stan["cena_wejscia"])) * ilosc)
+    elif ilosc <= 1e-12:
+        niezrealizowany = 0.0
+    return {
+        **baza,
+        "blokada": False,
+        "blad": "",
+        "gotowka_usd": stan["gotowka_usd"],
+        "ilosc_sol": stan["ilosc_sol"],
+        "cena_wejscia": stan["cena_wejscia"],
+        "wartosc_pozycji_usd": wartosc,
+        "wynik_niezrealizowany_usd": niezrealizowany,
+        "wynik_zrealizowany_usd": stan["zrealizowany_usd"],
+        "koszty_usd": stan["koszty_usd"],
+        "kapital_poczatkowy": stan["kapital_poczatkowy"],
+        "wykonane": len(stan.get("wykonane_id") or []),
+    }
+
+
+def _decyzja_probna(wiersz: dict) -> bool:
+    if wiersz.get("_probne"):
+        return True
+    tekst = str(wiersz.get("uzasadnienie") or "")
+    return "Zlecenie próbne" in tekst
+
+
+def _wynik_execution(
+    *,
+    wykonano: bool,
+    powod: str,
+    wiersz: dict,
+    kontrola: str,
+    stan_agenta: str,
+    ilosc: float | None = None,
+    cena_fill: float | None = None,
+) -> dict:
+    _ustaw_execution(kontrola, powod, stan_agenta, wykonano=wykonano)
+    return {
+        "wykonano": wykonano,
+        "akcja": str(wiersz.get("akcja") or ""),
+        "powod": powod,
+        "id_decyzji": id_decyzji(wiersz),
+        "ilosc_sol": ilosc,
+        "cena_fill": cena_fill,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "kontrola": kontrola,
+    }
+
+
+def execution_trader(
+    wiersz: dict,
+    *,
+    radar: dict | None = None,
+    shield: dict | None = None,
+    kapital: float | None = None,
+    sciezka: Path | None = None,
+    czytaj_stan: bool = True,
+) -> dict:
+    """Wykonuje zatwierdzone KUP/SPRZEDAJ SOL na portfelu symulacyjnym.
+
+    Korzysta z bieżącego radaru, Shield i Risk Engine. Nie wysyła HTTP
+    i nie rusza dziennika. Zlecenie próbne nie zmienia salda.
+    """
+    global _portfel, _portfel_gotowy, _portfel_blad
+    _laduj_portfel(sciezka)
+    with _lock:
+        blad = _portfel_blad
+        stan = None if _portfel is None else dict(_portfel)
+        if czytaj_stan:
+            if radar is None:
+                radar = dict(_state.get("radar") or {})
+            if shield is None:
+                moneta = None
+                for item in _state.get("monety") or []:
+                    if item.get("bazowy"):
+                        moneta = item
+                        break
+                if moneta is not None:
+                    shield = dict(moneta.get("shield") or {}) or None
+        if kapital is None:
+            kapital = stan["kapital_poczatkowy"] if stan else kapital_usd()
+    radar = radar or {}
+    wiersz = wiersz or {}
+
+    def wynik(wykonano, powod, kontrola, stan_agenta, ilosc=None, cena_fill=None):
+        with _lock:
+            return _wynik_execution(
+                wykonano=wykonano,
+                powod=powod,
+                wiersz=wiersz,
+                kontrola=kontrola,
+                stan_agenta=stan_agenta,
+                ilosc=ilosc,
+                cena_fill=cena_fill,
+            )
+
+    if blad or stan is None:
+        return wynik(
+            False,
+            blad or "Błąd odczytu stanu portfela. Wykonanie zablokowane.",
+            "BLOKADA",
+            "BLOKADA",
+        )
+    if str(wiersz.get("moneta") or "") != "SOL":
+        return wynik(False, "ExecutionTrader obsługuje wyłącznie SOL.", "POMINIETO", "CZEKA")
+    if str(wiersz.get("akcja") or "").strip().upper() in ZAKAZANE_AKCJE:
+        return wynik(
+            False,
+            "Nigdy nie wypłacamy środków. Tej operacji nie ma w stanowisku.",
+            "BLOKADA",
+            "BLOKADA",
+        )
+    akcja = str(wiersz.get("akcja") or "").strip().upper()
+    if akcja not in AKCJE_HANDLOWE:
+        return wynik(False, "Dozwolone są tylko KUP i SPRZEDAJ.", "BLOKADA", "BLOKADA")
+    if str(wiersz.get("status") or "") != "ZATWIERDZONA_NIEWYSLANA":
+        return wynik(
+            False,
+            "ExecutionTrader wykonuje wyłącznie zatwierdzone, niewysłane decyzje.",
+            "POMINIETO",
+            "CZEKA",
+        )
+    if str(wiersz.get("wyslano_on_chain") or WYSLANO_ON_CHAIN) != WYSLANO_ON_CHAIN:
+        return wynik(
+            False,
+            "WYSLANO_ON_CHAIN zostaje nie. ExecutionTrader nie wysyła na sieć.",
+            "BLOKADA",
+            "BLOKADA",
+        )
+    identyfikator = id_decyzji(wiersz)
+    if identyfikator and identyfikator in (stan.get("wykonane_id") or []):
+        return wynik(
+            False,
+            "Ta decyzja była już wykonana. Ponowne wypełnienie pominięte.",
+            "POMINIETO",
+            "AKTYWNY",
+        )
+    if _decyzja_probna(wiersz):
+        return wynik(
+            False,
+            "Zlecenie próbne testuje dziennik i nie zmienia portfela.",
+            "POMINIETO",
+            "CZEKA",
+        )
+
+    powod_danych = ""
+    kontrola = (radar.get("validator") or {}).get("kontrola")
+    if kontrola != "PRZECHODZI":
+        powod_danych = _blokada_danych_sol(radar) or "Validator blokuje dane SOL."
+    if powod_danych:
+        return wynik(False, powod_danych, "BLOKADA", "BLOKADA")
+
+    udzial = _liczba(wiersz.get("udzial_kapitalu"))
+    kwota = _liczba(wiersz.get("kwota_usd"))
+    poslizg_zlecenia = _liczba(wiersz.get("poslizg_max"))
+    stop = _liczba(wiersz.get("stop_loss"))
+    if poslizg_zlecenia is None:
+        poslizg_zlecenia = MAX_POSLIZG
+    if stop is None:
+        stop = STOP_LOSS
+    if udzial is None or kwota is None:
+        return wynik(False, "Kwota albo udział nie jest skończoną liczbą dodatnią.", "BLOKADA", "BLOKADA")
+    dozwolony, udzial_zapis, kwota_zapis, bramka = risk_engine(
+        {
+            "akcja": akcja,
+            "udzial": udzial,
+            "poslizg": poslizg_zlecenia,
+            "stop": stop,
+        },
+        shield,
+        udzial,
+        kwota,
+        nazwa="SOL",
+    )
+    if not dozwolony:
+        return wynik(
+            False,
+            bramka.get("powod") or "Risk Engine zatrzymuje wykonanie.",
+            "BLOKADA",
+            "BLOKADA",
+        )
+
+    cena = _liczba(radar.get("jupiter"))
+    if cena is None or cena <= 0:
+        return wynik(False, "Brak dodatniej ceny Jupitera do wykonania.", "BLOKADA", "BLOKADA")
+
+    prowizja, poslizg = koszty_symulacji()
+    otwarta = float(stan["ilosc_sol"]) > 1e-12
+    if akcja == "KUP":
+        if otwarta:
+            return wynik(
+                False,
+                "Pozycja SOL jest już otwarta. Kolejne KUP pominięte.",
+                "POMINIETO",
+                "AKTYWNY",
+            )
+        if prowizja is None or poslizg is None:
+            return wynik(
+                False,
+                "Brak konfiguracji prowizji i poślizgu symulacji. Nowe otwarcie zablokowane.",
+                "BLOKADA",
+                "BLOKADA",
+            )
+        qty = _pieniadze(kwota_zapis / cena)
+        fill = _pieniadze(cena * (1.0 + poslizg))
+        notional = _pieniadze(qty * fill)
+        prowizja_usd = _pieniadze(notional * prowizja)
+        koszt_poslizgu = _pieniadze(qty * cena * poslizg)
+        wydatek = _pieniadze(notional + prowizja_usd)
+        if qty <= 0 or wydatek <= 0:
+            return wynik(False, "Rozmiar transakcji musi być dodatni.", "BLOKADA", "BLOKADA")
+        if float(stan["gotowka_usd"]) + 1e-12 < wydatek:
+            return wynik(
+                False,
+                "Brak gotówki na otwarcie pozycji. Gotówka nie spada poniżej zera.",
+                "BLOKADA",
+                "BLOKADA",
+            )
+        nowa_gotowka = _pieniadze(float(stan["gotowka_usd"]) - wydatek)
+        if nowa_gotowka < -1e-12:
+            return wynik(
+                False,
+                "Brak gotówki na otwarcie pozycji. Gotówka nie spada poniżej zera.",
+                "BLOKADA",
+                "BLOKADA",
+            )
+        if nowa_gotowka < 0:
+            nowa_gotowka = 0.0
+        stan["gotowka_usd"] = nowa_gotowka
+        stan["ilosc_sol"] = qty
+        stan["cena_wejscia"] = fill
+        stan["koszty_usd"] = _pieniadze(float(stan["koszty_usd"]) + prowizja_usd + koszt_poslizgu)
+        stan["wykonane_id"] = list(stan.get("wykonane_id") or []) + [identyfikator]
+        powod = (
+            "Otwarto jedną pozycję SOL. Fill "
+            + _fmt_usd(fill)
+            + ", ilość "
+            + f"{qty:.6f}".replace(".", ",")
+            + " SOL. WYSLANO_ON_CHAIN=nie."
+        )
+    else:
+        if not otwarta:
+            return wynik(
+                False,
+                "Brak pozycji SOL. SPRZEDAJ nie otwiera shorta.",
+                "POMINIETO",
+                "AKTYWNY",
+            )
+        if prowizja is None:
+            prowizja = 0.0
+        if poslizg is None:
+            poslizg = 0.0
+        qty_zlecenie = _pieniadze(kwota_zapis / cena)
+        qty = min(float(stan["ilosc_sol"]), qty_zlecenie)
+        if qty <= 1e-12:
+            return wynik(
+                False,
+                "Brak posiadanego SOL do sprzedaży.",
+                "POMINIETO",
+                "AKTYWNY",
+            )
+        fill = _pieniadze(cena * (1.0 - poslizg))
+        if fill <= 0:
+            return wynik(False, "Cena fill po poślizgu nie jest dodatnia.", "BLOKADA", "BLOKADA")
+        notional = _pieniadze(qty * fill)
+        prowizja_usd = _pieniadze(notional * prowizja)
+        wplyw = _pieniadze(notional - prowizja_usd)
+        nowa_gotowka = _pieniadze(float(stan["gotowka_usd"]) + wplyw)
+        if nowa_gotowka < -1e-12:
+            return wynik(
+                False,
+                "Gotówka nie może spaść poniżej zera.",
+                "BLOKADA",
+                "BLOKADA",
+            )
+        if nowa_gotowka < 0:
+            nowa_gotowka = 0.0
+        koszt_poslizgu = _pieniadze(qty * cena * poslizg)
+        wejscie = float(stan["cena_wejscia"] or 0.0)
+        stan["zrealizowany_usd"] = _pieniadze(
+            float(stan["zrealizowany_usd"]) + (fill - wejscie) * qty - prowizja_usd
+        )
+        stan["gotowka_usd"] = nowa_gotowka
+        pozostalo = _pieniadze(float(stan["ilosc_sol"]) - qty)
+        if pozostalo <= 1e-12:
+            stan["ilosc_sol"] = 0.0
+            stan["cena_wejscia"] = None
+        else:
+            stan["ilosc_sol"] = pozostalo
+        stan["koszty_usd"] = _pieniadze(float(stan["koszty_usd"]) + prowizja_usd + koszt_poslizgu)
+        stan["wykonane_id"] = list(stan.get("wykonane_id") or []) + [identyfikator]
+        powod = (
+            "Sprzedano posiadane SOL. Fill "
+            + _fmt_usd(fill)
+            + ", ilość "
+            + f"{qty:.6f}".replace(".", ",")
+            + " SOL. WYSLANO_ON_CHAIN=nie."
+        )
+
+    try:
+        zapisz_portfel(stan, sciezka)
+    except OSError as error:
+        return wynik(
+            False,
+            "Zapis stanu portfela nie powiódł się: " + str(error) + ". Saldo nie zostało zmienione.",
+            "BLOKADA",
+            "BLAD",
+        )
+    with _lock:
+        _portfel = dict(stan)
+        _portfel_blad = ""
+        _portfel_gotowy = True
+        _ustaw_portfel_agenta(widok_portfela(radar))
+        return _wynik_execution(
+            wykonano=True,
+            powod=powod,
+            wiersz=wiersz,
+            kontrola="WYKONANO",
+            stan_agenta="AKTYWNY",
+            ilosc=stan["ilosc_sol"] if akcja == "KUP" else qty,
+            cena_fill=fill,
+        )
 
 
 def zlecenie_probne(
@@ -3370,6 +3931,7 @@ def zlecenie_probne(
         "ZATWIERDZONA" if dozwolony else "ODRZUCONA",
         uzasadnienie,
     )
+    wiersz["_probne"] = True
     return zapisz_decyzje(wiersz, sciezka)
 
 
@@ -4011,7 +4573,7 @@ def _przelicz_werdykt(radar: dict) -> str:
     kierunek = "kupna na Jupiterze" if luka < 0 else "sprzedaży na Jupiterze"
     return (
         f"Conductor: luka {_fmt_pct(luka)} przekracza próg. Kierunek {kierunek} "
-        "przechodzi przez Shield i Tripwire. Wypłata środków jest zablokowana."
+        "przechodzi przez Shield, Tripwire i ExecutionTrader. Wypłata środków jest zablokowana."
     )
 
 
@@ -4266,12 +4828,14 @@ def _petla_cen() -> None:
                 _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
         if decyzja is not None:
             try:
-                zapisz_decyzje(decyzja)
+                zapisana = zapisz_decyzje(decyzja)
                 with _lock:
                     _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
             except OSError as error:
                 with _lock:
                     _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
+            else:
+                execution_trader(zapisana)
         zostalo = INTERWAL_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
@@ -4300,6 +4864,7 @@ def start(otwieracz=None, oceny: bool = True) -> None:
         _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ceny")
         _started = True
         _laduj_dziennik()
+        _laduj_portfel()
         ceny = threading.Thread(
             target=_petla_cen,
             name="stanowisko-ceny",
@@ -4406,9 +4971,9 @@ def budzet_jupiter(teraz_mono: float | None = None) -> dict:
 
 def snapshot() -> dict:
     _laduj_dziennik()
+    _laduj_portfel()
     with _lock:
         radar = _state.get("radar") or {}
-        agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
         monety = [dict(item) for item in (_state.get("monety") or [])]
         dziennik = list(_dziennik[-20:])
         if monety and monety[0].get("bazowy") and radar.get("luka") is not None:
@@ -4439,6 +5004,19 @@ def snapshot() -> dict:
             "wyplaty": "ZAKAZANE",
             "wyslano_on_chain": WYSLANO_ON_CHAIN,
         })
+        execution = dict(_state.get("execution") or {
+            "kontrola": "CZEKA",
+            "powod": (
+                "Czeka na zatwierdzoną decyzję KUP albo SPRZEDAJ SOL. "
+                "Bez nowych zapytań HTTP. Wypłata zablokowana."
+            ),
+            "wykonano": False,
+            "wyslano_on_chain": WYSLANO_ON_CHAIN,
+            "wyplaty": "ZAKAZANE",
+        })
+        portfel = widok_portfela(radar)
+        _ustaw_portfel_agenta(portfel)
+        agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
@@ -4468,6 +5046,8 @@ def snapshot() -> dict:
         "pomiar_swiezosci": pomiar,
         "diagnostyka_pobrania": diagnostyka,
         "risk": risk,
+        "execution": execution,
+        "portfel": portfel,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
