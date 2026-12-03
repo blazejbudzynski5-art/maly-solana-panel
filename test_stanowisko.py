@@ -108,6 +108,14 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._zamknij_utrzymane()
         stanowisko._ostatnie_zadanie_kraken = None
         stanowisko._ostatnie_zadanie_jupiter = None
+        stanowisko._jupiter_slad = {
+            "wyslano_utc": None,
+            "odstep_s": None,
+            "polaczenie": "",
+            "status": None,
+            "naglowki_limitu": {},
+            "powod_czekania": "",
+        }
         self._cg_env = {}
         for nazwa in (
             "COINGECKO_API_KEY",
@@ -2583,7 +2591,8 @@ class TestStanowisko(unittest.TestCase):
                             ).encode()
                         else:
                             cialo = ('{"price":"%s"}' % cena).encode()
-                        if status == 429:
+                        kod = status() if callable(status) else status
+                        if kod == 429:
                             linia = b"HTTP/1.1 429 Too Many Requests\r\n"
                         else:
                             linia = b"HTTP/1.1 200 OK\r\n"
@@ -4399,6 +4408,112 @@ class TestStanowisko(unittest.TestCase):
         self.assertEqual(stanowisko.interwal_coingecko(), 600.0)
         os.environ["COINGECKO_INTERWAL_S"] = "1.5"
         self.assertEqual(stanowisko.interwal_coingecko(), 1.5)
+
+    def test_diagnostyka_jupiter_zapisuje_wyslanie_i_naglowki_limitu(self):
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        self.assertIn("DRY_RUN", Path(__file__).with_name("app.py").read_text(encoding="utf-8"))
+        self.assertEqual(stanowisko.interwal_coingecko(), 1.5)
+        obce = {
+            "Date": "Wed, 02 Dec 2026 20:00:00 GMT",
+            "Retry-After": "3",
+            "x-ratelimit-remaining": "1",
+            "x-ratelimit-reset": "20",
+            "Set-Cookie": "secret=nie-zapisuj",
+            "Authorization": "Bearer tajne",
+            "X-Api-Key": "klucz-testowy",
+        }
+        wybrane = stanowisko._naglowki_limitu(obce)
+        self.assertEqual(
+            {klucz.lower() for klucz in wybrane},
+            {"date", "retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"},
+        )
+        self.assertNotIn("nie-zapisuj", json.dumps(wybrane))
+        self.assertNotIn("tajne", json.dumps(wybrane))
+        self.assertEqual(
+            stanowisko.plan_czekania(
+                "Jupiter",
+                {"blad": "HTTP 429", "retry_after": 3, "reset_za": 8},
+                1,
+            ),
+            (9.0, "HTTP 429, x-ratelimit-reset plus zapas"),
+        )
+        self.assertEqual(
+            stanowisko.plan_czekania("Jupiter", {"blad": "", "pozostalo": 4}, 0),
+            (2.0, "harmonogram 2 s"),
+        )
+
+        licznik = {"n": 0}
+
+        def status():
+            licznik["n"] += 1
+            return 200 if licznik["n"] == 1 else 429
+
+        def naglowki():
+            pozostalo = "4" if licznik["n"] == 1 else "0"
+            return {
+                "Date": "Wed, 02 Dec 2026 20:00:00 GMT",
+                "Retry-After": "3",
+                "x-ratelimit-remaining": pozostalo,
+                "x-ratelimit-reset": str(int(time.time()) + 8),
+                "x-ratelimit-limit": "5",
+                "Set-Cookie": "secret=nie-zapisuj",
+                "Authorization": "Bearer tajne",
+            }
+
+        cert, klucz = self._certyfikat_localhost()
+        oryginal = self._wlacz_tls_testu(cert)
+        port, przyjecia, _ceny, zamknij = self._serwer_utrzymany(
+            cert, klucz, 0, False, rodzaj="jupiter", status=status, naglowki=naglowki
+        )
+
+        class _Gotowe:
+            def __init__(self, wartosc):
+                self._wartosc = wartosc
+
+            def result(self):
+                return self._wartosc
+
+        try:
+            stanowisko._diagnostyka.clear()
+            pierwszy = self._pobierz_jupiter_lokalnie(port, 0.9)
+            time.sleep(2.05)
+            drugi = self._pobierz_jupiter_lokalnie(port, 0.9)
+            self.assertAlmostEqual(pierwszy["cena"], 101)
+            self.assertTrue(str(drugi.get("blad") or "").startswith("HTTP 429"))
+            self.assertEqual(len(przyjecia), 1)
+            proby = [item for item in stanowisko._diagnostyka if item["zrodlo"] == "Jupiter"]
+            self.assertEqual([item["polaczenie"] for item in proby], ["nowe", "ponowione"])
+            self.assertIsNone(proby[0]["odstep_s"])
+            self.assertGreaterEqual(proby[1]["odstep_s"], 2.0)
+            self.assertEqual(proby[0]["status"], 200)
+            self.assertEqual(proby[1]["status"], 429)
+            for proba in proby:
+                self.assertTrue(proba["wyslano_utc"])
+                nazwy = {klucz.lower() for klucz in proba["naglowki_limitu"]}
+                self.assertIn("date", nazwy)
+                self.assertIn("retry-after", nazwy)
+                self.assertTrue(any(nazwa.startswith("x-ratelimit-") for nazwa in nazwy))
+                zapis = json.dumps(proba)
+                self.assertNotIn("nie-zapisuj", zapis)
+                self.assertNotIn("tajne", zapis)
+                self.assertNotIn("set-cookie", zapis.lower())
+            self.assertEqual(proby[1]["powod_czekania"], "HTTP 429, x-ratelimit-reset plus zapas")
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._po_pobraniu("Jupiter", _Gotowe(drugi))
+            budzet = stanowisko.budzet_jupiter()
+            self.assertEqual(budzet["status"], 429)
+            self.assertEqual(budzet["polaczenie"], "ponowione")
+            self.assertGreaterEqual(budzet["odstep_s"], 2.0)
+            self.assertEqual(budzet["powod_czekania"], "HTTP 429, x-ratelimit-reset plus zapas")
+            self.assertGreater(budzet["nastepne_zadanie_za_s"], 0)
+            self.assertTrue(budzet["nastepne_zadanie_utc"])
+            self.assertNotIn("tajne", json.dumps(budzet))
+            self.assertNotIn("nie-zapisuj", json.dumps(budzet))
+        finally:
+            self._wylacz_tls_testu(oryginal, zamknij)
 
 
 if __name__ == "__main__":
