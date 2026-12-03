@@ -8,6 +8,7 @@ from stanowisko import snapshot, start, zablokuj_wyplate, zlecenie_probne
 from zaufanie_ceny import odczyt as odczyt_zaufania
 from zdrowie import widok_zdrowia
 from raport import odpowiedz_http
+from ogonek import odczyt as odczyt_ogonek
 import json
 import os
 import subprocess
@@ -178,6 +179,7 @@ footer{margin:30px 0;color:#94a3b8}
 <nav class="zakladki" aria-label="Widoki panelu">
 <button type="button" id="zakladka-panel" class="aktywna">Panel</button>
 <button type="button" id="zakladka-zaufanie">Czy tej cenie można ufać?</button>
+<button type="button" id="zakladka-ogonek">Długi ogon</button>
 </nav>
 <div id="widok-panel">
 <div class="cards" id="services"></div>
@@ -317,6 +319,27 @@ footer{margin:30px 0;color:#94a3b8}
 <p class="muted" id="zaufanie-czas"></p>
 <p class="muted" id="zaufanie-atrybucja">Data by Coingecko API</p>
 <p class="muted" id="zaufanie-stan"></p>
+</div>
+<div id="widok-ogonek" hidden>
+<h2>Długi ogon — skaner kontra CoinGecko</h2>
+<p class="muted">Tokeny ze skanera dostają cenę DEX, GT Score, mint/freeze i rozkład posiadaczy z CoinGecko. Osobno trending pule Solany pokazują ogon, którego skaner jeszcze nie ma. Werdykt liczy panel, to nie jest pole CoinGecko. Odczyt na żądanie, pamięć 30 s. Takt stanowiska zostaje bez zmian.</p>
+<p><span class="pill">DRY_RUN — tylko analiza, bez portfela i bez zleceń</span></p>
+<p><span class="pill">WERDYKT PANELU, NIE POLE COINGECKO</span></p>
+<p><button type="button" class="akcja" id="ogonek-pobierz">Pobierz ogon</button></p>
+<p id="ogonek-wniosek"></p>
+<h3>Tokeny skanera</h3>
+<div class="scroll"><table>
+<thead><tr><th>Token</th><th>Cena skaner</th><th>Cena DEX</th><th>Luka</th><th>GT Score</th>
+<th>Mint</th><th>Freeze</th><th>Top 10</th><th>Werdykt panelu</th><th>Shield</th></tr></thead>
+<tbody id="ogonek-tokeny"></tbody></table></div>
+<h3>Trending pule Solany poza skanerem</h3>
+<div class="scroll"><table>
+<thead><tr><th>Para</th><th>DEX</th><th>Token</th><th>Cena USD</th><th>Płynność</th>
+<th>Wolumen 24 h</th><th>W skanerze</th></tr></thead>
+<tbody id="ogonek-trending"></tbody></table></div>
+<p class="muted" id="ogonek-czas"></p>
+<p class="muted" id="ogonek-atrybucja">Data by Coingecko API</p>
+<p class="muted" id="ogonek-stan"></p>
 </div>
 </main>
 <script>
@@ -1269,9 +1292,12 @@ async function refreshDesk(){
 function pokazZakladke(ktora){
  document.getElementById("widok-panel").hidden = ktora !== "panel";
  document.getElementById("widok-zaufanie").hidden = ktora !== "zaufanie";
+ document.getElementById("widok-ogonek").hidden = ktora !== "ogonek";
  document.getElementById("zakladka-panel").classList.toggle("aktywna", ktora === "panel");
  document.getElementById("zakladka-zaufanie").classList.toggle("aktywna", ktora === "zaufanie");
+ document.getElementById("zakladka-ogonek").classList.toggle("aktywna", ktora === "ogonek");
  if(ktora === "zaufanie") pobierzZaufanie();
+ if(ktora === "ogonek") pobierzOgonek();
 }
 function kartaZaufania(tytul, wartosc){
  const box = document.createElement("div");
@@ -1369,9 +1395,100 @@ async function pobierzZaufanie(){
   zaufanieBusy = false;
  }
 }
+function mintFreeze(aktywny){
+ if(aktywny === true) return "aktywny";
+ if(aktywny === false) return "brak";
+ return "brak danych";
+}
+function renderOgonek(data){
+ document.getElementById("ogonek-wniosek").textContent = data.wniosek || "";
+ const body = document.getElementById("ogonek-tokeny");
+ body.replaceChildren();
+ const tokeny = data.tokeny || [];
+ if(!tokeny.length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 10;
+  td.textContent = "Brak tokenów skanera. SOL zostaje odniesieniem.";
+  tr.appendChild(td);
+  body.appendChild(tr);
+ }else{
+  for(const item of tokeny){
+   const tr = document.createElement("tr");
+   cell(tr, (item.symbol || item.nazwa || "") + (item.bazowy ? " · odniesienie" : ""));
+   cell(tr, item.cena_skaner_usd == null ? "brak" : plNum(item.cena_skaner_usd, 6));
+   cell(tr, item.cena_onchain_usd == null ? "brak" : plNum(item.cena_onchain_usd, 6));
+   cell(tr, item.luka == null ? "brak" : plPct(item.luka));
+   cell(tr, item.gt_score == null ? "brak" : plNum(item.gt_score, 1));
+   cell(tr, mintFreeze(item.mint_aktywny));
+   cell(tr, mintFreeze(item.freeze_aktywny));
+   cell(tr, item.top10_pct == null ? "brak" : plNum(item.top10_pct, 1) + "%");
+   const werdykt = document.createElement("td");
+   werdykt.textContent = (item.werdykt || "NIEZNANY") + (item.powody && item.powody.length ? " · " + item.powody.join("; ") : "");
+   tr.appendChild(werdykt);
+   cell(tr, item.porownanie_shield || "brak Shield");
+   body.appendChild(tr);
+  }
+ }
+ const trend = document.getElementById("ogonek-trending");
+ trend.replaceChildren();
+ const pule = data.trending || [];
+ if(!pule.length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 7;
+  td.textContent = "Brak trending pul albo CoinGecko niedostępne.";
+  tr.appendChild(td);
+  trend.appendChild(tr);
+ }else{
+  for(const pula of pule){
+   const tr = document.createElement("tr");
+   cell(tr, pula.para || "");
+   cell(tr, pula.dex || "brak");
+   cell(tr, pula.symbol || pula.nazwa || krotko(pula.mint));
+   cell(tr, pula.cena_usd == null ? "brak" : plNum(pula.cena_usd, 6));
+   cell(tr, pula.plynnosc_usd == null ? "brak" : plNum(pula.plynnosc_usd, 2));
+   cell(tr, pula.wolumen_24h_usd == null ? "brak" : plNum(pula.wolumen_24h_usd, 2));
+   cell(tr, pula.w_skanerze ? "tak" : "nie");
+   trend.appendChild(tr);
+  }
+ }
+ const zrodlo = data.z_cache
+  ? " Z pamięci podręcznej (" + (data.pamiec_s ?? 30) + " s)."
+  : " Pobranie na żądanie.";
+ document.getElementById("ogonek-czas").textContent =
+  "Czas pobrania: " + (data.czas_pobrania_utc || "brak") + "." + zrodlo;
+ document.getElementById("ogonek-atrybucja").textContent =
+  data.opis_werdyktu || data.atrybucja || "Data by Coingecko API";
+ const stan = document.getElementById("ogonek-stan");
+ const niedostepne = tokeny.length && tokeny.every(item => item.blad === "niedostępne");
+ if(niedostepne){
+  stan.textContent = "CoinGecko niedostępne. Klucz zostaje tylko w zmiennej środowiska.";
+ }else{
+  stan.textContent = "Odczyt zakończony. DRY_RUN, wysłano on-chain: " + (data.wyslano_on_chain || "nie") + ".";
+ }
+}
+let ogonekBusy = false;
+async function pobierzOgonek(){
+ if(ogonekBusy) return;
+ ogonekBusy = true;
+ const stan = document.getElementById("ogonek-stan");
+ if(stan) stan.textContent = "Pobieranie ogona...";
+ try{
+  const response = await fetch("/api/ogonek", {cache: "no-store"});
+  if(!response.ok) throw new Error("HTTP " + response.status);
+  renderOgonek(await response.json());
+ }catch(error){
+  if(stan) stan.textContent = "Błąd odczytu: " + error.message;
+ }finally{
+  ogonekBusy = false;
+ }
+}
 document.getElementById("zakladka-panel").addEventListener("click", function(){ pokazZakladke("panel"); });
 document.getElementById("zakladka-zaufanie").addEventListener("click", function(){ pokazZakladke("zaufanie"); });
+document.getElementById("zakladka-ogonek").addEventListener("click", function(){ pokazZakladke("ogonek"); });
 document.getElementById("zaufanie-pobierz").addEventListener("click", function(){ pobierzZaufanie(); });
+document.getElementById("ogonek-pobierz").addEventListener("click", function(){ pobierzOgonek(); });
 refresh();
 setInterval(refresh,30000);
 refreshDesk();
@@ -1407,6 +1524,9 @@ class Handler(BaseHTTPRequestHandler):
             self._write(200, body, "application/json; charset=utf-8")
         elif path == "/api/zaufanie-ceny":
             body = json.dumps(odczyt_zaufania(), ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+        elif path == "/api/ogonek":
+            body = json.dumps(odczyt_ogonek(), ensure_ascii=False).encode("utf-8")
             self._write(200, body, "application/json; charset=utf-8")
         else:
             self.send_error(404)

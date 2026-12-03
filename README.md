@@ -23,11 +23,19 @@ Pełny cykl to dwa żądania HTTP: cena z pul i odniesienie `simple/price`. Drug
 
 Takt stanowiska nie woła `/onchain/networks/solana/tokens/{address}/info` ani listy pul. Zakładka „Czy tej cenie można ufać?” woła na żądanie dwie pule SOL/USDC: Orca `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE` i mniej aktywną Meteora `5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6`. Każde żądanie to `GET /onchain/networks/solana/pools/{adres}?include=base_token,quote_token,dex`. Adres w ścieżce to adres puli. Mint SOL `So11111111111111111111111111111111111111112` i mint USDC zostają opisem tokenów, a ten sam endpoint dla mintu SOL zwraca HTTP 404. Odpowiedź ma pamięć podręczną 15 s. Pobranie nie wchodzi w takt 1,5 s, 600 s, porównanie co 400 ms ani odświeżanie panelu co 30 s. Awaria jednej puli zostawia liczby drugiej. Zakładka pokazuje obie pule obok siebie: cenę SOL w USD, płynność, wolumen 24 h, liczbę transakcji 24 h, czas pobrania, krótki wniosek z tych liczb i napis „Data by Coingecko API”. Zero transakcji zostaje zerem. Brak pola `transactions.h24` zostaje brakiem danych.
 
+Zakładka „Długi ogon” woła na żądanie trzy endpointy on-chain, z pamięcią 30 s, poza taktem stanowiska:
+
+- `GET /onchain/simple/networks/solana/token_price/{addresses}?include_24hr_price_change=true&include_total_reserve_in_usd=true` — cena DEX i płynność tokenów ze skanera plus SOL
+- `GET /onchain/networks/solana/tokens/{address}/info` — GT Score, mint/freeze, liczba posiadaczy i udział top 10
+- `GET /onchain/networks/solana/trending_pools?include=base_token,quote_token,dex` — trending pule Solany, z tokenem ogona (nie SOL/USDC/USDT)
+
+Lista tokenów pochodzi z lokalnego CSV skanera, nie z Megafilter. Werdykt CZYSTO / UWAGA / BLOKADA / BAZOWY liczy panel i jest podpisany jako werdykt panelu, nie pole CoinGecko. Porównanie Shield zestawia mint/freeze z RPC z Token Info. Napis „Data by Coingecko API” stoi przy tej zakładce.
+
 Napis „Data by Coingecko API” stoi tylko przy danych CoinGecko. Ceny Jupitera, Binance, OKX i Krakena nie są przypisywane do CoinGecko.
 
 ## How Solana is used
 
-Solana jest tu tylko do odczytu. CoinGecko oddaje cenę SOL liczoną z pul DEX na Solanie, po adresie `So11111111111111111111111111111111111111112`. Shield nadal czyta publiczne dane mintu i posiadaczy przez RPC, bez portfela. On-chain Solana osobno czyta publiczny JSON-RPC: `getSlot` z `commitment=confirmed` i `getBlockTime` dla tego slotu, najwyżej dwa żądania na cykl, nie częściej niż co 60 s. Kontekst pul SOL pochodzi z już dostępnej pamięci podręcznej. Nie ma połączenia z portfelem, podpisu, transakcji ani wysyłki na sieć. `DRY_RUN` zostaje, `WYSLANO_ON_CHAIN` zostaje `nie`, a wypłaty są zablokowane.
+Solana jest tu tylko do odczytu. CoinGecko oddaje cenę SOL liczoną z pul DEX na Solanie, po adresie `So11111111111111111111111111111111111111112`, oraz on-chain Token Info i trending pule sieci `solana`. Shield nadal czyta publiczne dane mintu i posiadaczy przez RPC, bez portfela. On-chain Solana osobno czyta publiczny JSON-RPC: `getSlot` z `commitment=confirmed` i `getBlockTime` dla tego slotu, najwyżej dwa żądania na cykl, nie częściej niż co 60 s. Kontekst pul SOL pochodzi z już dostępnej pamięci podręcznej. Zakładka „Długi ogon” zestawia skaner z Token Info i trending pulami. Nie ma połączenia z portfelem, podpisu, transakcji ani wysyłki na sieć. `DRY_RUN` zostaje, `WYSLANO_ON_CHAIN` zostaje `nie`, a wypłaty są zablokowane.
 
 ## How to run
 
@@ -45,6 +53,16 @@ Plik `.env` zostaje lokalnie. W `.env.example` jest tylko puste miejsce na klucz
 ## What's new since Dec 1, 2026
 
 Od 1 grudnia 2026 panel ma źródło CoinGecko: cena SOL z pul DEX na Solanie, odniesienie `simple/price`, osobny takt 1,5 s i atrybucja „Data by Coingecko API”. Doszedł plik `.env.example`. Limity Jupitera, Binance, OKX i Krakena są te same. Wypłaty i wysyłka on-chain pozostają wyłączone.
+
+Nowa, osobna funkcja hackathonu Long Tail: zakładka „Długi ogon”. Skaner zostaje źródłem listy tokenów. CoinGecko Onchain API dociąga cenę DEX, Token Info i trending pule Solany. Panel liczy własny werdykt i oznacza pule, których skaner jeszcze nie widzi. To nie jest przepis `trading-screener` ani `consumer-wallet` z Builder Kit.
+
+## Screenshots
+
+![Panel stanowiska](docs/panel-stanowisko.png)
+
+![Zakładka czy tej cenie można ufać](docs/zaufanie-ceny.png)
+
+![Zakładka Długi ogon](docs/dlugi-ogon.png)
 
 ## Uruchomienie na Linux Mint
 
