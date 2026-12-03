@@ -4167,6 +4167,139 @@ class TestStanowisko(unittest.TestCase):
         self.assertNotIn("CoinGecko", z_referencja["powod_wstrzymania"])
         self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
 
+    def test_znaczniki_onchain_i_simple_price_sa_rozdzielone(self):
+        os.environ["COINGECKO_DEMO"] = "1"
+        os.environ["COINGECKO_API_KEY"] = self._marker_cg()
+        self.assertEqual(stanowisko.interwal_coingecko(), 600.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        app_tekst = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+        self.assertIn("DRY_RUN", app_tekst)
+        self.assertIn("Czas ostatniego handlu", app_tekst)
+
+        def otwieracz(url, timeout=1, naglowki=None):
+            if "simple/price" in url:
+                return {"solana": {"usd": 72.64, "last_updated_at": 1796240684}}
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "72.10"},
+                        "last_trade_timestamp": {SOL_MINT: "1796240000"},
+                    }
+                }
+            }
+
+        wynik = stanowisko.pobierz_coingecko_raz(otwieracz=otwieracz, timeout=1.0)
+        self.assertEqual(wynik["odniesienie_at"], 1796240684)
+        self.assertEqual(wynik["czas_aktualizacji_at"], 1796240684)
+        self.assertEqual(wynik["czas_aktualizacji_utc"], "2026-12-02T19:44:44+00:00")
+        self.assertEqual(wynik["ostatni_handel"], 1796240000)
+        self.assertEqual(wynik["czas_ostatniego_handlu_utc"], "2026-12-02T19:33:20+00:00")
+        self.assertNotEqual(wynik["czas_aktualizacji_utc"], wynik["czas_ostatniego_handlu_utc"])
+
+        def tylko_handel(url, timeout=1, naglowki=None):
+            if "simple/price" in url:
+                return {"solana": {"usd": 70.0}}
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "70.5"},
+                        "last_trade_timestamp": {SOL_MINT: "1796241000"},
+                    }
+                }
+            }
+
+        stanowisko._cache.pop("CoinGecko", None)
+        sam_handel = stanowisko.pobierz_coingecko_raz(otwieracz=tylko_handel, timeout=1.0)
+        self.assertEqual(sam_handel["ostatni_handel"], 1796241000)
+        self.assertEqual(sam_handel["czas_ostatniego_handlu_utc"], "2026-12-02T19:50:00+00:00")
+        self.assertIsNone(sam_handel["odniesienie_at"])
+        self.assertIsNone(sam_handel["czas_aktualizacji_utc"])
+        self.assertNotEqual(
+            sam_handel["czas_ostatniego_handlu_utc"],
+            sam_handel["czas_aktualizacji_utc"],
+        )
+        ceny = {
+            "Jupiter": _swieze(100.0, "lite-api.jup.ag"),
+            "Binance": _swieze(101.0, "binance"),
+            "OKX": _swieze(102.0, "okx"),
+            "Kraken": _swieze(103.0, "kraken"),
+            "CoinGecko": {
+                **sam_handel,
+                "pobrano": time.monotonic(),
+                "blad": "",
+                "nieudane": False,
+                "tryb": "demo",
+            },
+        }
+        radar = stanowisko.ocen_radar(ceny, teraz=time.monotonic())
+        self.assertTrue(radar["swieze"])
+        self.assertAlmostEqual(radar["mediana_cex"], 102.0)
+        self.assertIsNone(radar["coingecko"]["czas_aktualizacji_utc"])
+        self.assertEqual(
+            radar["coingecko"]["czas_ostatniego_handlu_utc"],
+            "2026-12-02T19:50:00+00:00",
+        )
+
+    def test_retry_after_900_liczy_sie_od_odpowiedzi(self):
+        os.environ["COINGECKO_DEMO"] = "1"
+        os.environ["COINGECKO_API_KEY"] = self._marker_cg()
+        naglowek = Message()
+        naglowek["Retry-After"] = "900"
+
+        def wolne(url, timeout=1, naglowki=None):
+            time.sleep(1.2)
+            raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+
+        t0 = time.monotonic()
+        wynik = stanowisko.pobierz_coingecko_raz(otwieracz=wolne, timeout=2.0)
+        minelo = time.monotonic() - t0
+        self.assertGreaterEqual(minelo, 1.2)
+        self.assertLess(minelo, 2.0)
+        self.assertEqual(wynik["retry_after"], 900.0)
+        self.assertTrue(str(wynik.get("blad") or "").startswith("HTTP 429"))
+        czekanie = stanowisko.odstep_coingecko(minelo, wynik["retry_after"])
+        self.assertEqual(czekanie, 900.0)
+        self.assertGreater(czekanie, 900.0 - minelo)
+        self.assertEqual(stanowisko.interwal_coingecko(), 600.0)
+
+    def test_http_429_w_drugim_zadaniu_simple_price(self):
+        os.environ["COINGECKO_DEMO"] = "1"
+        os.environ["COINGECKO_API_KEY"] = self._marker_cg()
+        naglowek = Message()
+        naglowek["Retry-After"] = "900"
+        widziane = []
+
+        def otwieracz(url, timeout=1, naglowki=None):
+            widziane.append(url)
+            if "simple/price" in url:
+                raise HTTPError(url, 429, "Too Many Requests", naglowek, None)
+            return {
+                "data": {
+                    "attributes": {
+                        "token_prices": {SOL_MINT: "71.0"},
+                        "last_trade_timestamp": {SOL_MINT: "1796240000"},
+                    }
+                }
+            }
+
+        wynik = stanowisko.pobierz_coingecko_raz(otwieracz=otwieracz, timeout=1.0)
+        self.assertEqual(len(widziane), 2)
+        self.assertIn("simple/price", widziane[1])
+        self.assertEqual(wynik["zadania_http"], 2)
+        self.assertEqual(wynik["blad_odniesienia"], "HTTP 429")
+        self.assertEqual(wynik["retry_after"], 900.0)
+        self.assertAlmostEqual(wynik["cena"], 71.0)
+        self.assertFalse(wynik["nieudane"])
+        self.assertNotEqual(wynik.get("blad"), "HTTP 429")
+        self.assertEqual(wynik["ostatni_handel"], 1796240000)
+        self.assertEqual(wynik["czas_ostatniego_handlu_utc"], "2026-12-02T19:33:20+00:00")
+        self.assertIsNone(wynik["czas_aktualizacji_utc"])
+        self.assertIsNone(wynik.get("odniesienie_usd"))
+        self.assertEqual(stanowisko.odstep_coingecko(1.2, wynik["retry_after"]), 900.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.interwal_coingecko(), 600.0)
+        self.assertIn("DRY_RUN", Path(__file__).with_name("app.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
