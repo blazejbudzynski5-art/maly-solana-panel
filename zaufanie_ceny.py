@@ -1,12 +1,14 @@
-"""Odczyt jednej puli SOL/USDC na żądanie.
+"""Odczyt dwóch pul SOL/USDC na żądanie.
 
-Adres puli Orca SOL/USDC zweryfikowany 2026-12-03 w CoinGecko on-chain
+Orca zostaje odniesieniem. Druga pula, Meteora, jest tą samą parą i jest
+wyraźnie mniej aktywna: niższa płynność, niższy wolumen 24 h i mniej transakcji.
+Oba adresy sprawdzone 2026-12-03 w CoinGecko on-chain
 (`GET /onchain/networks/solana/pools/{address}`, `data.type` = `pool`).
-Mint SOL i mint USDC są tokenami tej puli. Ten sam endpoint dla mintu SOL
+Mint SOL i mint USDC są tokenami puli. Ten sam endpoint dla mintu SOL
 zwraca HTTP 404, więc do ścieżki puli nie trafia adres tokena.
 
-Pobranie idzie tylko z zakładki, z krótką pamięcią podręczną. Nie wchodzi
-w takt stanowiska ani w odświeżanie reszty panelu. Brak portfela i brak zleceń.
+Pobranie idzie tylko z zakładki, z pamięcią podręczną 15 s. Awaria jednej puli
+zostawia wynik drugiej. Nie wchodzi w takt stanowiska. Brak portfela i brak zleceń.
 """
 
 from __future__ import annotations
@@ -24,12 +26,17 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from stanowisko import ATRYBUCJA_COINGECKO, baza_coingecko, naglowek_coingecko
 
 PULA_SOL_USDC = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE"
+PULA_MNIEJ_AKTYWNA = "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6"
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 SIEC = "solana"
 PAMIEC_S = 15.0
 TIMEOUT_S = 5.0
 ATRYBUCJA = ATRYBUCJA_COINGECKO
+PULE = (
+    {"adres": PULA_SOL_USDC, "rola": "odniesienie", "etykieta": "Pula odniesienia"},
+    {"adres": PULA_MNIEJ_AKTYWNA, "rola": "mniej_aktywna", "etykieta": "Pula mniej aktywna"},
+)
 
 _lock = threading.Lock()
 _pamiec: dict = {"wynik": None, "do": 0.0}
@@ -52,12 +59,13 @@ def _bez_sekretu(tekst: str) -> str:
     return tekst.replace(sekret, "[redacted]")
 
 
-def url_puli(baza: str | None = None) -> str:
-    if PULA_SOL_USDC in (SOL_MINT, USDC_MINT):
+def url_puli(adres: str | None = None, baza: str | None = None) -> str:
+    cel = adres or PULA_SOL_USDC
+    if cel in (SOL_MINT, USDC_MINT):
         raise RuntimeError("adres puli nie może być adresem tokena")
     korzen = (baza or baza_coingecko()).rstrip("/")
     return (
-        f"{korzen}/onchain/networks/{SIEC}/pools/{PULA_SOL_USDC}"
+        f"{korzen}/onchain/networks/{SIEC}/pools/{cel}"
         "?include=base_token,quote_token,dex"
     )
 
@@ -168,8 +176,9 @@ def _transakcje_24h(attributes: dict) -> int | None:
     return kupna + sprzedaze
 
 
-def parsuj_pule(payload: dict) -> dict:
+def parsuj_pule(payload: dict, adres_puli: str | None = None) -> dict:
     """Wyciąga cenę SOL, płynność, wolumen i liczbę transakcji z odpowiedzi puli."""
+    oczekiwany = adres_puli or PULA_SOL_USDC
     if not isinstance(payload, dict):
         raise ValueError("nie_pula")
     data = payload.get("data")
@@ -179,7 +188,7 @@ def parsuj_pule(payload: dict) -> dict:
     if not isinstance(attributes, dict):
         raise ValueError("nie_pula")
     adres = attributes.get("address")
-    if adres != PULA_SOL_USDC or adres in (SOL_MINT, USDC_MINT):
+    if adres != oczekiwany or adres in (SOL_MINT, USDC_MINT):
         raise ValueError("nie_pula")
     bazowy = _adres_tokenu(payload, "base_token")
     kwotowany = _adres_tokenu(payload, "quote_token")
@@ -206,12 +215,16 @@ def parsuj_pule(payload: dict) -> dict:
     }
 
 
-def _szkielet(czas: datetime, blad: str, http: int | None = None) -> dict:
+def _znacznik(czas: datetime) -> str:
+    return czas.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _szkielet_puli(spec: dict, czas: datetime, blad: str, http: int | None = None) -> dict:
     return {
-        "dry_run": True,
-        "wyslano_on_chain": "nie",
+        "rola": spec["rola"],
+        "etykieta": spec["etykieta"],
         "rodzaj": "pool",
-        "adres_puli": PULA_SOL_USDC,
+        "adres_puli": spec["adres"],
         "siec": SIEC,
         "para": "SOL/USDC",
         "dex": None,
@@ -222,46 +235,154 @@ def _szkielet(czas: datetime, blad: str, http: int | None = None) -> dict:
         "wolumen_24h_usd": None,
         "transakcje_24h": None,
         "transakcje_24h_stan": "brak",
-        "czas_pobrania_utc": czas.astimezone(timezone.utc).isoformat(timespec="seconds"),
-        "atrybucja": ATRYBUCJA,
-        "z_cache": False,
-        "pamiec_s": PAMIEC_S,
+        "czas_pobrania_utc": _znacznik(czas),
         "blad": _bez_sekretu(blad),
         "http": http,
     }
 
 
-def _pobierz(czas: datetime, otwieracz) -> dict:
-    if not _klucz():
-        return _szkielet(czas, "niedostępne")
-    url = url_puli()
-    naglowki = {naglowek_coingecko(): _klucz()}
+def _podobna_cena(lewa, prawa) -> bool | None:
+    if lewa is None or prawa is None:
+        return None
+    baza = max(abs(lewa), abs(prawa))
+    if baza == 0:
+        return True
+    return abs(lewa - prawa) / baza <= 0.01
+
+
+def _fragment_mniejszy(lewa, prawa, mniejszy: str, wiekszy: str, ten_sam: str, brak: str, zero: str) -> str:
+    if lewa is None or prawa is None:
+        return brak
+    if lewa == 0 and prawa == 0:
+        return zero
+    if prawa < lewa:
+        return mniejszy
+    if prawa > lewa:
+        return wiekszy
+    return ten_sam
+
+
+def wniosek(pierwsza: dict, druga: dict) -> str:
+    """Krótki wniosek z liczb. Brak pola zostaje brakiem, zero zostaje zerem."""
+    if pierwsza.get("blad") and druga.get("blad"):
+        return "Brak liczb do porównania."
+    if pierwsza.get("blad"):
+        return "Pula Orca nie dała liczb. Druga pula zostaje na ekranie."
+    if druga.get("blad"):
+        return "Druga pula nie dała liczb. Pula Orca zostaje na ekranie."
+    cena = _podobna_cena(pierwsza.get("cena_sol_usd"), druga.get("cena_sol_usd"))
+    if cena is None:
+        cena_tekst = "Brak ceny do porównania"
+    elif cena:
+        cena_tekst = "Podobna cena"
+    else:
+        cena_tekst = "Cena SOL różni się"
+    plynnosc = _fragment_mniejszy(
+        pierwsza.get("plynnosc_usd"),
+        druga.get("plynnosc_usd"),
+        "mniejsza płynność",
+        "większa płynność",
+        "ta sama płynność",
+        "płynność: brak danych",
+        "płynność: zero po obu stronach",
+    )
+    wolumen = _fragment_mniejszy(
+        pierwsza.get("wolumen_24h_usd"),
+        druga.get("wolumen_24h_usd"),
+        "mniejszy wolumen 24 h",
+        "większy wolumen 24 h",
+        "ten sam wolumen 24 h",
+        "wolumen 24 h: brak danych",
+        "wolumen 24 h: zero po obu stronach",
+    )
+    if (
+        pierwsza.get("transakcje_24h_stan") == "brak"
+        or druga.get("transakcje_24h_stan") == "brak"
+    ):
+        transakcje = "transakcje 24 h: brak danych"
+    elif druga.get("transakcje_24h_stan") == "zero" and pierwsza.get("transakcje_24h_stan") != "zero":
+        transakcje = "zero transakcji w drugiej puli"
+    else:
+        transakcje = _fragment_mniejszy(
+            pierwsza.get("transakcje_24h"),
+            druga.get("transakcje_24h"),
+            "mniej transakcji",
+            "więcej transakcji",
+            "tyle samo transakcji",
+            "transakcje 24 h: brak danych",
+            "obie pule mają zero transakcji",
+        )
+    if (
+        cena_tekst == "Podobna cena"
+        and plynnosc == "mniejsza płynność"
+        and wolumen == "mniejszy wolumen 24 h"
+        and transakcje == "mniej transakcji"
+    ):
+        return "Podobna cena, ale mniejsza płynność, mniejszy wolumen 24 h i mniej transakcji."
+    return f"{cena_tekst}, {plynnosc}, {wolumen}, {transakcje}."
+
+
+def _opakuj(pule: list[dict], czas: datetime, z_cache: bool = False) -> dict:
+    tekst = wniosek(pule[0], pule[1]) if len(pule) >= 2 else "Brak liczb do porównania."
+    return {
+        "dry_run": True,
+        "wyslano_on_chain": "nie",
+        "atrybucja": ATRYBUCJA,
+        "czas_pobrania_utc": _znacznik(czas),
+        "z_cache": z_cache,
+        "pamiec_s": PAMIEC_S,
+        "wniosek": tekst,
+        "pule": pule,
+    }
+
+
+def _pobierz_jedna(spec: dict, czas: datetime, otwieracz, naglowki: dict) -> dict:
     try:
-        kod, tresc = otwieracz(url, TIMEOUT_S, naglowki)
+        kod, tresc = otwieracz(url_puli(spec["adres"]), TIMEOUT_S, naglowki)
     except (URLError, TimeoutError, OSError):
-        return _szkielet(czas, "błąd API")
+        return _szkielet_puli(spec, czas, "błąd API")
     except Exception as exc:
-        return _szkielet(czas, _bez_sekretu(f"błąd API: {exc}"))
+        return _szkielet_puli(spec, czas, _bez_sekretu(f"błąd API: {exc}"))
     if not isinstance(kod, int):
-        return _szkielet(czas, "błąd API")
+        return _szkielet_puli(spec, czas, "błąd API")
     if kod != 200:
-        return _szkielet(czas, f"błąd API (HTTP {kod})", http=kod)
+        return _szkielet_puli(spec, czas, f"błąd API (HTTP {kod})", http=kod)
     try:
         payload = json.loads(tresc.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError, AttributeError):
-        return _szkielet(czas, "błąd API", http=kod)
+        return _szkielet_puli(spec, czas, "błąd API", http=kod)
     try:
-        sparsowane = parsuj_pule(payload)
+        sparsowane = parsuj_pule(payload, spec["adres"])
     except ValueError as exc:
         powod = str(exc)
         if powod == "brak_pary":
-            return _szkielet(czas, "brak potwierdzenia pary SOL/USDC", http=kod)
-        return _szkielet(czas, "odpowiedź nie jest pulą SOL/USDC", http=kod)
-    wynik = _szkielet(czas, "")
+            return _szkielet_puli(spec, czas, "brak potwierdzenia pary SOL/USDC", http=kod)
+        return _szkielet_puli(spec, czas, "odpowiedź nie jest pulą SOL/USDC", http=kod)
+    wynik = _szkielet_puli(spec, czas, "")
     wynik.update(sparsowane)
     wynik["http"] = kod
     wynik["rodzaj"] = "pool"
+    wynik["rola"] = spec["rola"]
+    wynik["etykieta"] = spec["etykieta"]
+    wynik["adres_puli"] = spec["adres"]
     return wynik
+
+
+def _pobierz(czas: datetime, otwieracz) -> dict:
+    if not _klucz():
+        pule = [_szkielet_puli(spec, czas, "niedostępne") for spec in PULE]
+        return _opakuj(pule, czas)
+    naglowki = {naglowek_coingecko(): _klucz()}
+    pule = [_pobierz_jedna(spec, czas, otwieracz, naglowki) for spec in PULE]
+    return _opakuj(pule, czas)
+
+
+def _kopia_odczytu(zapis: dict, z_cache: bool) -> dict:
+    kopia = dict(zapis)
+    kopia["pule"] = [dict(pula) for pula in zapis.get("pule") or []]
+    kopia["z_cache"] = z_cache
+    kopia["pamiec_s"] = PAMIEC_S
+    return kopia
 
 
 def _odczyt(*, teraz: float | None, czas: datetime | None, otwieracz) -> dict:
@@ -269,15 +390,12 @@ def _odczyt(*, teraz: float | None, czas: datetime | None, otwieracz) -> dict:
     znacznik = czas if isinstance(czas, datetime) else datetime.now(timezone.utc)
     zapis = _pamiec.get("wynik")
     if isinstance(zapis, dict) and moment < float(_pamiec.get("do") or 0.0):
-        kopia = dict(zapis)
-        kopia["z_cache"] = True
-        kopia["pamiec_s"] = PAMIEC_S
-        return kopia
+        return _kopia_odczytu(zapis, True)
     wynik = _pobierz(znacznik, otwieracz or _pobierz_siec)
     wynik["z_cache"] = False
     wynik["pamiec_s"] = PAMIEC_S
-    if not wynik.get("blad"):
-        _pamiec["wynik"] = dict(wynik)
+    if wynik.get("pule") and all(not pula.get("blad") for pula in wynik["pule"]):
+        _pamiec["wynik"] = _kopia_odczytu(wynik, False)
         _pamiec["do"] = moment + PAMIEC_S
     return wynik
 

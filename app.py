@@ -150,6 +150,9 @@ padding:6px 10px;border-radius:20px}
 .zakladki button,.akcja{background:#172337;color:#e5edf8;border:1px solid #304158;
 border-radius:999px;padding:8px 14px;cursor:pointer;font:inherit}
 .zakladki button.aktywna{background:#164e3b;color:#86efac;border-color:#22c55e}
+.porownanie{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;align-items:start}
+.kolumna{min-width:0;background:#121c2e;border:1px solid #304158;border-radius:12px;padding:12px;overflow-wrap:anywhere}
+.kolumna h3{margin:0 0 8px;font-size:16px}
 footer{margin:30px 0;color:#94a3b8}
 </style>
 </head>
@@ -223,12 +226,11 @@ footer{margin:30px 0;color:#94a3b8}
 </div>
 <div id="widok-zaufanie" hidden>
 <h2>Czy tej cenie można ufać?</h2>
-<p class="muted">Jedna pula SOL/USDC na Solanie. Odczyt idzie na żądanie i zostaje w krótkiej pamięci podręcznej. Odświeżanie panelu co 30 sekund i stanowiska co 400 ms zostaje bez zmian.</p>
+<p class="muted">Dwie pule SOL/USDC na Solanie, obok siebie. Orca zostaje odniesieniem, druga jest mniej aktywna. Odczyt idzie na żądanie i zostaje w pamięci podręcznej 15 s. Odświeżanie panelu co 30 sekund i stanowiska co 400 ms zostaje bez zmian.</p>
 <p><span class="pill">DRY_RUN — tylko analiza, bez portfela i bez zleceń</span></p>
-<p><button type="button" class="akcja" id="zaufanie-pobierz">Pobierz dane puli</button></p>
-<p class="muted" id="zaufanie-opis"></p>
-<div class="cards" id="zaufanie-karty"></div>
-<p class="muted" id="zaufanie-transakcje"></p>
+<p><button type="button" class="akcja" id="zaufanie-pobierz">Pobierz dane pul</button></p>
+<p id="zaufanie-wniosek"></p>
+<div class="porownanie" id="zaufanie-pule"></div>
 <p class="muted" id="zaufanie-czas"></p>
 <p class="muted" id="zaufanie-atrybucja">Data by Coingecko API</p>
 <p class="muted" id="zaufanie-stan"></p>
@@ -683,40 +685,62 @@ function tekstTransakcji(data){
  }
  return plNum(data.transakcje_24h, 0);
 }
-function renderZaufanie(data){
- const karty = document.getElementById("zaufanie-karty");
- karty.replaceChildren(
-  kartaZaufania("Cena SOL USD", data.cena_sol_usd == null ? "brak danych" : plNum(data.cena_sol_usd, 4)),
-  kartaZaufania("Płynność USD", data.plynnosc_usd == null ? "brak danych" : plNum(data.plynnosc_usd, 2)),
-  kartaZaufania("Wolumen 24 h USD", data.wolumen_24h_usd == null ? "brak danych" : plNum(data.wolumen_24h_usd, 2)),
-  kartaZaufania("Transakcje 24 h", tekstTransakcji(data))
- );
- const opis = document.getElementById("zaufanie-opis");
+function stanTransakcji(data){
+ if(!data || data.transakcje_24h_stan === "brak" || data.transakcje_24h == null) return "brak danych";
+ if(data.transakcje_24h_stan === "zero" || Number(data.transakcje_24h) === 0) return "zero";
+ return tekstTransakcji(data);
+}
+function kolumnaPuli(pula){
+ const kolumna = document.createElement("section");
+ kolumna.className = "kolumna";
+ const naglowek = document.createElement("h3");
+ naglowek.textContent = (pula.etykieta || "Pula") + " · " + (pula.dex || "DEX");
+ const opis = document.createElement("p");
+ opis.className = "muted";
  opis.textContent =
-  "Pula " + (data.dex || "DEX") + " " + (data.para || "SOL/USDC") +
-  " na " + (data.siec || "solana") +
-  ". Adres puli: " + (data.adres_puli || "brak") +
-  ". Rodzaj: " + (data.rodzaj || "pool") +
-  ". Token SOL: " + (data.token_sol || "brak") +
-  ". Token USDC: " + (data.token_usdc || "brak") + ".";
- const transakcje = document.getElementById("zaufanie-transakcje");
- const stanTx = data.transakcje_24h_stan === "zero"
-  ? "zero"
-  : data.transakcje_24h_stan === "liczba"
-    ? tekstTransakcji(data)
-    : "brak danych";
- transakcje.textContent = "Transakcje 24 h: " + stanTx + ".";
- const czas = document.getElementById("zaufanie-czas");
+  (pula.para || "SOL/USDC") + " na " + (pula.siec || "solana") +
+  ". Adres puli: " + (pula.adres_puli || "brak") +
+  ". Rodzaj: " + (pula.rodzaj || "pool") +
+  ". Token SOL: " + (pula.token_sol || "brak") +
+  ". Token USDC: " + (pula.token_usdc || "brak") + ".";
+ const karty = document.createElement("div");
+ karty.className = "cards";
+ karty.append(
+  kartaZaufania("Cena SOL USD", pula.cena_sol_usd == null ? "brak danych" : plNum(pula.cena_sol_usd, 4)),
+  kartaZaufania("Płynność USD", pula.plynnosc_usd == null ? "brak danych" : plNum(pula.plynnosc_usd, 2)),
+  kartaZaufania("Wolumen 24 h USD", pula.wolumen_24h_usd == null ? "brak danych" : plNum(pula.wolumen_24h_usd, 2)),
+  kartaZaufania("Transakcje 24 h", tekstTransakcji(pula))
+ );
+ const transakcje = document.createElement("p");
+ transakcje.className = "muted";
+ transakcje.textContent = "Transakcje 24 h: " + stanTransakcji(pula) + ".";
+ const czas = document.createElement("p");
+ czas.className = "muted";
+ czas.textContent = "Czas pobrania: " + (pula.czas_pobrania_utc || "brak") + ".";
+ kolumna.append(naglowek, opis, karty, transakcje, czas);
+ if(pula.blad){
+  const blad = document.createElement("p");
+  blad.textContent = pula.blad;
+  kolumna.append(blad);
+ }
+ return kolumna;
+}
+function renderZaufanie(data){
+ const pule = data.pule || [];
+ document.getElementById("zaufanie-wniosek").textContent = data.wniosek || "";
+ const box = document.getElementById("zaufanie-pule");
+ box.replaceChildren();
+ for(const pula of pule) box.append(kolumnaPuli(pula));
  const zrodlo = data.z_cache
   ? " Z pamięci podręcznej (" + (data.pamiec_s ?? 15) + " s)."
   : " Pobranie na żądanie.";
- czas.textContent = "Czas pobrania: " + (data.czas_pobrania_utc || "brak") + "." + zrodlo;
+ document.getElementById("zaufanie-czas").textContent =
+  "Czas pobrania: " + (data.czas_pobrania_utc || "brak") + "." + zrodlo;
  document.getElementById("zaufanie-atrybucja").textContent = data.atrybucja || "Data by Coingecko API";
  const stan = document.getElementById("zaufanie-stan");
- if(data.blad === "niedostępne"){
+ const niedostepne = pule.length && pule.every(pula => pula.blad === "niedostępne");
+ if(niedostepne){
   stan.textContent = "CoinGecko niedostępne. Klucz zostaje tylko w zmiennej środowiska.";
- }else if(data.blad){
-  stan.textContent = data.blad;
  }else{
   stan.textContent = "Odczyt zakończony. DRY_RUN, wysłano on-chain: " + (data.wyslano_on_chain || "nie") + ".";
  }
