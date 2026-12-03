@@ -1,8 +1,10 @@
 """Stanowisko transakcyjne panelu MALY SOLANA.
 
-Osiem agentów porównuje cenę SOL i ocenia monety. Tripwire przepuszcza
-wyłącznie KUP albo SPRZEDAJ w limitach: 35% kapitału, poślizg 1,5%,
-stop-loss −5%. Każda taka decyzja ląduje w dzienniku z uzasadnieniem.
+Osiem agentów porównuje cenę SOL i ocenia monety. Validator sprawdza
+poprawność, błędy i świeżość czterech cen używanych do decyzji SOL.
+Risk Engine spina Shield i Tripwire: wyłącznie KUP albo SPRZEDAJ,
+35% kapitału, poślizg 1,5%, stop-loss −5%. Każda taka decyzja
+ląduje w dzienniku z uzasadnieniem.
 
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
@@ -138,14 +140,19 @@ POLA_DZIENNIKA = [
 
 AGENCI = (
     "Radar",
+    "Validator",
     "Shield",
     "Trigger",
     "Orca",
     "Tripwire",
+    "Risk Engine",
     "Harvest",
     "Pulse",
     "Conductor",
 )
+# Cztery ceny decyzji SOL. CoinGecko jest obok nich i, gdy jest referencyjne,
+# nie wchodzi do tej listy ani do powodu blokady.
+ZRODLA_DECYZJI = ("Jupiter", "Binance", "OKX", "Kraken")
 
 _JUPITER = (
     "https://lite-api.jup.ag/price/v3?ids=" + SOL_MINT
@@ -2357,6 +2364,82 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
     }
 
 
+def _cena_z_radaru(radar: dict, nazwa: str):
+    if nazwa == "Jupiter":
+        return radar.get("jupiter")
+    for wiersz in radar.get("zrodla") or []:
+        if wiersz.get("zrodlo") == nazwa:
+            return wiersz.get("cena")
+    return None
+
+
+def validator(ceny: dict, teraz: float | None = None) -> dict:
+    """Poprawność, błąd i świeżość danych do decyzji SOL.
+
+    Woła ocen_radar i nie wysyła HTTP. Próg świeżości zostaje w SWIEZOSC_S.
+    CoinGecko referencyjne nie blokuje porównania.
+    """
+    radar = ocen_radar(ceny, teraz=teraz)
+    braki = [nazwa for nazwa in ZRODLA_DECYZJI if not _cena_ok(_cena_z_radaru(radar, nazwa))]
+    powod = radar.get("powod_wstrzymania") or ""
+    if braki:
+        dopisek = "brak dodatniej, skończonej ceny: " + ", ".join(braki)
+        if dopisek not in powod:
+            powod = dopisek if not powod else powod + "; " + dopisek
+    przechodzi = (
+        not braki
+        and bool(radar.get("swieze"))
+        and _liczba(radar.get("luka")) is not None
+    )
+    if not przechodzi and not powod:
+        powod = "ceny błędne albo nieświeże"
+    radar["validator"] = {
+        "kontrola": "PRZECHODZI" if przechodzi else "BLOKADA",
+        "powod": "" if przechodzi else powod,
+        "prog_s": SWIEZOSC_S,
+        "zrodla": list(ZRODLA_DECYZJI),
+    }
+    return radar
+
+
+def _tekst_validatora(radar: dict) -> tuple[str, str]:
+    widok = radar.get("validator") or {}
+    if widok.get("kontrola") == "PRZECHODZI":
+        prog = f"{SWIEZOSC_S:.1f}".replace(".", ",")
+        return (
+            "AKTYWNY",
+            "Kontrola PRZECHODZI. Cztery ceny dodatnie, skończone i świeże. Próg "
+            + prog
+            + " s. CoinGecko referencyjne nie blokuje porównania.",
+        )
+    powod = widok.get("powod") or "ceny błędne albo nieświeże"
+    return "BLOKADA", "Kontrola BLOKADA. Powód: " + powod
+
+
+def _komplet_cen_sol(radar: dict) -> bool:
+    return (
+        bool(radar.get("swieze"))
+        and _liczba(radar.get("luka")) is not None
+        and all(_cena_ok(_cena_z_radaru(radar, nazwa)) for nazwa in ZRODLA_DECYZJI)
+    )
+
+
+def _blokada_danych_sol(radar: dict) -> str:
+    """Powód odmowy, gdy dane SOL nie nadają się do decyzji. Pusty, gdy nadają się."""
+    widok = radar.get("validator") or {}
+    if widok.get("kontrola") == "BLOKADA":
+        return widok.get("powod") or "Validator blokuje dane SOL."
+    if widok.get("kontrola") == "PRZECHODZI":
+        return ""
+    if radar.get("swieze") is False:
+        return radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
+    if _komplet_cen_sol(radar):
+        return ""
+    if not radar:
+        return "brak danych SOL"
+    return "brak zakończonej kontroli danych SOL"
+
+
 def _widok_coingecko(zrodlo: dict | None) -> dict:
     zrodlo = zrodlo or {}
     plan = prognoza_coingecko()
@@ -2927,6 +3010,75 @@ def tripwire(zlecenie: dict) -> dict:
     }
 
 
+_BEZ_MINTU = object()
+
+
+def _udzial_do_zapisu(zlecenie: dict, udzial: float) -> tuple[float, str]:
+    """Jedna liczba udziału. Rozbieżne źródła nie powiększają rozmiaru."""
+    z_zapisu = _liczba(udzial)
+    if "udzial" not in zlecenie:
+        if z_zapisu is None:
+            return float("nan"), "Udział nie jest skończoną liczbą."
+        return z_zapisu, ""
+    ze_zlecenia = _liczba(zlecenie.get("udzial"))
+    if ze_zlecenia is None or z_zapisu is None:
+        return float("nan"), "Udział nie jest skończoną liczbą."
+    if abs(ze_zlecenia - z_zapisu) > 1e-12:
+        return float("nan"), "Udział w zleceniu i udział do zapisu się nie zgadzają."
+    return z_zapisu, ""
+
+
+def risk_engine(
+    zlecenie: dict,
+    shield: dict | None,
+    udzial: float,
+    kwota: float,
+    *,
+    mint: object = _BEZ_MINTU,
+    nazwa: str = "tej monety",
+) -> tuple[bool, float, float, dict]:
+    """Jedna bramka decyzji: Tripwire, Shield i rozmiar zapisu.
+
+    Nie zmienia limitów i nie wysyła transakcji. Wypłata odpada w Tripwire.
+    Udział sprawdzany przez Tripwire jest tym, który wraca do zapisu.
+    """
+    rozmiar, powod_rozmiaru = _udzial_do_zapisu(zlecenie, udzial)
+    if powod_rozmiaru:
+        return _rozmiar_do_zapisu(
+            0.0,
+            0.0,
+            False,
+            {"ok": False, "powod": powod_rozmiaru},
+        )
+    bramka = tripwire({**zlecenie, "udzial": rozmiar})
+    dozwolony = bramka["ok"]
+    if mint is not _BEZ_MINTU and not mint:
+        bramka = {
+            "ok": False,
+            "powod": (
+                "Brak adresu mint. Bez kontroli emisji, LP, posiadaczy "
+                "i honeypotu transakcja stoi."
+            ),
+        }
+        dozwolony = False
+    elif not bramka["ok"]:
+        dozwolony = False
+    elif shield is None:
+        bramka = {
+            "ok": False,
+            "powod": "Shield jeszcze nie ocenił SOL. Zlecenie próbne nie dostaje zgody.",
+        }
+        dozwolony = False
+    elif shield.get("werdykt") not in WERDYKTY_DO_HANDLU:
+        if nazwa == "SOL":
+            tekst = "Shield nie przepuszcza SOL (" + str(shield.get("werdykt")) + ")."
+        else:
+            tekst = "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ")."
+        bramka = {"ok": False, "powod": tekst}
+        dozwolony = False
+    return _rozmiar_do_zapisu(rozmiar, kwota, dozwolony, bramka)
+
+
 def _fmt_pct(fraction: float | None, digits: int = 2) -> str:
     if fraction is None:
         return "brak"
@@ -3171,29 +3323,27 @@ def zlecenie_probne(
     radar = radar or {}
     if radar.get("wynik_luki") is not None:
         wymiary = {**wymiary, "luki": radar.get("wynik_luki")}
-    bramka = tripwire({
-        "akcja": akcja_n,
-        "udzial": udzial_f,
-        "poslizg": MAX_POSLIZG,
-        "stop": STOP_LOSS,
-    })
-    werdykt = (shield or {}).get("werdykt")
-    dozwolony = bramka["ok"] and werdykt in WERDYKTY_DO_HANDLU
-    if bramka["ok"] and shield is None:
-        bramka = {
-            "ok": False,
-            "powod": "Shield jeszcze nie ocenił SOL. Zlecenie próbne nie dostaje zgody.",
-        }
-    elif bramka["ok"] and werdykt not in WERDYKTY_DO_HANDLU:
-        bramka = {
-            "ok": False,
-            "powod": "Shield nie przepuszcza SOL (" + str(werdykt) + ").",
-        }
     kapital_f = _liczba(kapital)
-    kwota = udzial_f * kapital_f if dozwolony and kapital_f is not None else 0.0
-    if dozwolony and kapital_f is None:
-        kwota = float("nan")
-    dozwolony, udzial_f, kwota, bramka = _rozmiar_do_zapisu(udzial_f, kwota, dozwolony, bramka)
+    kwota = udzial_f * kapital_f if kapital_f is not None else float("nan")
+    powod_danych = _blokada_danych_sol(radar)
+    if powod_danych:
+        dozwolony = False
+        udzial_f = 0.0
+        kwota = 0.0
+        bramka = {"ok": False, "powod": powod_danych}
+    else:
+        dozwolony, udzial_f, kwota, bramka = risk_engine(
+            {
+                "akcja": akcja_n,
+                "udzial": udzial_f,
+                "poslizg": MAX_POSLIZG,
+                "stop": STOP_LOSS,
+            },
+            shield,
+            udzial_f,
+            kwota,
+            nazwa="SOL",
+        )
     uzasadnienie = zbuduj_uzasadnienie({
         "luka": radar.get("luka"),
         "jupiter": radar.get("jupiter"),
@@ -3257,6 +3407,54 @@ def _ustaw_agenta(nazwa: str, stan: str, tekst: str) -> None:
     _state["agenci"][nazwa] = {"nazwa": nazwa, "stan": stan, "tekst": tekst}
 
 
+def _ustaw_risk(kontrola: str, powod: str, stan: str) -> None:
+    """Widok Risk Engine. Limity i blokada wypłaty zostają stałe."""
+    _state["risk"] = {
+        "kontrola": kontrola,
+        "powod": powod,
+        "udzial_max": MAX_UDZIAL,
+        "poslizg_max": MAX_POSLIZG,
+        "stop_loss": STOP_LOSS,
+        "wyplaty": "ZAKAZANE",
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+    }
+    _ustaw_agenta("Risk Engine", stan, "Kontrola " + kontrola + ". " + powod)
+
+
+def _odswiez_risk_bez_nowej_decyzji(shield: dict | None) -> None:
+    """Stan karty, gdy decyzja_luki nie zwraca nowego wiersza.
+
+    Cooldown nie zostawia poprzedniej zgody, gdy Shield już blokuje.
+    """
+    _, _, _, bramka = risk_engine(
+        {
+            "akcja": "KUP",
+            "udzial": MAX_UDZIAL,
+            "poslizg": MAX_POSLIZG,
+            "stop": STOP_LOSS,
+        },
+        shield,
+        MAX_UDZIAL,
+        1.0,
+    )
+    if bramka["ok"]:
+        _ustaw_risk(
+            "CZUWA",
+            "Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL. "
+            "Udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
+            "AKTYWNY",
+        )
+        _ustaw_agenta(
+            "Tripwire",
+            "AKTYWNY",
+            "Czuwa. Maksimum 35% kapitału, poślizg 1,5%, stop-loss −5%. Wypłata zablokowana.",
+        )
+        return
+    powod = bramka.get("powod") or "Shield albo Tripwire zatrzymuje transakcję."
+    _ustaw_agenta("Tripwire", "BLOKADA", powod)
+    _ustaw_risk("BLOKADA", powod, "BLOKADA")
+
+
 def _rezerwuj(klucz: tuple[str, str], teraz: float, przerwa: float = 120.0) -> bool:
     """Brak poprzedniej decyzji nie jest decyzją z chwili 0 i nie blokuje pierwszej."""
     with _lock:
@@ -3294,7 +3492,8 @@ def decyzja_luki(
     """Zwraca wiersz dziennika albo None, gdy nie ma nowej transakcji."""
     teraz = time.monotonic() if teraz is None else teraz
     luka = _liczba(radar.get("luka"))
-    if not radar.get("swieze") or luka is None or shield is None:
+    kontrola = (radar.get("validator") or {}).get("kontrola")
+    if kontrola == "BLOKADA" or not radar.get("swieze") or luka is None or shield is None:
         return None
     if abs(luka) < PROG_LUKI:
         return None
@@ -3307,20 +3506,16 @@ def decyzja_luki(
         udzial = min(MAX_UDZIAL, udzial * 0.5)
     kapital_f = _liczba(kapital)
     kwota = udzial * kapital_f if kapital_f is not None else float("nan")
-    bramka = tripwire({
-        "akcja": akcja,
-        "udzial": udzial,
-        "poslizg": MAX_POSLIZG,
-        "stop": STOP_LOSS,
-    })
-    dozwolony = shield.get("werdykt") in WERDYKTY_DO_HANDLU and bramka["ok"]
-    if not dozwolony and bramka["ok"]:
-        bramka = {
-            "ok": False,
-            "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
-        }
-    dozwolony, udzial_zapis, kwota_zapis, bramka = _rozmiar_do_zapisu(
-        udzial, kwota, dozwolony, bramka
+    dozwolony, udzial_zapis, kwota_zapis, bramka = risk_engine(
+        {
+            "akcja": akcja,
+            "udzial": udzial,
+            "poslizg": MAX_POSLIZG,
+            "stop": STOP_LOSS,
+        },
+        shield,
+        udzial,
+        kwota,
     )
     status = "ZATWIERDZONA" if dozwolony else "ODRZUCONA"
     rynek = (moneta or {}).get("rynek") or {}
@@ -3357,6 +3552,10 @@ def decyzja_luki(
         status,
         uzasadnienie,
     )
+    wiersz["_risk"] = {
+        "kontrola": "PRZEPUSZCZA" if dozwolony else "BLOKADA",
+        "powod": bramka.get("powod") or "",
+    }
     return wiersz
 
 
@@ -3403,31 +3602,19 @@ def decyzja_monety(moneta: dict, kapital: float, teraz: float | None = None) -> 
     if shield.get("werdykt") == "OSTRZEZENIE":
         udzial *= 0.5
     udzial = min(MAX_UDZIAL, udzial)
-    bramka = tripwire({
-        "akcja": sygnal,
-        "udzial": udzial,
-        "poslizg": MAX_POSLIZG,
-        "stop": STOP_LOSS,
-    })
-    dozwolony = shield.get("werdykt") in WERDYKTY_DO_HANDLU and bramka["ok"] and bool(moneta.get("mint"))
-    if not moneta.get("mint"):
-        bramka = {
-            "ok": False,
-            "powod": "Brak adresu mint. Bez kontroli emisji, LP, posiadaczy i honeypotu transakcja stoi.",
-        }
-        dozwolony = False
-    elif shield.get("werdykt") not in WERDYKTY_DO_HANDLU and bramka["ok"]:
-        bramka = {
-            "ok": False,
-            "powod": "Shield nie przepuszcza tej monety (" + str(shield.get("werdykt")) + ").",
-        }
-        dozwolony = False
     kapital_f = _liczba(kapital)
-    kwota = udzial * kapital_f if dozwolony and kapital_f is not None else 0.0
-    if dozwolony and kapital_f is None:
-        kwota = float("nan")
-    dozwolony, udzial_zapis, kwota_zapis, bramka = _rozmiar_do_zapisu(
-        udzial, kwota, dozwolony, bramka
+    kwota = udzial * kapital_f if kapital_f is not None else float("nan")
+    dozwolony, udzial_zapis, kwota_zapis, bramka = risk_engine(
+        {
+            "akcja": sygnal,
+            "udzial": udzial,
+            "poslizg": MAX_POSLIZG,
+            "stop": STOP_LOSS,
+        },
+        shield,
+        udzial,
+        kwota,
+        mint=moneta.get("mint"),
     )
     uzasadnienie = zbuduj_uzasadnienie({
         "luka": luka,
@@ -3907,7 +4094,7 @@ def _cykl_cen() -> dict | None:
     with _lock:
         t0 = time.monotonic()
         _liczniki["porownania"] += 1
-        radar = ocen_radar(_cache, teraz=t0)
+        radar = validator(_cache, teraz=t0)
         dopisz_pomiar_swiezosci(
             _pomiar,
             radar,
@@ -3918,31 +4105,67 @@ def _cykl_cen() -> dict | None:
         _state["cykl"] += 1
         _state["werdykt"] = _przelicz_werdykt(radar)
         _ustaw_agenta("Radar", "AKTYWNY" if radar.get("jupiter") else "CZEKA", _tekst_radaru(radar))
+        stan_v, tekst_v = _tekst_validatora(radar)
+        _ustaw_agenta("Validator", stan_v, tekst_v)
         shield = None
         for moneta in _state["monety"]:
             if moneta.get("bazowy"):
                 shield = moneta.get("shield")
                 break
         sol = next((moneta for moneta in _state["monety"] if moneta.get("bazowy")), None)
-        if radar.get("swieze") and radar.get("luka") is not None and abs(radar["luka"]) >= PROG_LUKI:
+        luka_radar = _liczba(radar.get("luka"))
+        dane_gotowe = (
+            (radar.get("validator") or {}).get("kontrola") == "PRZECHODZI"
+            and luka_radar is not None
+        )
+        if dane_gotowe and abs(luka_radar) >= PROG_LUKI:
             if shield is None:
                 _ustaw_agenta("Trigger", "CZEKA", "Luka przekracza próg. Czekam na werdykt Shield dla SOL.")
+                _ustaw_risk(
+                    "CZUWA",
+                    "Czekam na werdykt Shield dla SOL. Udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
+                    "CZEKA",
+                )
             else:
                 decyzja = decyzja_luki(radar, shield, kapital_usd(), teraz=t0, moneta=sol)
                 if decyzja is None:
                     _ustaw_agenta("Trigger", "AKTYWNY", "Luka nadal poza progiem. Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL.")
-                elif decyzja["status"] == "ZATWIERDZONA_NIEWYSLANA":
-                    _ustaw_agenta("Trigger", "AKTYWNY", "Próg luki SOL przekroczony. Tripwire przepuścił decyzję do dziennika.")
-                    _ustaw_agenta("Tripwire", "AKTYWNY", "Limity 35% / 1,5% / −5% spełnione. Wypłata zablokowana.")
+                    _odswiez_risk_bez_nowej_decyzji(shield)
                 else:
-                    _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
-                    _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
+                    info = decyzja.pop("_risk", None) or {}
+                    if decyzja["status"] == "ZATWIERDZONA_NIEWYSLANA":
+                        _ustaw_agenta("Trigger", "AKTYWNY", "Próg luki SOL przekroczony. Tripwire przepuścił decyzję do dziennika.")
+                        _ustaw_agenta("Tripwire", "AKTYWNY", "Limity 35% / 1,5% / −5% spełnione. Wypłata zablokowana.")
+                        _ustaw_risk(
+                            "PRZEPUSZCZA",
+                            info.get("powod") or "Limity spełnione: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%.",
+                            "AKTYWNY",
+                        )
+                    else:
+                        _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
+                        _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
+                        _ustaw_risk(
+                            "BLOKADA",
+                            info.get("powod") or "Shield albo Tripwire zatrzymuje transakcję.",
+                            "BLOKADA",
+                        )
         else:
             if radar.get("swieze"):
                 tekst_triggera = "Brak wejścia. Próg luki SOL to 0,40% przy świeżych cenach Jupiter, Binance, OKX i Kraken."
+                _ustaw_risk(
+                    "CZUWA",
+                    "Brak decyzji. Próg luki SOL to 0,40%. Shield i Tripwire: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
+                    "AKTYWNY",
+                )
             else:
                 tekst_triggera = "Sygnał wstrzymany. " + (
                     radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
+                )
+                _ustaw_risk(
+                    "BLOKADA",
+                    "Decyzja SOL stoi, bo Validator blokuje dane. "
+                    + ((radar.get("validator") or {}).get("powod") or "ceny błędne albo nieświeże"),
+                    "BLOKADA",
                 )
             _ustaw_agenta(
                 "Trigger",
@@ -4204,6 +4427,18 @@ def snapshot() -> dict:
         blad_oceny = _state.get("blad_oceny") or ""
         pomiar = widok_pomiaru_swiezosci(_pomiar, time.monotonic())
         diagnostyka = widok_diagnostyki()
+        risk = dict(_state.get("risk") or {
+            "kontrola": "CZUWA",
+            "powod": (
+                "Shield i Tripwire czekają. Udział do 35% kapitału, poślizg do 1,5%, "
+                "stop-loss −5%. Wypłata zablokowana."
+            ),
+            "udzial_max": MAX_UDZIAL,
+            "poslizg_max": MAX_POSLIZG,
+            "stop_loss": STOP_LOSS,
+            "wyplaty": "ZAKAZANE",
+            "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        })
     kapital = kapital_usd()
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
@@ -4232,6 +4467,7 @@ def snapshot() -> dict:
         "blad_oceny": blad_oceny,
         "pomiar_swiezosci": pomiar,
         "diagnostyka_pobrania": diagnostyka,
+        "risk": risk,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
