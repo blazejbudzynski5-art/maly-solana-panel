@@ -2416,6 +2416,14 @@ def _tekst_validatora(radar: dict) -> tuple[str, str]:
     return "BLOKADA", "Kontrola BLOKADA. Powód: " + powod
 
 
+def _komplet_cen_sol(radar: dict) -> bool:
+    return (
+        bool(radar.get("swieze"))
+        and _liczba(radar.get("luka")) is not None
+        and all(_cena_ok(_cena_z_radaru(radar, nazwa)) for nazwa in ZRODLA_DECYZJI)
+    )
+
+
 def _blokada_danych_sol(radar: dict) -> str:
     """Powód odmowy, gdy dane SOL nie nadają się do decyzji. Pusty, gdy nadają się."""
     widok = radar.get("validator") or {}
@@ -2425,7 +2433,11 @@ def _blokada_danych_sol(radar: dict) -> str:
         return ""
     if radar.get("swieze") is False:
         return radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
-    return ""
+    if _komplet_cen_sol(radar):
+        return ""
+    if not radar:
+        return "brak danych SOL"
+    return "brak zakończonej kontroli danych SOL"
 
 
 def _widok_coingecko(zrodlo: dict | None) -> dict:
@@ -3001,13 +3013,19 @@ def tripwire(zlecenie: dict) -> dict:
 _BEZ_MINTU = object()
 
 
-def _udzial_do_zapisu(zlecenie: dict, udzial: float) -> float:
-    """Jedna liczba udziału. Kontrola i dziennik dostają większą z podanych."""
-    ze_zlecenia = _liczba(zlecenie.get("udzial")) if "udzial" in zlecenie else None
+def _udzial_do_zapisu(zlecenie: dict, udzial: float) -> tuple[float, str]:
+    """Jedna liczba udziału. Rozbieżne źródła nie powiększają rozmiaru."""
     z_zapisu = _liczba(udzial)
+    if "udzial" not in zlecenie:
+        if z_zapisu is None:
+            return float("nan"), "Udział nie jest skończoną liczbą."
+        return z_zapisu, ""
+    ze_zlecenia = _liczba(zlecenie.get("udzial"))
     if ze_zlecenia is None or z_zapisu is None:
-        return float("nan")
-    return max(ze_zlecenia, z_zapisu)
+        return float("nan"), "Udział nie jest skończoną liczbą."
+    if abs(ze_zlecenia - z_zapisu) > 1e-12:
+        return float("nan"), "Udział w zleceniu i udział do zapisu się nie zgadzają."
+    return z_zapisu, ""
 
 
 def risk_engine(
@@ -3024,7 +3042,14 @@ def risk_engine(
     Nie zmienia limitów i nie wysyła transakcji. Wypłata odpada w Tripwire.
     Udział sprawdzany przez Tripwire jest tym, który wraca do zapisu.
     """
-    rozmiar = _udzial_do_zapisu(zlecenie, udzial)
+    rozmiar, powod_rozmiaru = _udzial_do_zapisu(zlecenie, udzial)
+    if powod_rozmiaru:
+        return _rozmiar_do_zapisu(
+            0.0,
+            0.0,
+            False,
+            {"ok": False, "powod": powod_rozmiaru},
+        )
     bramka = tripwire({**zlecenie, "udzial": rozmiar})
     dozwolony = bramka["ok"]
     if mint is not _BEZ_MINTU and not mint:

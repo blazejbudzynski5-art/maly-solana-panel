@@ -4987,7 +4987,7 @@ class TestStanowisko(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(udzial, 0.0)
         self.assertEqual(kwota, 0.0)
-        self.assertIn("35%", bramka["powod"])
+        self.assertIn("się nie zgadzają", bramka["powod"])
         self.assertNotIn("Limity spełnione", bramka["powod"])
         zgodny, udzial, kwota, bramka = stanowisko.risk_engine(
             {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.015, "stop": -0.05},
@@ -5057,6 +5057,97 @@ class TestStanowisko(unittest.TestCase):
         self.assertEqual(karta["stan"], "BLOKADA")
         self.assertIn("Shield", karta["tekst"])
         self.assertIn(widok["risk"]["powod"], karta["tekst"])
+
+    def test_zlecenie_probne_blokuje_pusty_radar_i_przechodzi_przy_swiezym(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        sciezka = Path(self._tmp.name) / "pusty-radar.csv"
+        puste = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar={},
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(puste["status"], "ODRZUCONA")
+        self.assertEqual(puste["udzial_kapitalu"], "0.0000")
+        self.assertEqual(puste["kwota_usd"], "0.00")
+        self.assertEqual(puste["wyslano_on_chain"], "nie")
+        self.assertIn("brak danych SOL", puste["uzasadnienie"])
+        self.assertIn("DRY_RUN", puste["uzasadnienie"])
+        bez_kontroli = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar={"swieze": True},
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(bez_kontroli["status"], "ODRZUCONA")
+        self.assertEqual(bez_kontroli["kwota_usd"], "0.00")
+        self.assertIn("brak zakończonej kontroli", bez_kontroli["uzasadnienie"])
+        teraz = time.monotonic()
+        swiezy = stanowisko.validator(
+            self._ceny_z_wiekiem(
+                teraz,
+                0.2,
+                {"Jupiter": 100.0, "Binance": 100.2, "OKX": 100.2, "Kraken": 100.2},
+            ),
+            teraz=teraz,
+        )
+        self.assertEqual(swiezy["validator"]["kontrola"], "PRZECHODZI")
+        zgodne = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=swiezy,
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(zgodne["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(zgodne["wyslano_on_chain"], "nie")
+        self.assertAlmostEqual(float(zgodne["udzial_kapitalu"]), 0.05)
+        self.assertAlmostEqual(float(zgodne["kwota_usd"]), 50.0)
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            zapis = list(csv.DictReader(handle))
+        self.assertEqual(len(zapis), 3)
+        self.assertEqual(zapis[0]["status"], "ODRZUCONA")
+        self.assertEqual(zapis[1]["status"], "ODRZUCONA")
+        self.assertEqual(zapis[2]["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertTrue(all(wiersz["wyslano_on_chain"] == "nie" for wiersz in zapis))
+
+    def test_risk_engine_odrzuca_rozbiezne_udzialy(self):
+        self.assertEqual(stanowisko.MAX_UDZIAL, 0.35)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        shield = _shield_bazowy()
+        ok, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.3, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(udzial, 0.0)
+        self.assertEqual(kwota, 0.0)
+        self.assertIn("się nie zgadzają", bramka["powod"])
+        self.assertNotIn("Limity spełnione", bramka["powod"])
+        zgodny, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertTrue(zgodny)
+        self.assertAlmostEqual(udzial, 0.1)
+        self.assertAlmostEqual(kwota, 100.0)
+        self.assertIn("Limity spełnione", bramka["powod"])
+        kod = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("return max(ze_zlecenia, z_zapisu)", kod)
+        self.assertIn("DRY_RUN", Path(__file__).with_name("app.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
