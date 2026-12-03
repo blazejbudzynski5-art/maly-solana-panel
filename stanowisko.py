@@ -11,6 +11,7 @@ Panel nie podpisuje i nie wysyła transakcji on-chain.
 CoinGecko jest źródłem tylko do odczytu. Cena SOL pochodzi z pul DEX
 na Solanie. Klucz zostaje w COINGECKO_API_KEY i w nagłówku HTTP.
 Pobranie ma własny takt i nie wchodzi w porównanie co 400 ms.
+Przy COINGECKO_DEMO=1 takt wynosi 600 s, a cena jest tylko odniesieniem.
 """
 
 from __future__ import annotations
@@ -92,8 +93,13 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 WYSLANO_ON_CHAIN = "nie"
 # Własny takt, poza pętlą 400 ms i poza pobieraniem Jupitera oraz giełd.
 # Deadline jest osobny: nie zmienia 0,9 s ani 2,2 s.
+# Plan Analyst zostaje przy 1,5 s. Plan Demo (COINGECKO_DEMO=1) ma 600 s,
+# żeby pełny cykl — cena onchain i odniesienie simple/price — mieścił się
+# w bezpłatnym limicie. Po HTTP 429 dolną granicą czekania jest Retry-After.
 INTERWAL_COINGECKO_S = 1.5
+INTERWAL_COINGECKO_DEMO_S = 600.0
 TIMEOUT_COINGECKO_S = 1.5
+DNI_PROGNOZY_COINGECKO = 31
 COINGECKO_PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 COINGECKO_DEMO_BASE = "https://api.coingecko.com/api/v3"
 COINGECKO_NAGLOWEK_PRO = "x-cg-pro-api-key"
@@ -378,6 +384,12 @@ def _znacznik_unix(value) -> int | None:
     if liczba <= 0:
         return None
     return liczba
+
+
+def _utc_z_unix(znacznik) -> str | None:
+    if not isinstance(znacznik, int):
+        return None
+    return datetime.fromtimestamp(znacznik, timezone.utc).isoformat(timespec="seconds")
 
 
 def parsuj_coingecko_onchain(payload: dict, mint: str = SOL_MINT) -> dict:
@@ -1477,11 +1489,18 @@ def pozostalo_z_naglowka(naglowki) -> float | None:
         return None
 
 
+def interwal_coingecko() -> float:
+    """Analyst: 1,5 s. Demo: 600 s. Próg świeżości czterech źródeł zostaje 2,5 s."""
+    if os.environ.get("COINGECKO_DEMO", "").strip() == "1":
+        return INTERWAL_COINGECKO_DEMO_S
+    return INTERWAL_COINGECKO_S
+
+
 def interwal_pobrania(nazwa: str) -> float:
     if nazwa == "Jupiter":
         return INTERWAL_JUPITER_S
     if nazwa == "CoinGecko":
-        return INTERWAL_COINGECKO_S
+        return interwal_coingecko()
     return INTERWAL_POBRANIA_S
 
 
@@ -1539,6 +1558,72 @@ def czekanie_po_odpowiedzi(nazwa: str, wynik: dict, proba_429: int) -> float:
     return bazowe
 
 
+def odstep_coingecko(minelo: float, kara: float = 0.0) -> float:
+    """Czekanie po odpowiedzi.
+
+    Interwał liczy się od startu cyklu, więc odejmuje się czas już zużyty.
+    Retry-After liczy się od otrzymania odpowiedzi i nie jest skracany
+    o czas pobrania. Gdy jest dłuższy niż reszta interwału, wygrywa w całości.
+    """
+    try:
+        kara_f = max(0.0, float(kara or 0.0))
+    except (TypeError, ValueError):
+        kara_f = 0.0
+    try:
+        minelo_f = max(0.0, float(minelo))
+    except (TypeError, ValueError):
+        minelo_f = 0.0
+    zostalo_interwal = max(0.0, interwal_coingecko() - minelo_f)
+    if kara_f > 0:
+        return max(zostalo_interwal, kara_f)
+    return zostalo_interwal
+
+
+def zapytania_planu_coingecko() -> dict:
+    """Pełny cykl: onchain i simple/price.
+
+    Ponowienie to drugie i kolejne żądanie tego samego adresu w tym samym
+    cyklu. Harmonogram go nie dokłada. Po HTTP 429 cykl czeka Retry-After,
+    a następne żądanie liczy się już w kolejnym cyklu.
+    """
+    return {"zadania_http": 2, "ponowienia": 0}
+
+
+def prognoza_coingecko(
+    zadania_http: int | None = None,
+    ponowienia: int | None = None,
+    interwal_s: float | None = None,
+    dni: int = DNI_PROGNOZY_COINGECKO,
+) -> dict:
+    """Zużycie = wszystkie żądania HTTP jednego cyklu, razem z ponowieniami, razy cykle."""
+    plan = zapytania_planu_coingecko()
+    zadania_n = plan["zadania_http"] if zadania_http is None else int(zadania_http)
+    ponowienia_n = plan["ponowienia"] if ponowienia is None else int(ponowienia)
+    if zadania_n < 0 or ponowienia_n < 0:
+        raise ValueError("liczba żądań nie może być ujemna")
+    if ponowienia_n > zadania_n:
+        raise ValueError("ponowienia są częścią żądań cyklu")
+    interwal = interwal_coingecko() if interwal_s is None else float(interwal_s)
+    if interwal <= 0:
+        raise ValueError("interwał musi być dodatni")
+    dni_n = int(dni)
+    cykle = (dni_n * 24 * 3600) / interwal
+    zuzycie = zadania_n * cykle
+    if zuzycie == int(zuzycie):
+        zuzycie = int(zuzycie)
+    if cykle == int(cykle):
+        cykle = int(cykle)
+    return {
+        "zadania_http": zadania_n,
+        "ponowienia": ponowienia_n,
+        "na_cykl": zadania_n,
+        "interwal_s": interwal,
+        "dni": dni_n,
+        "cykle": cykle,
+        "zuzycie": zuzycie,
+    }
+
+
 def opoznienie_ponowienia(proba: int, retry_after: float | None = None) -> float:
     """Narastające opóźnienie po 429. Retry-After jest dolną granicą."""
     proba = max(1, int(proba))
@@ -1591,6 +1676,23 @@ def scal_kwotowanie(poprzednia: dict | None, wynik: dict, teraz: float | None = 
     return baza
 
 
+class _LicznikHTTP:
+    """Żądania jednego cyklu. Powtórzenie tego samego adresu jest ponowieniem."""
+
+    def __init__(self):
+        self.zadania = 0
+        self.ponowienia = 0
+        self._razy: dict[str, int] = {}
+
+    def odnotuj(self, url: str) -> None:
+        self._razy[url] = self._razy.get(url, 0) + 1
+        if self._razy[url] > 1:
+            self.ponowienia += 1
+        self.zadania += 1
+        with _lock:
+            _liczniki["coingecko_zapytania"] = _liczniki.get("coingecko_zapytania", 0) + 1
+
+
 def _sekret_coingecko() -> str:
     return os.environ.get("COINGECKO_API_KEY", "").strip()
 
@@ -1619,6 +1721,12 @@ def tryb_coingecko() -> str:
     if not _sekret_coingecko():
         return "demo" if demo else "brak"
     return "demo" if demo else "analyst"
+
+
+def _demo_coingecko(zrodlo: dict | None) -> bool:
+    """Demo jest ceną referencyjną i nie wchodzi do mediany czterech źródeł."""
+    tryb = (zrodlo or {}).get("tryb") or tryb_coingecko()
+    return tryb == "demo"
 
 
 def baza_coingecko() -> str:
@@ -1707,6 +1815,9 @@ def scal_coingecko(poprzednia: dict | None, wynik: dict) -> dict:
             "tryb": wynik.get("tryb") or baza.get("tryb") or tryb_coingecko(),
             "odniesienie_usd": baza.get("odniesienie_usd"),
             "odniesienie_at": baza.get("odniesienie_at"),
+            "czas_pobrania_utc": wynik.get("czas_pobrania_utc") or wynik.get("czas_utc"),
+            "zadania_http": wynik.get("zadania_http", baza.get("zadania_http")),
+            "ponowienia": wynik.get("ponowienia", baza.get("ponowienia")),
             "atrybucja": ATRYBUCJA_COINGECKO,
         }
         if wynik.get("odniesienie_odswiezone"):
@@ -1718,7 +1829,7 @@ def scal_coingecko(poprzednia: dict | None, wynik: dict) -> dict:
             elif _cena_ok(ref_cena):
                 utrzymana["odniesienie_usd"] = float(ref_cena)
                 utrzymana["odniesienie_at"] = ref_at if isinstance(ref_at, int) else None
-        return utrzymana
+        return _dopisz_znaczniki_cen(utrzymana)
     if wynik.get("stare"):
         return baza or _puste_coingecko()
     if _cena_ok(baza.get("cena")) and baza.get("pobrano") is not None:
@@ -1729,9 +1840,12 @@ def scal_coingecko(poprzednia: dict | None, wynik: dict) -> dict:
         utrzymana["dostepne"] = bool(wynik.get("dostepne", baza.get("dostepne", False)))
         if wynik.get("tryb"):
             utrzymana["tryb"] = wynik["tryb"]
+        if wynik.get("zadania_http") is not None:
+            utrzymana["zadania_http"] = wynik.get("zadania_http")
+            utrzymana["ponowienia"] = wynik.get("ponowienia")
         utrzymana["atrybucja"] = ATRYBUCJA_COINGECKO
-        return utrzymana
-    return {
+        return _dopisz_znaczniki_cen(utrzymana)
+    return _dopisz_znaczniki_cen({
         "zrodlo": "CoinGecko",
         "cena": None,
         "blad": _bez_sekretu(str(wynik.get("blad") or "niedostępne")),
@@ -1745,14 +1859,41 @@ def scal_coingecko(poprzednia: dict | None, wynik: dict) -> dict:
         "zmiana_24h": None,
         "odniesienie_usd": None,
         "odniesienie_at": None,
+        "czas_pobrania_utc": None,
+        "czas_aktualizacji_at": None,
+        "czas_aktualizacji_utc": None,
+        "zadania_http": wynik.get("zadania_http"),
+        "ponowienia": wynik.get("ponowienia"),
         "atrybucja": ATRYBUCJA_COINGECKO,
-    }
+    })
 
 
-def _czytaj_json_coingecko(url: str, naglowki: dict, koniec: float, otwieracz):
+def _dopisz_znaczniki_cen(rekord: dict) -> dict:
+    """Czas aktualizacji bierze się tylko z last_updated_at odniesienia.
+
+    Ostatni handel zostaje osobno. Nie zastępuje czasu aktualizacji ceny.
+    """
+    ref_at = rekord.get("odniesienie_at")
+    if isinstance(ref_at, int):
+        rekord["czas_aktualizacji_at"] = ref_at
+        rekord["czas_aktualizacji_utc"] = _utc_z_unix(ref_at)
+    else:
+        rekord["czas_aktualizacji_at"] = None
+        rekord["czas_aktualizacji_utc"] = None
+    handel = rekord.get("ostatni_handel")
+    if isinstance(handel, int):
+        rekord["czas_ostatniego_handlu_utc"] = _utc_z_unix(handel)
+    else:
+        rekord["czas_ostatniego_handlu_utc"] = None
+    return rekord
+
+
+def _czytaj_json_coingecko(url: str, naglowki: dict, koniec: float, otwieracz, licznik=None):
     zostalo = koniec - time.monotonic()
     if zostalo <= 0.05:
         raise _KoniecCzasu("koniec czasu pobrania")
+    if licznik is not None:
+        licznik.odnotuj(url)
     if otwieracz is not None:
         payload = otwieracz(url, timeout=zostalo, naglowki=naglowki)
         if time.monotonic() > koniec:
@@ -1809,6 +1950,8 @@ def pobierz_coingecko_raz(otwieracz=None, timeout: float | None = None) -> dict:
             "dostepne": False,
             "tryb": tryb,
             "pobrano": None,
+            "zadania_http": 0,
+            "ponowienia": 0,
         }
         with _lock:
             _cache["CoinGecko"] = scal_coingecko(_cache.get("CoinGecko"), wynik)
@@ -1826,14 +1969,14 @@ def pobierz_coingecko_raz(otwieracz=None, timeout: float | None = None) -> dict:
         raise RuntimeError("klucz CoinGecko nie może iść w URL")
     naglowki = {naglowek_coingecko(): sekret}
     host = urlparse(url).netloc
-    with _lock:
-        _liczniki["coingecko_zapytania"] = _liczniki.get("coingecko_zapytania", 0) + 1
+    licznik = _LicznikHTTP()
     try:
-        payload = _czytaj_json_coingecko(url, naglowki, koniec, otwieracz)
+        payload = _czytaj_json_coingecko(url, naglowki, koniec, otwieracz, licznik)
         sparsowane = parsuj_coingecko_onchain(payload)
         teraz = time.monotonic()
         if teraz > koniec:
             raise _KoniecCzasu("koniec czasu pobrania")
+        czas_pobrania = datetime.now(timezone.utc).isoformat(timespec="seconds")
         wynik = {
             "zrodlo": "CoinGecko",
             "cena": sparsowane["cena"],
@@ -1844,48 +1987,58 @@ def pobierz_coingecko_raz(otwieracz=None, timeout: float | None = None) -> dict:
             "dostepne": True,
             "tryb": tryb,
             "pobrano": teraz,
-            "czas_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "czas_utc": czas_pobrania,
+            "czas_pobrania_utc": czas_pobrania,
             "host": host,
             "start": start,
         }
         if koniec - time.monotonic() > 0.2:
             try:
-                odniesienie = _czytaj_json_coingecko(url_ref, naglowki, koniec, otwieracz)
+                odniesienie = _czytaj_json_coingecko(url_ref, naglowki, koniec, otwieracz, licznik)
                 if time.monotonic() <= koniec:
                     proste = parsuj_coingecko_simple(odniesienie)
                     wynik["odniesienie_usd"] = proste["cena"]
                     wynik["odniesienie_at"] = proste["last_updated_at"]
                     wynik["odniesienie_odswiezone"] = True
             except Exception as error:
+                retry = None
+                if isinstance(error, HTTPError) and error.code == 429:
+                    retry = retry_after_z_naglowka(getattr(error, "headers", None))
+                    wynik["retry_after"] = retry
+                    wynik["blad_odniesienia"] = "HTTP 429"
                 _log_coingecko(
                     "CoinGecko odniesienie " + host + ": " + _bez_sekretu(_blad_pobrania(error))
                 )
     except Exception as error:
         wynik = _blad_coingecko(error, tryb, host, start, True)
         _log_coingecko("CoinGecko błąd " + host + ": " + str(wynik.get("blad") or ""))
+    wynik["zadania_http"] = licznik.zadania
+    wynik["ponowienia"] = licznik.ponowienia
     with _lock:
         _cache["CoinGecko"] = scal_coingecko(_cache.get("CoinGecko"), wynik)
         zapisany = dict(_cache["CoinGecko"])
     if wynik.get("retry_after") is not None:
         zapisany = {**zapisany, "retry_after": wynik.get("retry_after")}
+    if wynik.get("blad_odniesienia"):
+        zapisany = {**zapisany, "blad_odniesienia": wynik.get("blad_odniesienia")}
     return zapisany
 
 
 def _petla_coingecko() -> None:
-    """Takt 1,5 s. Poza porównaniem co 400 ms i poza pobieraniem giełd."""
+    """Własny takt. Poza porównaniem co 400 ms i poza pobieraniem giełd."""
     while not _stop.is_set():
         t0 = time.monotonic()
         kara = 0.0
         try:
             wynik = pobierz_coingecko_raz()
-            if str(wynik.get("blad") or "").startswith("HTTP 429"):
+            if wynik.get("retry_after") is not None or str(wynik.get("blad") or "").startswith("HTTP 429"):
                 try:
                     kara = max(0.0, float(wynik.get("retry_after") or 0.0))
                 except (TypeError, ValueError):
                     kara = 0.0
         except Exception as error:
             _log_coingecko("CoinGecko pętla: " + _bez_sekretu(_blad_pobrania(error)))
-        zostalo = max(INTERWAL_COINGECKO_S, kara) - (time.monotonic() - t0)
+        zostalo = odstep_coingecko(time.monotonic() - t0, kara)
         if zostalo > 0 and _stop.wait(zostalo):
             return
 
@@ -2043,9 +2196,10 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
             coingecko_zrodlo = zrodlo
         cena = zrodlo.get("cena")
         swieza, wiek = _do_sygnalu(zrodlo, teraz)
+        referencyjna = nazwa == "CoinGecko" and _demo_coingecko(zrodlo)
         if swieza and nazwa != "CoinGecko":
             swieze_cex += 1
-        if swieza:
+        if swieza and not referencyjna:
             do_mediany.append(cena)
         if nazwa != "CoinGecko":
             powod = _opis_wstrzymania(nazwa, zrodlo, wiek, swieza)
@@ -2061,6 +2215,10 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
         }
         if nazwa == "CoinGecko":
             wiersz["atrybucja"] = ATRYBUCJA_COINGECKO
+            wiersz["referencyjna"] = referencyjna
+            wiersz["czas_pobrania_utc"] = zrodlo.get("czas_pobrania_utc")
+            wiersz["czas_aktualizacji_utc"] = zrodlo.get("czas_aktualizacji_utc")
+            wiersz["czas_ostatniego_handlu_utc"] = zrodlo.get("czas_ostatniego_handlu_utc")
         wiersze.append(wiersz)
 
     jupiter = ceny.get("Jupiter") or {}
@@ -2094,13 +2252,34 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
         "swieze": swieze,
         "powod_wstrzymania": "; ".join(powody),
         "zrodla": wiersze,
-        "coingecko": {
-            "dostepne": bool(coingecko_zrodlo.get("dostepne")),
-            "tryb": coingecko_zrodlo.get("tryb") or tryb_coingecko(),
-            "odniesienie_usd": coingecko_zrodlo.get("odniesienie_usd"),
-            "zmiana_24h": coingecko_zrodlo.get("zmiana_24h"),
-            "atrybucja": ATRYBUCJA_COINGECKO,
-        },
+        "coingecko": _widok_coingecko(coingecko_zrodlo),
+    }
+
+
+def _widok_coingecko(zrodlo: dict | None) -> dict:
+    zrodlo = zrodlo or {}
+    plan = prognoza_coingecko()
+    tryb = zrodlo.get("tryb") or tryb_coingecko()
+    return {
+        "dostepne": bool(zrodlo.get("dostepne")),
+        "tryb": tryb,
+        "referencyjna": tryb == "demo",
+        "odniesienie_usd": zrodlo.get("odniesienie_usd"),
+        "zmiana_24h": zrodlo.get("zmiana_24h"),
+        "czas_pobrania_utc": zrodlo.get("czas_pobrania_utc"),
+        "czas_aktualizacji_utc": _utc_z_unix(zrodlo.get("odniesienie_at"))
+        if isinstance(zrodlo.get("odniesienie_at"), int)
+        else None,
+        "czas_ostatniego_handlu_utc": _utc_z_unix(zrodlo.get("ostatni_handel"))
+        if isinstance(zrodlo.get("ostatni_handel"), int)
+        else zrodlo.get("czas_ostatniego_handlu_utc"),
+        "interwal_s": plan["interwal_s"],
+        "zadania_na_cykl": plan["zadania_http"],
+        "ponowienia_na_cykl": plan["ponowienia"],
+        "zadania_ostatni_cykl": zrodlo.get("zadania_http"),
+        "ponowienia_ostatni_cykl": zrodlo.get("ponowienia"),
+        "prognoza_31d": plan["zuzycie"],
+        "atrybucja": ATRYBUCJA_COINGECKO,
     }
 
 
@@ -3858,7 +4037,7 @@ def snapshot() -> dict:
         "interwal_ms": int(INTERWAL_S * 1000),
         "pobranie_co_ms": int(INTERWAL_POBRANIA_S * 1000),
         "jupiter_co_ms": int(INTERWAL_JUPITER_S * 1000),
-        "coingecko_co_ms": int(INTERWAL_COINGECKO_S * 1000),
+        "coingecko_co_ms": int(interwal_coingecko() * 1000),
         "porownania": porownania,
         "pobrania": pobrania,
         "kapital_usd": kapital,

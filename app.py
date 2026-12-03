@@ -184,7 +184,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko dochodzi osobnym taktem 1,5 s, jako cena SOL z pul DEX na Solanie, i wchodzi do mediany tylko jako kolejna cena. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -392,7 +392,9 @@ function renderCeny(radar){
   cell(tr, plNum(item.cena, 4));
   cell(tr, item.baza ? "baza" : plPct(item.luka));
   cell(tr, item.wiek_ms == null ? "brak" : item.wiek_ms + " ms");
-  const stan = item.blad ? item.blad : item.swieza ? "świeże" : "nieświeże";
+  const stan = item.referencyjna
+   ? (item.blad ? item.blad : (item.cena == null ? "niedostępne" : "odniesienie"))
+   : (item.blad ? item.blad : item.swieza ? "świeże" : "nieświeże");
   cell(tr, stan);
   body.appendChild(tr);
  }
@@ -422,19 +424,37 @@ function renderLiniaCoinGecko(radar){
  if(!linia) return;
  const meta = radar.coingecko || {};
  const wiersz = (radar.zrodla || []).find(item => item.zrodlo === "CoinGecko") || {};
+ const tryb = meta.tryb || "brak";
+ const referencyjna = tryb === "demo" || wiersz.referencyjna;
  const stan = wiersz.blad
   ? wiersz.blad
-  : wiersz.swieza
-    ? "świeże"
-    : (wiersz.cena == null ? "niedostępne" : "nieświeże");
- const tryb = meta.tryb || "brak";
+  : referencyjna
+    ? (wiersz.cena == null ? "niedostępne" : "odniesienie")
+    : wiersz.swieza
+      ? "świeże"
+      : (wiersz.cena == null ? "niedostępne" : "nieświeże");
  const ref = meta.odniesienie_usd == null ? "brak" : plNum(meta.odniesienie_usd, 4);
  const zmiana = meta.zmiana_24h == null ? "brak" : plNum(meta.zmiana_24h, 2) + "%";
+ const pobranie = meta.czas_pobrania_utc || "brak";
+ const aktualizacja = meta.czas_aktualizacji_utc || "API nie podało";
+ const handel = meta.czas_ostatniego_handlu_utc || "API nie podało";
+ const rola = referencyjna
+  ? "cena referencyjna, poza porównaniem czterech źródeł"
+  : "onchain SOL (pule DEX Solana)";
  linia.textContent =
-  "CoinGecko, onchain SOL (pule DEX Solana), tryb " + tryb +
+  "CoinGecko, " + rola + ", tryb " + tryb +
   ", stan " + stan +
   ". Odniesienie simple/price: " + ref +
   ". Zmiana 24h: " + zmiana +
+  ". Czas pobrania: " + pobranie +
+  ". Czas aktualizacji simple/price: " + aktualizacja +
+  ". Czas ostatniego handlu: " + handel +
+  ". Interwał: " + (meta.interwal_s ?? "brak") + " s" +
+  ". Żądania HTTP na cykl: " + (meta.zadania_na_cykl ?? "brak") +
+  ", w tym ponowienia: " + (meta.ponowienia_na_cykl ?? 0) +
+  ". Ostatni cykl: " + (meta.zadania_ostatni_cykl ?? "brak") +
+  ", w tym ponowienia: " + (meta.ponowienia_ostatni_cykl ?? "brak") +
+  ". Prognoza 31 dni: " + (meta.prognoza_31d ?? "brak") +
   ". Data by Coingecko API";
 }
 function renderPomiar(pomiar){

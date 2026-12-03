@@ -1,5 +1,13 @@
 {
   "skills": {
+    "coingecko": {
+      "commit": "84fb359ffd4667aa2a772fe3725e03bc586b7592",
+      "computedHash": "9df9153ecfd2c08cb4062aa11a359beb6c41f9d085247e431a2f26fee97abfbc",
+      "installMode": "copy",
+      "skillPath": "SKILL.md",
+      "source": "coingecko/skills",
+      "sourceType": "github"
+    },
     "solana-dev": {
       "commit": "556c75dd87be8cb3608cbda34184c1078c92b9cf",
       "computedHash": "c7b1bf07047a0d5f0153a85a6d1e6fe3abcc439226b5fca3a592072fa42c294a",
