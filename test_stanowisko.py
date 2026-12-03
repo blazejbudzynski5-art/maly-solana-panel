@@ -4933,6 +4933,131 @@ class TestStanowisko(unittest.TestCase):
         self.assertIn("pomiar_swiezosci", widok)
         self.assertIn("diagnostyka_pobrania", widok)
 
+    def test_zlecenie_probne_respektuje_blokade_validatora(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        teraz = 12000.0
+        wiek = stanowisko.SWIEZOSC_S + 0.6
+        radar = stanowisko.validator(
+            self._ceny_z_wiekiem(
+                teraz,
+                wiek,
+                {"Jupiter": 100.0, "Binance": 102.0, "OKX": 102.0, "Kraken": 102.0},
+            ),
+            teraz=teraz,
+        )
+        self.assertEqual(radar["validator"]["kontrola"], "BLOKADA")
+        self.assertGreater(radar["jupiter_wiek_ms"], int(stanowisko.SWIEZOSC_S * 1000))
+        self.assertIn("nieświeża", radar["validator"]["powod"])
+        sciezka = Path(self._tmp.name) / "probne-blokada.csv"
+        wiersz = zlecenie_probne(
+            akcja="KUP",
+            udzial=0.05,
+            sciezka=sciezka,
+            shield=_shield_bazowy(),
+            radar=radar,
+            kapital=1000.0,
+            czytaj_stan=False,
+        )
+        self.assertEqual(wiersz["status"], "ODRZUCONA")
+        self.assertEqual(wiersz["udzial_kapitalu"], "0.0000")
+        self.assertEqual(wiersz["kwota_usd"], "0.00")
+        self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+        self.assertIn(radar["validator"]["powod"], wiersz["uzasadnienie"])
+        self.assertIn("DRY_RUN", wiersz["uzasadnienie"])
+        with sciezka.open(encoding="utf-8", newline="") as handle:
+            zapis = list(csv.DictReader(handle))
+        self.assertEqual(len(zapis), 1)
+        self.assertEqual(zapis[0]["status"], "ODRZUCONA")
+        self.assertEqual(zapis[0]["kwota_usd"], "0.00")
+        self.assertIn(radar["validator"]["powod"], zapis[0]["uzasadnienie"])
+        self.assertEqual(zapis[0]["wyslano_on_chain"], "nie")
+
+    def test_risk_engine_sprawdza_udzial_przekazany_do_zapisu(self):
+        self.assertEqual(stanowisko.MAX_UDZIAL, 0.35)
+        self.assertEqual(stanowisko.MAX_POSLIZG, 0.015)
+        self.assertEqual(stanowisko.STOP_LOSS, -0.05)
+        shield = _shield_bazowy()
+        ok, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.9,
+            900.0,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(udzial, 0.0)
+        self.assertEqual(kwota, 0.0)
+        self.assertIn("35%", bramka["powod"])
+        self.assertNotIn("Limity spełnione", bramka["powod"])
+        zgodny, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertTrue(zgodny)
+        self.assertAlmostEqual(udzial, 0.1)
+        self.assertAlmostEqual(kwota, 100.0)
+        self.assertIn("Limity spełnione", bramka["powod"])
+
+    def test_risk_karta_przy_cooldownie_i_blokadzie_shield(self):
+        self.assertEqual(stanowisko.INTERWAL_S, 0.4)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        honeypot = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": None,
+            "freeze_authority": "FreezeAuthority111",
+            "holders": [{"udzial": 0.05}],
+            "lp_locked_pct": 100,
+            "buys": 10,
+            "sells": 10,
+        })
+        self.assertEqual(honeypot["werdykt"], "BLOKADA")
+        kopia = dict(stanowisko._cache)
+        monety = stanowisko._state["monety"]
+        try:
+            def wstaw_ceny():
+                stanowisko._cache.clear()
+                stanowisko._cache.update(self._ceny_z_wiekiem(
+                    time.monotonic(),
+                    0.1,
+                    {"Jupiter": 100.0, "Binance": 102.0, "OKX": 102.0, "Kraken": 102.0},
+                ))
+
+            stanowisko._state["monety"] = [{
+                "bazowy": True,
+                "nazwa": "SOL",
+                "shield": _shield_bazowy(),
+                "rynek": {},
+                "wymiary": {},
+            }]
+            wstaw_ceny()
+            pierwsza = stanowisko._cykl_cen()
+            self.assertIsNotNone(pierwsza)
+            self.assertEqual(pierwsza["status"], "ZATWIERDZONA_NIEWYSLANA")
+            self.assertEqual(pierwsza["wyslano_on_chain"], "nie")
+            self.assertEqual(stanowisko.snapshot()["risk"]["kontrola"], "PRZEPUSZCZA")
+            stanowisko._state["monety"][0]["shield"] = honeypot
+            wstaw_ceny()
+            druga = stanowisko._cykl_cen()
+            self.assertIsNone(druga)
+            widok = stanowisko.snapshot()
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(kopia)
+            stanowisko._state["monety"] = monety
+        self.assertEqual(widok["risk"]["kontrola"], "BLOKADA")
+        self.assertIn("Shield", widok["risk"]["powod"])
+        self.assertIn("BLOKADA", widok["risk"]["powod"])
+        self.assertEqual(widok["risk"]["udzial_max"], 0.35)
+        self.assertEqual(widok["risk"]["wyslano_on_chain"], "nie")
+        self.assertEqual(widok["risk"]["wyplaty"], "ZAKAZANE")
+        karta = next(agent for agent in widok["agenci"] if agent["nazwa"] == "Risk Engine")
+        self.assertEqual(karta["stan"], "BLOKADA")
+        self.assertIn("Shield", karta["tekst"])
+        self.assertIn(widok["risk"]["powod"], karta["tekst"])
+
 
 if __name__ == "__main__":
     unittest.main()
