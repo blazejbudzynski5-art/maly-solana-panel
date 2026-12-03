@@ -3583,12 +3583,26 @@ def _decyzja_probna(wiersz: dict) -> bool:
     return "Zlecenie próbne" in tekst
 
 
-def _kopia_cache() -> dict:
+def _kopia_cen_i_shield(
+    radar: dict | None,
+    shield: dict | None,
+    *,
+    czytaj_stan: bool,
+) -> tuple[dict | None, dict | None, dict]:
+    """Aktualne ceny i Shield. Blokada cen tylko na czas kopii, bez dysku."""
     with _lock:
-        return {
+        cache = {
             nazwa: dict(rekord) if isinstance(rekord, dict) else rekord
             for nazwa, rekord in _cache.items()
         }
+        if czytaj_stan:
+            if radar is None:
+                radar = dict(_state.get("radar") or {})
+            for item in _state.get("monety") or []:
+                if item.get("bazowy"):
+                    shield = dict(item.get("shield") or {}) or None
+                    break
+    return radar, shield, cache
 
 
 def _ceny_z_widoku_radaru(radar: dict, teraz: float) -> dict:
@@ -3622,10 +3636,11 @@ def _radar_przed_wykonaniem(
     *,
     czytaj_stan: bool,
     teraz: float,
+    cache: dict | None = None,
 ) -> dict:
     """Ponowna kontrola świeżości i ceny tuż przed fillu. Bez HTTP."""
     if czytaj_stan:
-        return validator(_kopia_cache(), teraz=teraz)
+        return validator(cache if cache is not None else {}, teraz=teraz)
     return validator(_ceny_z_widoku_radaru(radar or {}, teraz), teraz=teraz)
 
 
@@ -3672,12 +3687,12 @@ def execution_trader(
 
     Korzysta z bieżącego radaru, Shield i Risk Engine. Nie wysyła HTTP
     i nie rusza dziennika. Zlecenie próbne nie zmienia salda.
-    Tuż przed fillem ponownie sprawdza świeżość i cenę. Rozliczenie,
-    identyfikator i zapis są pod osobną blokadą portfela.
+    Po uzyskaniu blokady portfela i wczytaniu stanu ponawia Validatora
+    i wymagane kontrole na aktualnych cenach. Rozliczenie, identyfikator
+    i zapis są pod osobną blokadą portfela.
     """
     global _portfel, _portfel_gotowy, _portfel_blad
     wiersz = wiersz or {}
-    teraz = time.monotonic()
 
     def wynik(wykonano, powod, kontrola, stan_agenta, ilosc=None, cena_fill=None):
         with _lock:
@@ -3725,21 +3740,6 @@ def execution_trader(
             "CZEKA",
         )
 
-    if czytaj_stan:
-        with _lock:
-            if radar is None:
-                radar = dict(_state.get("radar") or {})
-            if shield is None:
-                for item in _state.get("monety") or []:
-                    if item.get("bazowy"):
-                        shield = dict(item.get("shield") or {}) or None
-                        break
-    radar = radar or {}
-    radar_teraz = _radar_przed_wykonaniem(radar, czytaj_stan=czytaj_stan, teraz=teraz)
-    powod_danych = _blokada_danych_sol(radar_teraz)
-    if powod_danych:
-        return wynik(False, powod_danych, "BLOKADA", "BLOKADA")
-
     udzial = _liczba(wiersz.get("udzial_kapitalu"))
     kwota = _liczba(wiersz.get("kwota_usd"))
     poslizg_zlecenia = _liczba(wiersz.get("poslizg_max"))
@@ -3768,29 +3768,6 @@ def execution_trader(
     ):
         return wynik(False, "Poślizg przekracza 1,5%.", "BLOKADA", "BLOKADA")
     poslizg_do_bramki = max(poslizg_zlecenia, poslizg_fill)
-    dozwolony, udzial_zapis, kwota_zapis, bramka = risk_engine(
-        {
-            "akcja": akcja,
-            "udzial": udzial,
-            "poslizg": poslizg_do_bramki,
-            "stop": stop,
-        },
-        shield,
-        udzial,
-        kwota,
-        nazwa="SOL",
-    )
-    if not dozwolony:
-        return wynik(
-            False,
-            bramka.get("powod") or "Risk Engine zatrzymuje wykonanie.",
-            "BLOKADA",
-            "BLOKADA",
-        )
-
-    cena = _liczba(radar_teraz.get("jupiter"))
-    if cena is None or cena <= 0:
-        return wynik(False, "Brak dodatniej ceny Jupitera do wykonania.", "BLOKADA", "BLOKADA")
 
     identyfikator = id_decyzji(wiersz)
     fill = None
@@ -3814,6 +3791,41 @@ def execution_trader(
                 "POMINIETO",
                 "AKTYWNY",
             )
+        radar, shield, cache = _kopia_cen_i_shield(
+            radar, shield, czytaj_stan=czytaj_stan
+        )
+        teraz = time.monotonic()
+        radar_teraz = _radar_przed_wykonaniem(
+            radar,
+            czytaj_stan=czytaj_stan,
+            teraz=teraz,
+            cache=cache,
+        )
+        powod_danych = _blokada_danych_sol(radar_teraz)
+        if powod_danych:
+            return wynik(False, powod_danych, "BLOKADA", "BLOKADA")
+        dozwolony, udzial_zapis, kwota_zapis, bramka = risk_engine(
+            {
+                "akcja": akcja,
+                "udzial": udzial,
+                "poslizg": poslizg_do_bramki,
+                "stop": stop,
+            },
+            shield,
+            udzial,
+            kwota,
+            nazwa="SOL",
+        )
+        if not dozwolony:
+            return wynik(
+                False,
+                bramka.get("powod") or "Risk Engine zatrzymuje wykonanie.",
+                "BLOKADA",
+                "BLOKADA",
+            )
+        cena = _liczba(radar_teraz.get("jupiter"))
+        if cena is None or cena <= 0:
+            return wynik(False, "Brak dodatniej ceny Jupitera do wykonania.", "BLOKADA", "BLOKADA")
         kapital_portfela = _liczba(stan.get("kapital_poczatkowy"))
         if kapital_portfela is None:
             kapital_portfela = _liczba(kapital) if kapital is not None else kapital_usd()

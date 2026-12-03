@@ -32,6 +32,16 @@ def _swieze(cena, host, teraz, wiek=0.2):
     }
 
 
+def _wypelnij_cache(teraz, wiek=0.2, cena=100.0):
+    for nazwa, host in (
+        ("Jupiter", "lite-api.jup.ag"),
+        ("Binance", "binance"),
+        ("OKX", "okx"),
+        ("Kraken", "kraken"),
+    ):
+        stanowisko._cache[nazwa] = _swieze(cena, host, teraz, wiek)
+
+
 def _radar_ok(jup=100.0, cex=(100.2, 100.2, 100.2), teraz=20_000.0, wiek=0.2):
     ceny = {"Jupiter": _swieze(jup, "lite-api.jup.ag", teraz, wiek)}
     for nazwa, cena in zip(("Binance", "OKX", "Kraken"), cex):
@@ -416,13 +426,7 @@ class TestExecutionTraderPortfel(unittest.TestCase):
         stare = _radar_ok(teraz=teraz, wiek=0.2)
         self.assertEqual(stare["validator"]["kontrola"], "PRZECHODZI")
         zapis_cache = dict(stanowisko._cache)
-        for nazwa, host in (
-            ("Jupiter", "lite-api.jup.ag"),
-            ("Binance", "binance"),
-            ("OKX", "okx"),
-            ("Kraken", "kraken"),
-        ):
-            stanowisko._cache[nazwa] = _swieze(100.0, host, teraz, wiek=10.0)
+        _wypelnij_cache(teraz, wiek=10.0)
         try:
             przed_http = stanowisko._liczniki["pobrania"]
             wynik = execution_trader(
@@ -439,6 +443,63 @@ class TestExecutionTraderPortfel(unittest.TestCase):
             widok = stanowisko.widok_portfela(_radar_ok())
             self.assertAlmostEqual(widok["ilosc_sol"], 0.0)
         finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(zapis_cache)
+
+    def test_swieze_przed_oczekiwaniem_nieswieze_po_blokadzie(self):
+        teraz = time.monotonic()
+        zapis_cache = dict(stanowisko._cache)
+        _wypelnij_cache(teraz, wiek=0.2)
+        swiezy = stanowisko.validator(dict(stanowisko._cache), teraz=teraz)
+        self.assertEqual(swiezy["validator"]["kontrola"], "PRZECHODZI")
+        trzymam = threading.Event()
+        zwolnij = threading.Event()
+        wynik_box = []
+
+        def blokuj():
+            with stanowisko._portfel_lock:
+                trzymam.set()
+                zwolnij.wait(timeout=5)
+
+        def run():
+            wynik_box.append(
+                execution_trader(
+                    _decyzja("KUP", 0.05),
+                    radar=swiezy,
+                    shield=_shield_bazowy(),
+                    kapital=1000.0,
+                    sciezka=self._sciezka,
+                    czytaj_stan=True,
+                )
+            )
+
+        straznik = threading.Thread(target=blokuj)
+        watek = threading.Thread(target=run)
+        straznik.start()
+        try:
+            self.assertTrue(trzymam.wait(timeout=2))
+            przed_http = stanowisko._liczniki["pobrania"]
+            watek.start()
+            time.sleep(0.05)
+            self.assertTrue(watek.is_alive())
+            _wypelnij_cache(time.monotonic(), wiek=10.0)
+            zwolnij.set()
+            watek.join(timeout=5)
+            self.assertFalse(watek.is_alive())
+            self.assertEqual(len(wynik_box), 1)
+            wynik = wynik_box[0]
+            self.assertFalse(wynik["wykonano"])
+            self.assertIn("nieświeża", wynik["powod"])
+            self.assertEqual(stanowisko._liczniki["pobrania"], przed_http)
+            widok = stanowisko.widok_portfela(_radar_ok())
+            self.assertAlmostEqual(widok["gotowka_usd"], 1000.0)
+            self.assertAlmostEqual(widok["ilosc_sol"], 0.0)
+            self.assertGreaterEqual(widok["gotowka_usd"], 0.0)
+        finally:
+            zwolnij.set()
+            straznik.join(timeout=5)
+            if watek.is_alive():
+                watek.join(timeout=5)
             stanowisko._cache.clear()
             stanowisko._cache.update(zapis_cache)
 
