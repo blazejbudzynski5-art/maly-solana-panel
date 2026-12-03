@@ -4616,6 +4616,323 @@ class TestStanowisko(unittest.TestCase):
             else:
                 stanowisko._cache["Jupiter"] = poprzedni
 
+    def _ceny_z_wiekiem(self, teraz, wiek, ceny_zrodel, blad="", zrodlo_bledu=""):
+        ceny = {}
+        for nazwa, cena in ceny_zrodel.items():
+            ceny[nazwa] = {
+                "cena": cena,
+                "pobrano": None if wiek is None else teraz - wiek,
+                "blad": blad if nazwa == zrodlo_bledu else "",
+                "nieudane": bool(blad) and nazwa == zrodlo_bledu,
+                "host": nazwa.lower(),
+            }
+        return ceny
+
+    def test_validator_blokuje_bledne_i_nieswieze_dane(self):
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.ZRODLA_DECYZJI, ("Jupiter", "Binance", "OKX", "Kraken"))
+        teraz = 8000.0
+        komplet = {
+            "Jupiter": 100.0,
+            "Binance": 101.0,
+            "OKX": 102.0,
+            "Kraken": 103.0,
+        }
+        przed_pobrania = stanowisko._liczniki["pobrania"]
+        przed_cg = stanowisko._liczniki["coingecko_zapytania"]
+        swieze = stanowisko.validator(
+            self._ceny_z_wiekiem(teraz, stanowisko.SWIEZOSC_S, komplet),
+            teraz=teraz,
+        )
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed_pobrania)
+        self.assertEqual(stanowisko._liczniki["coingecko_zapytania"], przed_cg)
+        self.assertEqual(swieze["validator"]["kontrola"], "PRZECHODZI")
+        self.assertEqual(swieze["validator"]["powod"], "")
+        self.assertEqual(swieze["validator"]["prog_s"], 2.5)
+        self.assertTrue(swieze["swieze"])
+        self.assertIsNotNone(swieze["luka"])
+
+        wywolania = []
+        oryginal = stanowisko.tripwire
+
+        def licznik(zlecenie):
+            wywolania.append(str(zlecenie.get("akcja")))
+            return oryginal(zlecenie)
+
+        stanowisko.tripwire = licznik
+        try:
+            for nazwa in komplet:
+                for zla in (0, -1, float("nan"), float("inf"), None):
+                    ceny_zrodel = dict(komplet)
+                    ceny_zrodel[nazwa] = zla
+                    radar = stanowisko.validator(
+                        self._ceny_z_wiekiem(teraz, 0.2, ceny_zrodel),
+                        teraz=teraz,
+                    )
+                    self.assertEqual(radar["validator"]["kontrola"], "BLOKADA", nazwa)
+                    self.assertIn(nazwa, radar["validator"]["powod"])
+                    self.assertIsNone(decyzja_luki(radar, _shield_bazowy(), 1000.0, teraz=teraz))
+            nie_swieze = stanowisko.validator(
+                self._ceny_z_wiekiem(teraz, stanowisko.SWIEZOSC_S + 0.001, komplet),
+                teraz=teraz,
+            )
+            self.assertEqual(nie_swieze["validator"]["kontrola"], "BLOKADA")
+            self.assertIn("nieświeża", nie_swieze["validator"]["powod"])
+            self.assertIn("Jupiter", nie_swieze["validator"]["powod"])
+            self.assertIn(
+                str(round((stanowisko.SWIEZOSC_S + 0.001) * 1000)),
+                nie_swieze["validator"]["powod"],
+            )
+            self.assertIsNone(decyzja_luki(nie_swieze, _shield_bazowy(), 1000.0, teraz=teraz))
+            self.assertEqual(wywolania, [])
+
+            z_bledem = stanowisko.validator(
+                self._ceny_z_wiekiem(teraz, 0.4, komplet, blad="HTTP 429", zrodlo_bledu="OKX"),
+                teraz=teraz,
+            )
+            self.assertEqual(z_bledem["validator"]["kontrola"], "BLOKADA")
+            self.assertIn("OKX: HTTP 429", z_bledem["validator"]["powod"])
+            self.assertIsNone(z_bledem["luka"])
+        finally:
+            stanowisko.tripwire = oryginal
+
+        os.environ["COINGECKO_DEMO"] = "0"
+        os.environ["COINGECKO_INTERWAL_S"] = "600"
+        os.environ["COINGECKO_REFERENCYJNA"] = "1"
+        self.assertEqual(stanowisko.baza_coingecko(), stanowisko.COINGECKO_PRO_BASE)
+        self.assertEqual(stanowisko.naglowek_coingecko(), stanowisko.COINGECKO_NAGLOWEK_PRO)
+        self.assertEqual(stanowisko.interwal_coingecko(), 600.0)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        ceny = self._ceny_z_wiekiem(teraz, 0.2, komplet)
+        ceny["CoinGecko"] = {
+            "cena": None,
+            "pobrano": None,
+            "blad": "HTTP 429",
+            "nieudane": True,
+            "host": "pro-api.coingecko.com",
+            "tryb": "analyst",
+        }
+        z_referencja = stanowisko.validator(ceny, teraz=teraz)
+        self.assertEqual(z_referencja["validator"]["kontrola"], "PRZECHODZI")
+        self.assertEqual(z_referencja["validator"]["powod"], "")
+        self.assertNotIn("CoinGecko", z_referencja["powod_wstrzymania"])
+        self.assertTrue(z_referencja["coingecko"]["referencyjna"])
+        self.assertAlmostEqual(z_referencja["mediana_cex"], 102.0)
+        self.assertEqual(z_referencja["coingecko"]["interwal_s"], 600.0)
+
+        os.environ.pop("COINGECKO_REFERENCYJNA", None)
+        ceny["CoinGecko"] = {
+            "cena": float("nan"),
+            "pobrano": teraz,
+            "blad": "",
+            "nieudane": False,
+            "host": "pro-api.coingecko.com",
+            "tryb": "analyst",
+        }
+        bez_referencji = stanowisko.validator(ceny, teraz=teraz)
+        self.assertEqual(bez_referencji["validator"]["kontrola"], "PRZECHODZI")
+        self.assertNotIn("CoinGecko", bez_referencji["validator"]["powod"])
+        self.assertAlmostEqual(bez_referencji["mediana_cex"], 102.0)
+
+    def test_risk_engine_zostawia_limity_i_kontrole(self):
+        self.assertEqual(stanowisko.MAX_UDZIAL, 0.35)
+        self.assertEqual(stanowisko.MAX_POSLIZG, 0.015)
+        self.assertEqual(stanowisko.STOP_LOSS, -0.05)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        kod = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertEqual(kod.count("bramka = tripwire("), 1)
+        self.assertIn("def risk_engine(", kod)
+        self.assertNotIn("send_transaction", kod)
+        self.assertNotIn('wyslano_on_chain = "tak"', kod)
+
+        shield = _shield_bazowy()
+        ok, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.35, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.35,
+            350.0,
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(udzial, 0.35)
+        self.assertAlmostEqual(kwota, 350.0)
+        self.assertIn("35%", bramka["powod"])
+        self.assertIn("1,5%", bramka["powod"])
+        self.assertIn("−5%", bramka["powod"])
+
+        za_duzy, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.3500001, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.3500001,
+            350.0,
+        )
+        self.assertFalse(za_duzy)
+        self.assertEqual(udzial, 0.0)
+        self.assertEqual(kwota, 0.0)
+        self.assertIn("35%", bramka["powod"])
+
+        poslizg, _, _, bramka = stanowisko.risk_engine(
+            {"akcja": "SPRZEDAJ", "udzial": 0.1, "poslizg": 0.016, "stop": -0.05},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertFalse(poslizg)
+        self.assertIn("1,5%", bramka["powod"])
+
+        stop, _, _, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.1, "poslizg": 0.015, "stop": -0.06},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertFalse(stop)
+        self.assertIn("−5%", bramka["powod"])
+
+        wyplata, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "WYPLATA", "udzial": 0.1, "poslizg": 0.015, "stop": -0.05},
+            shield,
+            0.1,
+            100.0,
+        )
+        self.assertFalse(wyplata)
+        self.assertEqual(udzial, 0.0)
+        self.assertEqual(kwota, 0.0)
+        self.assertIn("Nigdy nie wypłacamy", bramka["powod"])
+
+        honeypot = ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": True,
+            "mint_authority": None,
+            "freeze_authority": "FreezeAuthority111",
+            "holders": [{"udzial": 0.05}],
+            "lp_locked_pct": 100,
+            "buys": 10,
+            "sells": 10,
+        })
+        zablokowane, udzial, kwota, bramka = stanowisko.risk_engine(
+            {"akcja": "KUP", "udzial": 0.05, "poslizg": 0.015, "stop": -0.05},
+            honeypot,
+            0.05,
+            50.0,
+        )
+        self.assertFalse(zablokowane)
+        self.assertEqual(udzial, 0.0)
+        self.assertIn("BLOKADA", bramka["powod"])
+        self.assertIn("Shield", bramka["powod"])
+
+        wywolania = []
+        oryginal = stanowisko.tripwire
+
+        def licznik(zlecenie):
+            wywolania.append(str(zlecenie.get("akcja")))
+            return oryginal(zlecenie)
+
+        stanowisko.tripwire = licznik
+        try:
+            radar = _radar(100.0, (102.0, 102.0, 102.0))
+            wiersz = decyzja_luki(radar, shield, 1000.0, teraz=9100.0)
+            self.assertEqual(wiersz["status"], "ZATWIERDZONA_NIEWYSLANA")
+            self.assertLessEqual(float(wiersz["udzial_kapitalu"]), 0.35)
+            self.assertAlmostEqual(float(wiersz["poslizg_max"]), 0.015)
+            self.assertAlmostEqual(float(wiersz["stop_loss"]), -0.05)
+            self.assertEqual(wiersz["wyslano_on_chain"], "nie")
+            self.assertEqual(wiersz["_risk"]["kontrola"], "PRZEPUSZCZA")
+            odrzucone = decyzja_luki(
+                _radar(104.0, (100.0, 100.0, 100.0)),
+                honeypot,
+                1000.0,
+                teraz=9300.0,
+            )
+            self.assertEqual(odrzucone["status"], "ODRZUCONA")
+            self.assertEqual(odrzucone["udzial_kapitalu"], "0.0000")
+            self.assertEqual(odrzucone["wyslano_on_chain"], "nie")
+            self.assertEqual(odrzucone["_risk"]["kontrola"], "BLOKADA")
+            self.assertIn("Shield", odrzucone["uzasadnienie"])
+            moneta = zbuduj_monete(
+                "BONK",
+                "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+                {
+                    "plynnosc_usd": 500_000,
+                    "zmiana_h1_pct": 4,
+                    "buys": 80,
+                    "sells": 20,
+                    "volume_h1": 200_000,
+                    "txns_h1": 100,
+                },
+                _shield_czysty(),
+                None,
+                False,
+                "kupna 80, sprzedaż 20",
+            )
+            czysta = decyzja_monety(moneta, 2000.0, teraz=9400.0)
+            self.assertEqual(czysta["status"], "ZATWIERDZONA_NIEWYSLANA")
+            self.assertLessEqual(float(czysta["udzial_kapitalu"]), 0.35)
+            self.assertEqual(czysta["wyslano_on_chain"], "nie")
+            moneta["shield"] = honeypot
+            moneta_blok = decyzja_monety(moneta, 2000.0, teraz=9400.0 + 120.0)
+            self.assertEqual(moneta_blok["status"], "ODRZUCONA")
+            self.assertEqual(moneta_blok["udzial_kapitalu"], "0.0000")
+            self.assertGreaterEqual(len(wywolania), 4)
+            self.assertNotIn("WYPLATA", wywolania)
+        finally:
+            stanowisko.tripwire = oryginal
+
+        html = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+        self.assertIn('id="validator-karta"', html)
+        self.assertIn('id="risk-karta"', html)
+        self.assertIn("Validator:", html)
+        self.assertIn("Risk Engine:", html)
+        for nazwa in (
+            "Radar",
+            "Shield",
+            "Trigger",
+            "Orca",
+            "Tripwire",
+            "Harvest",
+            "Pulse",
+            "Conductor",
+        ):
+            self.assertIn(nazwa, html)
+        self.assertIn("DRY_RUN", html)
+        self.assertIn("powod_czekania", html)
+
+        kopia = dict(stanowisko._cache)
+        try:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(self._ceny_z_wiekiem(
+                time.monotonic(),
+                stanowisko.SWIEZOSC_S + 1.0,
+                {
+                    "Jupiter": 100.0,
+                    "Binance": 102.0,
+                    "OKX": 102.0,
+                    "Kraken": 102.0,
+                },
+            ))
+            stanowisko._cykl_cen()
+            widok = stanowisko.snapshot()
+        finally:
+            stanowisko._cache.clear()
+            stanowisko._cache.update(kopia)
+        self.assertEqual(widok["radar"]["validator"]["kontrola"], "BLOKADA")
+        self.assertIn("nieświeża", widok["radar"]["validator"]["powod"])
+        self.assertEqual(widok["risk"]["kontrola"], "BLOKADA")
+        self.assertIn(widok["radar"]["validator"]["powod"], widok["risk"]["powod"])
+        self.assertEqual(widok["risk"]["udzial_max"], 0.35)
+        self.assertEqual(widok["risk"]["poslizg_max"], 0.015)
+        self.assertEqual(widok["risk"]["stop_loss"], -0.05)
+        self.assertEqual(widok["risk"]["wyplaty"], "ZAKAZANE")
+        self.assertEqual(widok["risk"]["wyslano_on_chain"], "nie")
+        nazwy = [agent["nazwa"] for agent in widok["agenci"]]
+        self.assertIn("Validator", nazwy)
+        self.assertIn("Risk Engine", nazwy)
+        validator = next(agent for agent in widok["agenci"] if agent["nazwa"] == "Validator")
+        self.assertEqual(validator["stan"], "BLOKADA")
+        self.assertIn(widok["radar"]["validator"]["powod"], validator["tekst"])
+        self.assertIn("jupiter_budzet", widok["radar"])
+        self.assertIn("pomiar_swiezosci", widok)
+        self.assertIn("diagnostyka_pobrania", widok)
+
 
 if __name__ == "__main__":
     unittest.main()

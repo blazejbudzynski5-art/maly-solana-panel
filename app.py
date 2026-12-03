@@ -184,8 +184,12 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE</span></p>
+<div class="cards">
+<div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
+<div class="card" id="risk-karta">Risk Engine: ładowanie limitów.</div>
+</div>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
 <h2>Cena SOL</h2>
@@ -344,6 +348,31 @@ function krotko(adres){
  const text = String(adres);
  if(text.length < 12) return text;
  return text.slice(0, 4) + "…" + text.slice(-4);
+}
+function renderKontrole(data){
+ const radar = data.radar || {};
+ const kontrolaDanych = radar.validator || {};
+ const karta = document.getElementById("validator-karta");
+ if(karta){
+  const kontrola = kontrolaDanych.kontrola || "CZEKA";
+  const powod = kontrolaDanych.powod ? " Powód blokady: " + kontrolaDanych.powod + "." : "";
+  const prog = kontrolaDanych.prog_s == null ? 2.5 : kontrolaDanych.prog_s;
+  karta.textContent = "Validator: " + kontrola + "." + powod
+   + " Próg " + plNum(prog, 1) + " s."
+   + " Wymagane dodatnie, skończone ceny: Jupiter, Binance, OKX, Kraken."
+   + " CoinGecko referencyjne nie blokuje porównania.";
+ }
+ const risk = data.risk || {};
+ const riskKarta = document.getElementById("risk-karta");
+ if(riskKarta){
+  riskKarta.textContent = "Risk Engine: " + (risk.kontrola || "CZUWA") + ". "
+   + (risk.powod || "")
+   + " Udział do " + plPct(risk.udzial_max == null ? 0.35 : risk.udzial_max)
+   + ", poślizg do " + plPct(risk.poslizg_max == null ? 0.015 : risk.poslizg_max)
+   + ", stop-loss " + plPct(risk.stop_loss == null ? -0.05 : risk.stop_loss)
+   + ". Wypłaty " + (risk.wyplaty || "ZAKAZANE")
+   + ". WYSLANO_ON_CHAIN=" + (risk.wyslano_on_chain || "nie") + ".";
+ }
 }
 function renderAgenci(list){
  const cards = document.getElementById("agenci");
@@ -635,6 +664,7 @@ async function refreshDesk(){
   if(!response.ok) throw new Error("HTTP " + response.status);
   const data = await response.json();
   renderAgenci(data.agenci);
+  renderKontrole(data);
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
   renderDiagnostyka(data.diagnostyka_pobrania);
