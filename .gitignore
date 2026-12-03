@@ -4,3 +4,5 @@ telegram.env
 __pycache__/
 *.pyc
 .venv/
+portfel.json
+*.portfel.json

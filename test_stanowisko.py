@@ -93,8 +93,12 @@ class TestStanowisko(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         os.environ["PANEL_DZIENNIK"] = str(Path(cls._tmp.name) / "uzasadnienia.csv")
+        os.environ["PANEL_PORTFEL"] = str(Path(cls._tmp.name) / "portfel.json")
         stanowisko._dziennik_gotowy = False
         stanowisko._dziennik.clear()
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
 
     @classmethod
     def tearDownClass(cls):
