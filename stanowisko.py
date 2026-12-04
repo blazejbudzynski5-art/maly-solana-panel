@@ -161,7 +161,24 @@ POLA_DZIENNIKA = [
     "status",
     "wyslano_on_chain",
     "uzasadnienie",
+    "id_decyzji",
 ]
+POLA_TOZSAMOSCI_DECYZJI = (
+    "moneta",
+    "akcja",
+    "udzial_kapitalu",
+    "kwota_usd",
+    "poslizg_max",
+    "stop_loss",
+    "status",
+    "wyslano_on_chain",
+)
+POLA_LICZBOWE_DECYZJI = frozenset({
+    "udzial_kapitalu",
+    "kwota_usd",
+    "poslizg_max",
+    "stop_loss",
+})
 WERSJA_PORTFELA = 1
 POLA_PORTFELA = (
     "wersja",
@@ -241,8 +258,9 @@ _liczniki = {
 _ostatnie_udane: dict[str, str] = {}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
-_zapisane_id: set[str] = set()
-_id_lock = threading.Lock()
+_zapisane: dict[str, dict] = {}
+_indeks_wczytane: set[str] = set()
+_id_lock = threading.RLock()
 _portfel: dict | None = None
 _portfel_gotowy = False
 _portfel_blad = ""
@@ -3356,44 +3374,91 @@ def zbuduj_uzasadnienie(czesci: dict) -> str:
     return " ".join(zdania)
 
 
-def czytaj_dziennik(sciezka: Path, limit: int = 40) -> list[dict]:
+def czytaj_dziennik(sciezka: Path, limit: int | None = 40) -> list[dict]:
     if not sciezka.is_file():
         return []
     with sciezka.open("r", encoding="utf-8", newline="") as handle:
-        return list(csv.DictReader(handle))[-limit:]
+        wiersze = list(csv.DictReader(handle))
+    if limit is None or limit <= 0:
+        return wiersze
+    return wiersze[-limit:]
 
 
 _zapis_lock = threading.Lock()
 
 
-def _linia_csv(wiersz: dict | None) -> str:
+def _linia_csv(wiersz: dict | None, pola: list[str] | None = None) -> str:
+    pola = list(pola or POLA_DZIENNIKA)
     buf = io.StringIO(newline="")
     writer = csv.DictWriter(
         buf,
-        fieldnames=POLA_DZIENNIKA,
+        fieldnames=pola,
         extrasaction="ignore",
         lineterminator="\n",
     )
     if wiersz is None:
         writer.writeheader()
     else:
-        writer.writerow({pole: wiersz.get(pole, "") for pole in POLA_DZIENNIKA})
+        writer.writerow({pole: wiersz.get(pole, "") or "" for pole in pola})
     return buf.getvalue()
 
 
+def _pola_csv_z_linii(linia: str) -> list[str]:
+    try:
+        return next(csv.reader([linia]))
+    except StopIteration:
+        return []
+
+
+def _uzupelnij_pola_dziennika(pola: list[str]) -> list[str]:
+    wynik = list(pola)
+    for pole in POLA_DZIENNIKA:
+        if pole not in wynik:
+            wynik.append(pole)
+    return wynik
+
+
+def _przygotuj_naglowek_dziennika(handle) -> list[str]:
+    """Istniejące wiersze zostają. Brakujące kolumny, w tym id_decyzji, dopisuje do nagłówka."""
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(_linia_csv(None, list(POLA_DZIENNIKA)))
+        return list(POLA_DZIENNIKA)
+    handle.seek(0)
+    pierwsza = handle.readline()
+    pola = _pola_csv_z_linii(pierwsza) if pierwsza.strip() else []
+    if not pola:
+        reszta = handle.read()
+        handle.seek(0)
+        handle.truncate()
+        handle.write(_linia_csv(None, list(POLA_DZIENNIKA)))
+        handle.write(reszta)
+        handle.seek(0, os.SEEK_END)
+        return list(POLA_DZIENNIKA)
+    uzupelnione = _uzupelnij_pola_dziennika(pola)
+    if uzupelnione != pola:
+        reszta = handle.read()
+        handle.seek(0)
+        handle.truncate()
+        handle.write(_linia_csv(None, uzupelnione))
+        handle.write(reszta)
+    handle.seek(0, os.SEEK_END)
+    return uzupelnione
+
+
 def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
-    """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków."""
+    """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków.
+
+    Stary plik bez id_decyzji nie jest resetowany: nagłówek dostaje brakującą
+    kolumnę, dotychczasowe wiersze zostają bez zmian.
+    """
     sciezka.parent.mkdir(parents=True, exist_ok=True)
-    linia = _linia_csv(wiersz)
-    naglowek = _linia_csv(None)
     with _zapis_lock:
         with sciezka.open("a+", encoding="utf-8", newline="") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(naglowek)
-                handle.write(linia)
+                pola = _przygotuj_naglowek_dziennika(handle)
+                handle.write(_linia_csv(wiersz, pola))
                 handle.flush()
                 os.fsync(handle.fileno())
             finally:
@@ -3438,19 +3503,29 @@ def _zapamietaj(wiersz: dict) -> None:
 def zapisz_decyzje(wiersz: dict, sciezka: Path | None = None) -> dict:
     """Zapis dziennika. Status nigdy nie oznacza wysłania środków.
 
-    Ten sam identyfikator decyzji nie powoduje drugiego zapisu.
+    Ten sam identyfikator decyzji nie powoduje drugiego zapisu, także po
+    restarcie. Sprzeczna treść pod istniejącym ID wraca z oryginalnym
+    wierszem i flagą _zapis_sprzeczny, bez nowego wpisu.
     """
     if wiersz.get("wyslano_on_chain") != WYSLANO_ON_CHAIN:
         wiersz = {**wiersz, "wyslano_on_chain": WYSLANO_ON_CHAIN}
     if wiersz.get("akcja") in ZAKAZANE_AKCJE:
         wiersz = {**wiersz, "status": "ZAKAZANA", "udzial_kapitalu": "0", "kwota_usd": "0"}
+    cel = sciezka or sciezka_dziennika()
     identyfikator = id_decyzji(wiersz)
     with _id_lock:
-        if identyfikator and identyfikator in _zapisane_id:
-            return {**wiersz, "_zapis_pominiety": True}
-        dopisz_dziennik(wiersz, sciezka or sciezka_dziennika())
+        _laduj_indeks_decyzji(cel)
+        poprzednia = _zapisane.get(identyfikator) if identyfikator else None
+        if poprzednia is not None:
+            kopia = dict(poprzednia)
+            kopia["_zapis_pominiety"] = True
+            if not _decyzje_tozsami(poprzednia, wiersz):
+                kopia["_zapis_sprzeczny"] = True
+                kopia["_powod_sprzecznosci"] = _powod_sprzecznej_tresci(poprzednia, wiersz)
+            return kopia
+        dopisz_dziennik(wiersz, cel)
         if identyfikator:
-            _zapisane_id.add(identyfikator)
+            _zapisane[identyfikator] = _kopia_kanoniczna(wiersz)
     if sciezka is None:
         _zapamietaj(wiersz)
         with _lock:
@@ -3498,6 +3573,98 @@ def id_decyzji(wiersz: dict | None) -> str:
             "status",
         )
     )
+
+
+def _kopia_kanoniczna(wiersz: dict) -> dict:
+    kopia = {}
+    for pole in POLA_DZIENNIKA:
+        wartosc = wiersz.get(pole, "")
+        kopia[pole] = "" if wartosc is None else wartosc
+    identyfikator = id_decyzji(wiersz)
+    if identyfikator:
+        kopia["id_decyzji"] = identyfikator
+    return kopia
+
+
+def _norma_pola_decyzji(wiersz: dict, pole: str) -> str:
+    wartosc = wiersz.get(pole)
+    if pole == "akcja":
+        return str(wartosc or "").strip().upper()
+    if pole in POLA_LICZBOWE_DECYZJI:
+        liczba = _liczba(wartosc)
+        if liczba is None:
+            return "" if wartosc in (None, "") else str(wartosc).strip()
+        if pole == "kwota_usd":
+            return f"{liczba:.2f}"
+        return f"{liczba:.4f}"
+    return str(wartosc or "").strip()
+
+
+def _odcisk_decyzji(wiersz: dict) -> tuple:
+    return tuple(_norma_pola_decyzji(wiersz, pole) for pole in POLA_TOZSAMOSCI_DECYZJI)
+
+
+def _decyzje_tozsami(zapisany: dict, podany: dict) -> bool:
+    return _odcisk_decyzji(zapisany) == _odcisk_decyzji(podany)
+
+
+def _powod_sprzecznej_tresci(zapisany: dict, podany: dict) -> str:
+    etykiety = {
+        "moneta": "moneta",
+        "akcja": "akcja",
+        "udzial_kapitalu": "udział",
+        "kwota_usd": "kwota",
+        "poslizg_max": "poślizg",
+        "stop_loss": "stop-loss",
+        "status": "status",
+        "wyslano_on_chain": "wysłano on-chain",
+    }
+    roznice = []
+    for pole in POLA_TOZSAMOSCI_DECYZJI:
+        a = _norma_pola_decyzji(zapisany, pole)
+        b = _norma_pola_decyzji(podany, pole)
+        if a != b:
+            nazwa = etykiety.get(pole, pole)
+            if pole == "kwota_usd":
+                a = (a + " USD") if a else "brak"
+                b = (b + " USD") if b else "brak"
+            roznice.append(nazwa + " zapisane " + (a or "brak") + ", podane " + (b or "brak"))
+    if not roznice:
+        return (
+            "Sprzeczna treść pod identyfikatorem decyzji. "
+            "Odrzucono przed wykonaniem."
+        )
+    return (
+        "Sprzeczna treść pod identyfikatorem decyzji. "
+        + "; ".join(roznice)
+        + ". Odrzucono przed wykonaniem."
+    )
+
+
+def _klucz_indeksu_dziennika(sciezka: Path) -> str:
+    try:
+        return str(sciezka.resolve())
+    except OSError:
+        return str(sciezka)
+
+
+def _laduj_indeks_decyzji(sciezka: Path) -> None:
+    """Odtwarza identyfikatory z dziennika. Przeżywa restart, nie resetuje historii."""
+    klucz = _klucz_indeksu_dziennika(sciezka)
+    with _id_lock:
+        if klucz in _indeks_wczytane:
+            return
+        try:
+            wiersze = czytaj_dziennik(sciezka, None)
+        except OSError:
+            wiersze = []
+        for wiersz in wiersze:
+            if not isinstance(wiersz, dict):
+                continue
+            identyfikator = id_decyzji(wiersz)
+            if identyfikator and identyfikator not in _zapisane:
+                _zapisane[identyfikator] = _kopia_kanoniczna(wiersz)
+        _indeks_wczytane.add(klucz)
 
 
 def _pieniadze(value: float) -> float:
@@ -3932,6 +4099,15 @@ def execution_trader(
     poslizg_do_bramki = max(poslizg_zlecenia, poslizg_fill)
 
     identyfikator = id_decyzji(wiersz)
+    with _id_lock:
+        kanoniczna = _zapisane.get(identyfikator) if identyfikator else None
+    if kanoniczna is not None and not _decyzje_tozsami(kanoniczna, wiersz):
+        return wynik(
+            False,
+            _powod_sprzecznej_tresci(kanoniczna, wiersz),
+            "BLOKADA",
+            "BLOKADA",
+        )
     fill = None
     qty = None
     powod = ""
@@ -4234,10 +4410,12 @@ def _laduj_dziennik() -> None:
     global _dziennik_gotowy
     if _dziennik_gotowy:
         return
+    sciezka = sciezka_dziennika()
     try:
-        wiersze = czytaj_dziennik(sciezka_dziennika(), 40)
+        wiersze = czytaj_dziennik(sciezka, 40)
     except OSError:
         wiersze = []
+    _laduj_indeks_decyzji(sciezka)
     with _lock:
         if not _dziennik_gotowy:
             _dziennik[:] = wiersze
@@ -4318,11 +4496,25 @@ def _uzupelnij_sniper_zapis(wiersz: dict) -> None:
     sniper = _state.get("sniper")
     if not sniper:
         return
+    if wiersz.get("_zapis_sprzeczny"):
+        sniper["zapis"] = {
+            "stan": "BLOKADA",
+            "powod": str(
+                wiersz.get("_powod_sprzecznosci")
+                or "Sprzeczna treść pod identyfikatorem decyzji. Odrzucono przed wykonaniem."
+            ),
+        }
+        sniper["stan"] = "BLOKADA"
+        sniper["powod"] = sniper["zapis"]["powod"]
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+        _ustaw_agenta("Sniper", "BLOKADA", "Sniper: BLOKADA. " + sniper["powod"])
+        return
     if wiersz.get("_zapis_pominiety"):
         sniper["zapis"] = {
             "stan": "POMINIETO",
             "powod": "Ten sam identyfikator decyzji nie powoduje drugiego zapisu.",
         }
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
     else:
         sniper["zapis"] = {
             "stan": "ZAPISANO",
@@ -4330,8 +4522,8 @@ def _uzupelnij_sniper_zapis(wiersz: dict) -> None:
             + str(wiersz.get("status") or "")
             + ".",
         }
-    if sniper.get("decyzja") is None:
-        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+        if sniper.get("decyzja") is None:
+            sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
 
 
 def _uzupelnij_sniper_zapis_blad(powod: str) -> None:
@@ -4398,9 +4590,10 @@ def _uzupelnij_sniper_wykonanie(wiersz: dict, wynik: dict | None) -> None:
 
 
 def reset_sniper() -> None:
-    """Czyści kartę Sniper i zbiór zapisanych identyfikatorów. Testy."""
+    """Czyści kartę Sniper i indeks zapisanych decyzji. Testy."""
     with _id_lock:
-        _zapisane_id.clear()
+        _zapisane.clear()
+        _indeks_wczytane.clear()
     with _lock:
         _state.pop("sniper", None)
         if "Sniper" in (_state.get("agenci") or {}):
@@ -5706,6 +5899,22 @@ def _obsluz_decyzje_sol(decyzja: dict | None) -> dict | None:
             else:
                 _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
                 _uzupelnij_sniper_zapis(zapisana)
+            if zapisana.get("_zapis_sprzeczny"):
+                wynik = {
+                    "wykonano": False,
+                    "akcja": str(zapisana.get("akcja") or ""),
+                    "powod": str(
+                        zapisana.get("_powod_sprzecznosci")
+                        or "Sprzeczna treść pod identyfikatorem decyzji. Odrzucono przed wykonaniem."
+                    ),
+                    "id_decyzji": id_decyzji(zapisana),
+                    "ilosc_sol": None,
+                    "cena_fill": None,
+                    "wyslano_on_chain": WYSLANO_ON_CHAIN,
+                    "kontrola": "BLOKADA",
+                }
+                _uzupelnij_sniper_wykonanie(zapisana, wynik)
+                return wynik
     except OSError as error:
         with _lock:
             _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")

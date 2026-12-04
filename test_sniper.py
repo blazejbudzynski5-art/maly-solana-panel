@@ -1,6 +1,9 @@
 import csv
 import inspect
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -473,6 +476,206 @@ class TestSniperSol(unittest.TestCase):
         self.assertEqual(karta["stan"], "CZEKA")
         self.assertIn("Brak okazji", karta["powod"])
         self.assertIsNone(karta["decyzja"])
+
+    def test_ten_sam_id_w_nowym_procesie_nie_zapisuje_ponownie(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        pierwsze = stanowisko.zapisz_decyzje(decyzja)
+        self.assertFalse(pierwsze.get("_zapis_pominiety"))
+        self.assertIn("id_decyzji", self._dziennik.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(len(self._wiersze_dziennika()), 1)
+        identyfikator = decyzja["id_decyzji"]
+        kwota = decyzja["kwota_usd"]
+
+        kod = "\n".join((
+            "import json, sys",
+            "from pathlib import Path",
+            "import stanowisko",
+            "sciezka = Path(sys.argv[1])",
+            "wiersz = json.loads(sys.argv[2])",
+            "wynik = stanowisko.zapisz_decyzje(wiersz, sciezka)",
+            "print(json.dumps({",
+            "    'pominiety': bool(wynik.get('_zapis_pominiety')),",
+            "    'sprzeczny': bool(wynik.get('_zapis_sprzeczny')),",
+            "    'id': wynik.get('id_decyzji'),",
+            "    'kwota': wynik.get('kwota_usd'),",
+            "}))",
+        ))
+        uruchom = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                kod,
+                str(self._dziennik),
+                json.dumps(decyzja),
+            ],
+            cwd=str(Path(stanowisko.__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(uruchom.returncode, 0, uruchom.stderr)
+        dane = json.loads(uruchom.stdout.strip().splitlines()[-1])
+        self.assertTrue(dane["pominiety"])
+        self.assertFalse(dane["sprzeczny"])
+        self.assertEqual(dane["id"], identyfikator)
+        self.assertEqual(dane["kwota"], kwota)
+        wiersze = self._wiersze_dziennika()
+        self.assertEqual(len(wiersze), 1)
+        self.assertEqual(wiersze[0]["id_decyzji"], identyfikator)
+        self.assertEqual(wiersze[0]["kwota_usd"], kwota)
+
+        stare_pola = [pole for pole in stanowisko.POLA_DZIENNIKA if pole != "id_decyzji"]
+        stary = {
+            "czas_utc": "2026-11-01T00:00:00+00:00",
+            "moneta": "SOL",
+            "akcja": "KUP",
+            "udzial_kapitalu": "0.0500",
+            "kwota_usd": "50.00",
+            "poslizg_max": "0.0150",
+            "stop_loss": "-0.0500",
+            "status": "ZATWIERDZONA_NIEWYSLANA",
+            "wyslano_on_chain": "nie",
+            "uzasadnienie": "stary wpis bez id_decyzji",
+        }
+        archiwum = Path(self._tmp.name) / "stara_historia.csv"
+        with archiwum.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=stare_pola, lineterminator="\n")
+            writer.writeheader()
+            writer.writerow(stary)
+        stanowisko.reset_sniper()
+        nowa = stanowisko._wiersz_decyzji(
+            "SOL", "KUP", 0.05, 50.0, "ZATWIERDZONA", "nowy wpis po migracji",
+        )
+        stanowisko.zapisz_decyzje(nowa, archiwum)
+        tekst = archiwum.read_text(encoding="utf-8")
+        self.assertIn("stary wpis bez id_decyzji", tekst)
+        self.assertIn("id_decyzji", tekst.splitlines()[0])
+        with archiwum.open(encoding="utf-8", newline="") as handle:
+            historia = list(csv.DictReader(handle))
+        self.assertEqual(len(historia), 2)
+        self.assertEqual(historia[0]["uzasadnienie"], "stary wpis bez id_decyzji")
+        self.assertEqual(historia[1]["id_decyzji"], nowa["id_decyzji"])
+        stanowisko.reset_sniper()
+        pominiety = stanowisko.zapisz_decyzje(dict(stary), archiwum)
+        self.assertTrue(pominiety.get("_zapis_pominiety"))
+        with archiwum.open(encoding="utf-8", newline="") as handle:
+            self.assertEqual(len(list(csv.DictReader(handle))), 2)
+
+    def test_sprzeczna_tresc_tego_samego_id_odrzuca_przed_wykonaniem(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        self.assertEqual(decyzja["akcja"], "KUP")
+        self.assertEqual(decyzja["kwota_usd"], "50.00")
+        self.assertEqual(decyzja["udzial_kapitalu"], "0.0500")
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0), wiek=SWIEZOSC_S + 0.6)
+        wywolania = []
+        oryginal = stanowisko.execution_trader
+
+        def szpieg(wiersz, *args, **kwargs):
+            wywolania.append({
+                "id_decyzji": wiersz.get("id_decyzji"),
+                "kwota_usd": wiersz.get("kwota_usd"),
+                "udzial_kapitalu": wiersz.get("udzial_kapitalu"),
+            })
+            return oryginal(wiersz, *args, **kwargs)
+
+        stanowisko.execution_trader = szpieg
+        try:
+            pierwsze = stanowisko._obsluz_decyzje_sol(decyzja)
+            self.assertFalse(pierwsze["wykonano"])
+            self.assertIn("nieświeża", pierwsze["powod"])
+            self.assertEqual(len(wywolania), 1)
+            wiersze = self._wiersze_dziennika()
+            self.assertEqual(len(wiersze), 1)
+            self.assertEqual(wiersze[0]["kwota_usd"], "50.00")
+            self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], 0.0)
+
+            self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+            sprzeczna = {
+                **decyzja,
+                "udzial_kapitalu": "0.1000",
+                "kwota_usd": "100.00",
+            }
+            drugie = stanowisko._obsluz_decyzje_sol(sprzeczna)
+            self.assertFalse(drugie["wykonano"])
+            self.assertEqual(drugie["kontrola"], "BLOKADA")
+            self.assertIn("Sprzeczna treść", drugie["powod"])
+            self.assertIn("Odrzucono przed wykonaniem", drugie["powod"])
+            self.assertIn("50.00 USD", drugie["powod"])
+            self.assertIn("100.00 USD", drugie["powod"])
+            self.assertIn("0.0500", drugie["powod"])
+            self.assertIn("0.1000", drugie["powod"])
+            self.assertEqual(len(wywolania), 1)
+            wiersze = self._wiersze_dziennika()
+            self.assertEqual(len(wiersze), 1)
+            self.assertEqual(wiersze[0]["kwota_usd"], "50.00")
+            self.assertEqual(wiersze[0]["udzial_kapitalu"], "0.0500")
+            self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], 0.0)
+            self.assertAlmostEqual(snapshot()["portfel"]["gotowka_usd"], 1000.0)
+            karta = self._karta()
+            self.assertEqual(karta["stan"], "BLOKADA")
+            self.assertEqual(karta["zapis"]["stan"], "BLOKADA")
+            self.assertEqual(karta["wykonanie"]["stan"], "BLOKADA")
+            self.assertFalse(karta["wykonanie"]["wykonano"])
+            self.assertEqual(karta["decyzja"]["kwota_usd"], "50.00")
+
+            bezposrednio = oryginal(sprzeczna)
+            self.assertFalse(bezposrednio["wykonano"])
+            self.assertIn("Sprzeczna treść", bezposrednio["powod"])
+            self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], 0.0)
+        finally:
+            stanowisko.execution_trader = oryginal
+
+    def test_identyczne_ponowienie_po_nieswiezych_cenach_wykonuje_zapisane(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertEqual(decyzja["kwota_usd"], "50.00")
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0), wiek=SWIEZOSC_S + 0.6)
+        wywolania = []
+        oryginal = stanowisko.execution_trader
+
+        def szpieg(wiersz, *args, **kwargs):
+            wywolania.append({
+                "kwota_usd": wiersz.get("kwota_usd"),
+                "udzial_kapitalu": wiersz.get("udzial_kapitalu"),
+            })
+            return oryginal(wiersz, *args, **kwargs)
+
+        stanowisko.execution_trader = szpieg
+        try:
+            pierwsze = stanowisko._obsluz_decyzje_sol(decyzja)
+            self.assertFalse(pierwsze["wykonano"])
+            self.assertIn("nieświeża", pierwsze["powod"])
+            self.assertEqual(len(self._wiersze_dziennika()), 1)
+
+            self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+            drugie = stanowisko._obsluz_decyzje_sol(decyzja)
+            self.assertTrue(drugie["wykonano"])
+            self.assertEqual(len(wywolania), 2)
+            self.assertEqual(wywolania[-1]["kwota_usd"], "50.00")
+            self.assertEqual(wywolania[-1]["udzial_kapitalu"], "0.0500")
+            wiersze = self._wiersze_dziennika()
+            self.assertEqual(len(wiersze), 1)
+            self.assertEqual(wiersze[0]["kwota_usd"], "50.00")
+            portfel = snapshot()["portfel"]
+            self.assertGreater(portfel["ilosc_sol"], 0.4)
+            self.assertLess(portfel["ilosc_sol"], 0.6)
+            self.assertGreater(portfel["gotowka_usd"], 940.0)
+            self.assertLess(portfel["gotowka_usd"], 960.0)
+            karta = self._karta()
+            self.assertEqual(karta["zapis"]["stan"], "POMINIETO")
+            self.assertTrue(karta["wykonanie"]["wykonano"])
+
+            trzecie = stanowisko._obsluz_decyzje_sol(decyzja)
+            self.assertFalse(trzecie["wykonano"])
+            self.assertIn("już wykonana", trzecie["powod"])
+            self.assertEqual(len(self._wiersze_dziennika()), 1)
+            self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], portfel["ilosc_sol"])
+        finally:
+            stanowisko.execution_trader = oryginal
 
 
 if __name__ == "__main__":
