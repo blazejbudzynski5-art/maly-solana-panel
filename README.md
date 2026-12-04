@@ -140,6 +140,14 @@ Wypłata środków jest zablokowana, `WYSLANO_ON_CHAIN` zostaje `nie`, a panel n
 
 Plik `telegram.env` z tokenem Telegrama zostaje poza repozytorium i nie wolno go commitować. Domyślna ścieżka na laptopie: `/home/maly/trading-bots/solana-scanner/telegram.env`.
 
+## Zdrowie, rozjazd cen i raport dnia
+
+`GET /health` oddaje JSON. Dla Jupitera, Binance, OKX, Krakena i CoinGecko jest wiek ostatniej poprawnej ceny w sekundach, znacznik świeżości i krótki ostatni błąd. Cztery porównywane źródła są świeże do 2,5 s. CoinGecko liczy świeżość własnym interwałem. Jest też czas działania panelu. W odpowiedzi nie ma kluczy, tokenów ani wartości ze środowiska.
+
+Alert rozjazdu jest wyłączony. `PANEL_ROZJAZD_ALERT=1` wysyła jeden komunikat Telegramem, gdy `|Jupiter − mediana(Binance, OKX, Kraken)| / mediana` przekracza próg i utrzymuje się co najmniej 30 s. Potem jest cisza 900 s. Liczą się tylko świeże ceny; nieświeża próbka nie uruchamia alertu i zrywa serię. CoinGecko nie wchodzi do tej mediany. Zdarzenie dopisuje `historia/rozjazdy.csv`. Wysyłka idzie obok porównania co 400 ms. Awaria Telegrama nie zatrzymuje panelu.
+
+`GET /raport?dzien=YYYY-MM-DD` pokazuje raport (bez daty: dzisiaj, Europe/Warsaw). `python3 raport_dzienny.py [YYYY-MM-DD]` zapisuje `historia/raport_YYYY-MM-DD.md`. W środku jest dostępność i awarie składników z `awarie_sieci.csv` (sieć, dns, api, http), pokrycie pomiarem, liczba alertów sieci, liczba rozjazdów oraz wnioski badacza strategii z `historia/wnioski_badacza_YYYY-MM-DD.md`, jeśli plik ma treść. Obserwacja jest ważna 60 s; przerwa bez pomiaru, także między dwoma wpisami, jest nieznana i nie potwierdza dostępności. Starsza historia bez okresowego zapisu nie wypełnia dnia. Okresowy zapis tej samej sygnatury idzie przy odświeżeniu panelu (30 s), poza pętlą 400 ms i bez nowego HTTP. Historia zapisuje też zmianę dns/api/http przy tej samej AWARII, a raport liczy początki ciągłych awarii, nie każdy wiersz. Długość dnia to rzeczywiste sekundy UTC między północami Europe/Warsaw. Brak pliku albo brak obserwacji zostaje brakiem danych, a nie zerem. Zła data jest odrzucana. Panel zostaje tylko do odczytu: `DRY_RUN` i zablokowane wypłaty bez zmian. Historia awarii nie dostaje dodatkowego taktu w pętli 400 ms.
+
 ## Zmienne środowiskowe
 
 Gdy zmienne nie są ustawione (albo są puste), panel używa dotychczasowych wartości.
@@ -159,3 +167,8 @@ Gdy zmienne nie są ustawione (albo są puste), panel używa dotychczasowych war
 | `COINGECKO_DEMO` | `0` | `0` wybiera bazę Pro i nagłówek `x-cg-pro-api-key`. `1` wybiera bazę Demo i nagłówek `x-cg-demo-api-key` |
 | `COINGECKO_INTERWAL_S` | 1,5 s przy Pro, 600 s przy Demo | Takt w sekundach, niezależnie od bazy. Dodatnia, skończona liczba. Puste zostawia domyślne |
 | `COINGECKO_REFERENCYJNA` | `1` przy Demo, wyłączone przy Pro | `1` zostawia cenę poza medianą czterech źródeł |
+| `PANEL_HISTORIA` | `~/maly-solana-panel/historia` | Katalog awarii, rozjazdów, raportów i wniosków. Poza repozytorium |
+| `PANEL_ROZJAZD_ALERT` | wyłączone | `1` włącza alert rozjazdu ceny. Inna wartość zostawia wyłączone |
+| `PANEL_ROZJAZD_PROG_PCT` | `0.5` | Próg w procentach. Dodatnia, skończona liczba. Puste zostawia 0,5% |
+| `PANEL_ROZJAZD_MIN_S` | `30` | Ile sekund rozjazd musi trwać bez przerwy |
+| `PANEL_ROZJAZD_COOLDOWN_S` | `900` | Cisza po alercie, w sekundach |
