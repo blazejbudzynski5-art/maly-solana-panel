@@ -622,6 +622,31 @@ class TestStrategyResearcher(unittest.TestCase):
         self.assertIn('id="scout-karta"', html)
         self.assertIn('id="sniper-karta"', html)
         self.assertIn('id="quant-candle-karta"', html)
+        self.assertIn('id="strategy-researcher-tabela"', html)
+        self.assertIn('id="strategy-researcher-komunikat"', html)
+        self.assertIn("Formacja / oznaczenie", html)
+        self.assertIn("Liczba obserwacji", html)
+        self.assertIn("Wzrosty / spadki / brak zmiany", html)
+        self.assertIn("Porównanie z bazą", html)
+        self.assertIn("Mała próba", html)
+        self.assertIn("0 (brak, nie zero)", html)
+        self.assertIn("Błąd pobrania:", html)
+        self.assertIn("Błędne dane:", html)
+        self.assertIn("Brak danych:", html)
+        self.assertIn("#strategy-researcher-tabela{min-width:1080px}", html)
+        self.assertIn("overflow-x:auto", html)
+        self.assertIn(
+            '["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe", "star", "inside", "outside"]',
+            html,
+        )
+        self.assertIn('for(const h of ["1", "3", "6"])', html)
+        self.assertIn("formacje[klucz] || oznaczenia[klucz]", html)
+        self.assertIn("stats.udzial_wzrostow", html)
+        self.assertIn("stats.udzial_spadkow", html)
+        self.assertIn("stats.udzial_bez_zmiany", html)
+        self.assertNotIn("function liniaHoryzontu", html)
+        self.assertIn("wrap.hidden = !!brakWynikow", html)
+        self.assertIn("nakładać", html)
         kod = Path(stanowisko.__file__).read_text(encoding="utf-8") + html
         self.assertNotIn("send_transaction", kod)
         self.assertNotIn("sign_transaction", kod)
@@ -631,6 +656,32 @@ class TestStrategyResearcher(unittest.TestCase):
         self.assertNotIn("pobierz_swiece_raz", inspect.getsource(stanowisko._cykl_cen))
         self.assertIn("Strategy Researcher", stanowisko.AGENCI)
         self.assertNotIn("Strategy Researcher", [item[0] for item in stanowisko.SPECYFIKACJE])
+
+    def test_tabela_badacza_ma_21_wierszy_i_rozroznia_zero_od_braku(self):
+        html = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+        formacje = [
+            "doji",
+            "mlot",
+            "objecie_wzrostowe",
+            "objecie_spadkowe",
+            "star",
+            "inside",
+            "outside",
+        ]
+        horyzonty = ["1", "3", "6"]
+        self.assertEqual(len(formacje) * len(horyzonty), 21)
+        self.assertIn("[" + ", ".join(f'"{item}"' for item in formacje) + "]", html)
+        self.assertIn("[" + ", ".join(f'"{item}"' for item in horyzonty) + "]", html)
+        self.assertIn("function komorkaObserwacji", html)
+        self.assertIn('if(n === 0) return "0 (brak, nie zero)"', html)
+        self.assertIn('if(n == null) return "brak"', html)
+        self.assertIn("function komorkaKierunkow", html)
+        self.assertIn("if(!(stats && stats.obserwacje)) return \"brak\"", html)
+        self.assertIn("blad_pobrania", html)
+        self.assertIn("bledne_dane", html)
+        self.assertIn("brak_danych", html)
+        self.assertIn('id="strategy-researcher-tabela-wrap"', html)
+        self.assertIn("class=\"scroll\"", html)
 
     def test_awaria_ohlc_nie_wchodzi_w_petle_cen(self):
         bramka = threading.Event()
