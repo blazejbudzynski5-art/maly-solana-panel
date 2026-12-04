@@ -5,6 +5,8 @@ from sciezki import katalog_historia
 
 
 POLA = ["czas_utc", "stan", "dns", "api", "http", "blad"]
+# Ważność wpisu i interwał dopisania tej samej sygnatury. Poza pętlą 400 ms.
+WAZNOSC_OBSERWACJI_S = 60.0
 
 
 def plik_awarii():
@@ -47,11 +49,31 @@ def _sygnatura_wiersza(wiersz: dict) -> tuple[str, str, str, str]:
     )
 
 
-def zapisz_stan(dane):
+def _czas_wiersza(wiersz: dict) -> datetime | None:
+    tekst = str(wiersz.get("czas_utc") or "").strip()
+    if not tekst:
+        return None
+    try:
+        dt = datetime.fromisoformat(tekst)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def zapisz_stan(dane, teraz: datetime | None = None):
+    """Zapis zmiany albo odświeżenia po WAZNOSC_OBSERWACJI_S. Bez HTTP."""
     plik = plik_awarii()
     plik.parent.mkdir(parents=True, exist_ok=True)
 
-    teraz = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if teraz is None:
+        teraz = datetime.now(timezone.utc)
+    elif teraz.tzinfo is None:
+        teraz = teraz.replace(tzinfo=timezone.utc)
+    else:
+        teraz = teraz.astimezone(timezone.utc)
+    znacznik = teraz.isoformat(timespec="seconds")
     stan = _stan(dane)
     sygnatura = _sygnatura_danych(dane)
     poprzedni = None
@@ -62,7 +84,11 @@ def zapisz_stan(dane):
                 poprzedni = wiersz
 
     if poprzedni is not None and _sygnatura_wiersza(poprzedni) == sygnatura:
-        return
+        poprzedni_czas = _czas_wiersza(poprzedni)
+        if poprzedni_czas is not None:
+            wiek = (teraz - poprzedni_czas).total_seconds()
+            if wiek < WAZNOSC_OBSERWACJI_S:
+                return
 
     nowy = not plik.exists() or plik.stat().st_size == 0
 
@@ -73,7 +99,7 @@ def zapisz_stan(dane):
             writer.writeheader()
 
         writer.writerow({
-            "czas_utc": teraz,
+            "czas_utc": znacznik,
             "stan": stan,
             "dns": dane.get("dns", ""),
             "api": dane.get("api", ""),

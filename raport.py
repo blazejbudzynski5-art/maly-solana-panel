@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cenzura import cenzuruj_tekst, krotki_blad, sekrety
 from network_alert import WARSAW, _fmt_warsaw
+from network_history import WAZNOSC_OBSERWACJI_S
 from sciezki import katalog_historia
 
 
@@ -103,15 +104,28 @@ def _segmenty(wiersze: list[dict]) -> list[tuple[datetime, datetime | None, dict
     return wynik
 
 
-def _nakladanie(start: datetime, koniec: datetime | None, od: datetime, do: datetime) -> float:
-    """Czas tylko między kolejnymi wpisami. Ostatni stan nie przedłuża się bez końca."""
-    if koniec is None:
-        return 0.0
-    lewy = max(start, od)
-    prawy = min(koniec, do)
+def _koniec_obserwacji(start: datetime, nastepny: datetime | None) -> datetime:
+    """Wpis jest ważny WAZNOSC_OBSERWACJI_S, albo do następnego wpisu — co krótsze."""
+    kres = start.astimezone(timezone.utc) + timedelta(seconds=WAZNOSC_OBSERWACJI_S)
+    if nastepny is not None:
+        nastepny_utc = nastepny.astimezone(timezone.utc)
+        if nastepny_utc < kres:
+            return nastepny_utc
+    return kres
+
+
+def _fragment(
+    start: datetime,
+    nastepny: datetime | None,
+    od: datetime,
+    do: datetime,
+) -> tuple[datetime, datetime, float] | None:
+    """Zmierzony odcinek. Luka po ważności i przed następnym wpisem jest nieznana."""
+    lewy = max(start.astimezone(timezone.utc), od.astimezone(timezone.utc))
+    prawy = min(_koniec_obserwacji(start, nastepny), do.astimezone(timezone.utc))
     if prawy <= lewy:
-        return 0.0
-    return _sekundy_utc(lewy, prawy)
+        return None
+    return lewy, prawy, (prawy - lewy).total_seconds()
 
 
 def _klasa(wiersz: dict, skladnik: str) -> str:
@@ -206,20 +220,25 @@ def _podsumuj_awarie(wiersze: list[dict] | None, od: datetime, do: datetime) -> 
         nieznany_s = 0.0
         liczba = 0
         poprzednia = None
+        poprzedni_do = None
         for start, koniec, wiersz in segmenty:
             klasa = _klasa(wiersz, nazwa)
+            start_utc = start.astimezone(timezone.utc)
+            if poprzedni_do is not None and start_utc > poprzedni_do:
+                poprzednia = None
             if klasa == "awaria" and poprzednia != "awaria" and od <= start < do:
                 liczba += 1
+            fragment = _fragment(start, koniec, od, do)
+            if fragment is not None:
+                _lewy, _prawy, sekundy = fragment
+                if klasa == "ok":
+                    ok_s += sekundy
+                elif klasa == "awaria":
+                    awaria_s += sekundy
+                else:
+                    nieznany_s += sekundy
             poprzednia = klasa
-            sekundy = _nakladanie(start, koniec, od, do)
-            if sekundy <= 0:
-                continue
-            if klasa == "ok":
-                ok_s += sekundy
-            elif klasa == "awaria":
-                awaria_s += sekundy
-            else:
-                nieznany_s += sekundy
+            poprzedni_do = _koniec_obserwacji(start, koniec)
         skladniki[nazwa] = _zbuduj_skladnik(ok_s, awaria_s, nieznany_s, liczba, okno)
 
     odcinki = []
@@ -230,11 +249,13 @@ def _podsumuj_awarie(wiersze: list[dict] | None, od: datetime, do: datetime) -> 
                 odcinki.append(aktywny)
                 aktywny = None
             continue
-        sekundy = _nakladanie(start, koniec, od, do)
-        if sekundy <= 0:
+        fragment = _fragment(start, koniec, od, do)
+        if fragment is None:
+            if aktywny is not None:
+                odcinki.append(aktywny)
+                aktywny = None
             continue
-        lewy = max(start, od)
-        prawy = min(koniec, do)
+        lewy, prawy, sekundy = fragment
         pozycja = {
             "od": lewy,
             "do": prawy,
@@ -246,21 +267,29 @@ def _podsumuj_awarie(wiersze: list[dict] | None, od: datetime, do: datetime) -> 
         }
         if aktywny is None:
             aktywny = pozycja
-        else:
+        elif lewy <= aktywny["do"]:
             aktywny["do"] = prawy
             aktywny["sekundy"] += sekundy
             for pole in ("dns", "api", "http", "blad"):
                 aktywny[pole] = pozycja[pole]
+        else:
+            odcinki.append(aktywny)
+            aktywny = pozycja
     if aktywny is not None:
         odcinki.append(aktywny)
 
     alerty = 0
     poprzednia = None
-    for start, _koniec, wiersz in segmenty:
+    poprzedni_do = None
+    for start, koniec, wiersz in segmenty:
         klasa = _klasa(wiersz, "siec")
+        start_utc = start.astimezone(timezone.utc)
+        if poprzedni_do is not None and start_utc > poprzedni_do:
+            poprzednia = None
         if klasa == "awaria" and poprzednia != "awaria" and od <= start < do:
             alerty += 1
         poprzednia = klasa
+        poprzedni_do = _koniec_obserwacji(start, koniec)
     return skladniki, odcinki, alerty
 
 
@@ -361,8 +390,8 @@ def render(dane: dict) -> str:
         "## Dostępność i awarie",
         "",
         "Źródło: awarie_sieci.csv. Składniki to sieć oraz dns, api i http z tego pliku.",
-        "Pokrycie to czas między kolejnymi wpisami. Ostatni stan nie przedłuża się.",
-        "Brak kolejnej obserwacji jest nieznany i nie potwierdza dostępności.",
+        f"Obserwacja jest ważna {int(WAZNOSC_OBSERWACJI_S)} s. Przerwa bez pomiaru, także między wpisami, jest nieznana.",
+        "Starsza historia bez okresowego zapisu nie potwierdza dostępności poza tą ważnością.",
         "Brak pliku albo brak obserwacji zostaje brakiem danych, a nie zerem.",
         "Liczba awarii to początki ciągłych przerw, nie każdy wiersz.",
         "",
