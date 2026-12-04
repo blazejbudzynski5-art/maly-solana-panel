@@ -195,7 +195,10 @@ class TestScoutRanking(unittest.TestCase):
         self.assertIsNone(wiersz_brak["czas_utc"])
         self.assertNotIn("Czas danych", wiersz_brak["uzasadnienie"])
         self.assertNotIn("Źródło ", wiersz_brak["uzasadnienie"])
-        self.assertAlmostEqual(wiersz_brak["wynik"], 40.0)
+        self.assertIsNone(wiersz_brak["wynik"])
+        self.assertEqual(wiersz_brak["wynik_stan"], "brak")
+        self.assertNotEqual(wiersz_brak["wynik"], 0)
+        self.assertIn("Wyniku nie uzupełniono z brakujących wymiarów", wiersz_brak["uzasadnienie"])
 
         wiersz_zero = po_mincie[MINT_WIF]
         self.assertEqual(wiersz_zero["plynnosc_stan"], "zero")
@@ -300,6 +303,60 @@ class TestScoutRanking(unittest.TestCase):
         nazwy_bez_mintu = [wiersz["nazwa"] for wiersz in ranking if not wiersz["mint"]]
         self.assertEqual(sorted(nazwy_bez_mintu), ["A", "B"])
         self.assertEqual([wiersz["pozycja"] for wiersz in ranking], [1, 2, 3, 4])
+
+        czysty = _kandydat(
+            "CZYSTY",
+            MINT_POPCAT,
+            plynnosc=90,
+            dynamika=80,
+            przeplywy=80,
+            hype=70,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            luka=0.02,
+        )
+        blokada = _kandydat(
+            "BLOK",
+            MINT_POPCAT,
+            plynnosc=10,
+            dynamika=10,
+            przeplywy=10,
+            hype=10,
+            plynnosc_usd=500_000,
+            luka=0.02,
+            shield=_shield_blokada(),
+        )
+        po_blokadzie = scout_ranking([czysty, blokada])
+        self.assertEqual(len([w for w in po_blokadzie if w["mint"] == MINT_POPCAT]), 1)
+        scalony = next(w for w in po_blokadzie if w["mint"] == MINT_POPCAT)
+        self.assertEqual(scalony["nazwa"], "CZYSTY")
+        self.assertEqual(scalony["shield"], "BLOKADA")
+        self.assertFalse(scalony["dopuszczony"])
+        self.assertFalse(scalony["kandydat"])
+        self.assertIn("Nie dopuszczony do handlu", scalony["uzasadnienie"])
+        self.assertNotIn("Dopuszczony do handlu", scalony["uzasadnienie"])
+
+    def test_zero_zrodla_nie_bierze_starej_oceny(self):
+        moneta = _kandydat(
+            "ZERO",
+            MINT_BONK,
+            plynnosc=80,
+            dynamika=50,
+            przeplywy=70,
+            hype=40,
+            plynnosc_usd=0,
+            zmiana_h1_pct=0,
+            buys=0,
+            sells=0,
+            volume_h1=0,
+            txns_h1=0,
+        )
+        wiersz = scout_ranking([moneta])[0]
+        self.assertEqual(wiersz["plynnosc_stan"], "zero")
+        self.assertEqual(wiersz["plynnosc"], 0.0)
+        self.assertNotEqual(wiersz["plynnosc"], 80)
+        self.assertIn("płynność 0,0", wiersz["uzasadnienie"])
+        self.assertNotIn("płynność 80,0", wiersz["uzasadnienie"])
 
     def test_scout_nie_woła_http_i_nie_sklada_zlecen(self):
         kod = inspect.getsource(scout_ranking)

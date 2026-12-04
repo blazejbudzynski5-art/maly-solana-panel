@@ -4568,10 +4568,16 @@ def _mapa(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _ocena_albo_wylicz(istniejaca, wyliczona: float) -> tuple[str, float]:
-    ocena = _liczba(istniejaca)
+def _ocena_z_zrodla(stan: str, wymiary_ocena, wyliczona: float) -> tuple[str, float | None]:
+    """Zero ze źródła zostaje zerem. Stara ocena nie nadpisuje zera ani braku."""
+    if stan in ("brak", "blad"):
+        return stan, None
+    wyliczona = round(wyliczona, 1)
+    if stan == "zero":
+        return ("zero" if wyliczona == 0 else "liczba"), wyliczona
+    ocena = _liczba(wymiary_ocena)
     if ocena is None:
-        ocena = round(wyliczona, 1)
+        ocena = wyliczona
     if ocena == 0:
         return "zero", 0.0
     return "liczba", ocena
@@ -4581,14 +4587,14 @@ def _wymiar_plynnosc(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
     stan, usd = _stan_wartosci(rynek.get("plynnosc_usd"))
     if stan in ("brak", "blad"):
         return stan, None
-    return _ocena_albo_wylicz(wymiary.get("plynnosc"), wynik_plynnosci(usd))
+    return _ocena_z_zrodla(stan, wymiary.get("plynnosc"), wynik_plynnosci(usd))
 
 
 def _wymiar_dynamika(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
     stan, zmiana = _stan_wartosci(rynek.get("zmiana_h1_pct"))
     if stan in ("brak", "blad"):
         return stan, None
-    return _ocena_albo_wylicz(wymiary.get("dynamika"), wynik_dynamiki(zmiana))
+    return _ocena_z_zrodla(stan, wymiary.get("dynamika"), wynik_dynamiki(zmiana))
 
 
 def _wymiar_przeplywy(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
@@ -4598,10 +4604,8 @@ def _wymiar_przeplywy(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
         return "blad", None
     if stan_kupna == "brak" or stan_sprzedazy == "brak":
         return "brak", None
-    return _ocena_albo_wylicz(
-        wymiary.get("przeplywy"),
-        wynik_przeplywu(kupna, sprzedaz),
-    )
+    stan = "zero" if stan_kupna == "zero" and stan_sprzedazy == "zero" else "liczba"
+    return _ocena_z_zrodla(stan, wymiary.get("przeplywy"), wynik_przeplywu(kupna, sprzedaz))
 
 
 def _wymiar_hype(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
@@ -4611,7 +4615,9 @@ def _wymiar_hype(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
         return "blad", None
     if stan_wolumenu == "brak" and stan_tx == "brak":
         return "brak", None
-    return _ocena_albo_wylicz(
+    stan = "zero" if stan_wolumenu in ("brak", "zero") and stan_tx in ("brak", "zero") else "liczba"
+    return _ocena_z_zrodla(
+        stan,
         wymiary.get("hype"),
         wynik_hype(
             wolumen if stan_wolumenu != "brak" else None,
@@ -4627,20 +4633,13 @@ def _wynik_scout(
     przeplywy: tuple[str, float | None],
     hype: tuple[str, float | None],
 ) -> tuple[str, float | None]:
-    """Średnia z obecnych ocen / 4. Brakujących nie wstawia jako zera."""
-    suma = 0.0
-    ma_liczbe = False
-    ma_blad = False
-    for stan, wartosc in (plynnosc, dynamika, przeplywy, hype):
-        if stan == "blad":
-            ma_blad = True
-            continue
-        if stan in ("liczba", "zero") and wartosc is not None:
-            suma += wartosc
-            ma_liczbe = True
-    if not ma_liczbe:
-        return ("blad" if ma_blad else "brak"), None
-    wynik = round(suma / 4.0, 1)
+    """Wynik tylko z kompletnych czterech ocen. Braków nie wstawia jako zera."""
+    stany = (plynnosc, dynamika, przeplywy, hype)
+    if any(stan == "blad" for stan, _wartosc in stany):
+        return "blad", None
+    if any(stan == "brak" or wartosc is None for stan, wartosc in stany):
+        return "brak", None
+    wynik = round(sum(wartosc for _stan, wartosc in stany) / 4.0, 1)
     if wynik == 0:
         return "zero", 0.0
     return "liczba", wynik
@@ -4751,6 +4750,8 @@ def _wiersz_scout(moneta: dict, kolejnosc: int) -> dict:
     kandydat, filtr = _filtry_kandydata(moneta)
     if werdykt == "BLOKADA":
         dopuszczony = False
+        kandydat = False
+        filtr = "blokada Shield"
     elif not mint:
         dopuszczony = False
     elif werdykt not in WERDYKTY_DO_HANDLU:
@@ -4803,21 +4804,37 @@ def _wiersz_scout(moneta: dict, kolejnosc: int) -> dict:
     }
 
 
+def _werdykt_shield(moneta: dict) -> str:
+    return str(_mapa(moneta.get("shield")).get("werdykt") or "")
+
+
+def _scal_duplikat_mintu(kopie: list[tuple[int, dict]]) -> dict:
+    """Jedna pozycja na mint. BLOKADA Shield nie ginie przy deduplikacji."""
+    kopie = sorted(kopie, key=lambda item: item[0])
+    indeks, wybrana = kopie[0]
+    blokada = next((item for item in kopie if _werdykt_shield(item[1]) == "BLOKADA"), None)
+    if blokada is not None:
+        wybrana = dict(wybrana)
+        wybrana["shield"] = dict(_mapa(blokada[1].get("shield")))
+    return _wiersz_scout(wybrana, indeks)
+
+
 def scout_ranking(monety) -> list[dict]:
     """Ranking z ocen panelu. Bez HTTP, bez zleceń, bez dopisywania braków."""
     if not isinstance(monety, list):
         return []
-    widziane: set[str] = set()
+    grupy: dict[str, list[tuple[int, dict]]] = {}
     wiersze = []
     for indeks, surowa in enumerate(monety):
         if not isinstance(surowa, dict):
             continue
         mint = str(surowa.get("mint") or "").strip()
-        if mint:
-            if mint in widziane:
-                continue
-            widziane.add(mint)
-        wiersze.append(_wiersz_scout(surowa, indeks))
+        if not mint:
+            wiersze.append(_wiersz_scout(surowa, indeks))
+            continue
+        grupy.setdefault(mint, []).append((indeks, surowa))
+    for kopie in grupy.values():
+        wiersze.append(_scal_duplikat_mintu(kopie))
     wiersze.sort(
         key=lambda wiersz: (
             wiersz.get("wynik") is None,
