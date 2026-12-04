@@ -224,10 +224,10 @@ footer{margin:30px 0;color:#94a3b8}
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
 <h2>Quant Candle — świece Kraken SOL/USD</h2>
-<p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
+<p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja (doji, młot, objęcie) może współistnieć z oznaczeniami star, inside i outside. Gwiazda to geometria z długim górnym knotem, nie deklaracja odwrócenia trendu. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
 <div class="card" id="quant-candle-sekcja">Ładowanie analizy świec...</div>
 <h2>Strategy Researcher — badanie historii</h2>
-<p class="muted">Pierwsza wersja bada formacje Quant Candle na zamkniętych świecach Kraken SOL/USD 5 min. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
+<p class="muted">Pierwsza wersja bada formacje Quant Candle na zamkniętych świecach Kraken SOL/USD 5 min, w tym oznaczenia star, inside i outside. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
 <div class="card" id="strategy-researcher-sekcja">Ładowanie badania historii...</div>
 <p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
@@ -475,8 +475,15 @@ function etykietaFormacji(formacja){
  if(formacja === "mlot") return "młot";
  if(formacja === "objecie_wzrostowe") return "objęcie wzrostowe";
  if(formacja === "objecie_spadkowe") return "objęcie spadkowe";
+ if(formacja === "star") return "gwiazda";
+ if(formacja === "inside") return "inside";
+ if(formacja === "outside") return "outside";
  if(formacja === "brak") return "brak formacji";
  return "brak";
+}
+function etykietyOznaczen(oznaczenia){
+ if(!oznaczenia || !oznaczenia.length) return "brak";
+ return oznaczenia.map(etykietaFormacji).join(", ");
 }
 function etykietaStatusuSwiec(status){
  if(status === "ok") return "ok";
@@ -497,7 +504,8 @@ function renderQuantCandleKarta(quant){
   + "Źródło " + (quant.zrodlo || "Kraken public REST OHLC")
   + ", para " + (quant.para || "SOL/USD")
   + ", interwał " + (quant.interwal || "5 min")
-  + ". Formacja: " + formacja + ". "
+  + ". Formacja: " + formacja
+  + ". Oznaczenia: " + etykietyOznaczen(quant.oznaczenia) + ". "
   + "To nie są świece puli DEX. "
   + "Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. "
   + "WYSLANO_ON_CHAIN=" + (quant.wyslano_on_chain || "nie") + ".";
@@ -550,6 +558,7 @@ function renderQuantCandle(quant){
    + " · C " + plNum(ohlcv.close, 4)
    + " · V " + wolumen + ".",
   "Formacja: " + etykietaFormacji(quant.formacja) + ".",
+  "Oznaczenia: " + etykietyOznaczen(quant.oznaczenia) + ".",
   "Uzasadnienie: " + (quant.uzasadnienie || "brak")
  ];
  if(zaMalo){
@@ -630,7 +639,7 @@ function renderStrategyResearcher(badacz){
  }
  const formacje = badacz.formacje || {};
  const baza = badacz.baza || {};
- const kolejnosc = ["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe"];
+ const kolejnosc = ["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe", "star", "inside", "outside"];
  for(const klucz of kolejnosc){
   const pozycja = formacje[klucz] || {};
   const horyzonty = pozycja.horyzonty || {};
