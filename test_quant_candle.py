@@ -247,6 +247,189 @@ class TestQuantCandle(unittest.TestCase):
             self.assertTrue(widok["nie_jest_sygnalem"])
             self.assertEqual(widok["wyslano_on_chain"], "nie")
             self.assertIn("zgodą na handel", widok["uzasadnienie"])
+            self.assertIsInstance(widok["oznaczenia"], list)
+        self.assertNotIn("star", doji["oznaczenia"])
+        self.assertNotIn("star", mlot["oznaczenia"])
+        self.assertNotIn("inside", wzrost["oznaczenia"])
+        self.assertNotIn("outside", wzrost["oznaczenia"])
+        self.assertNotIn("inside", spadek["oznaczenia"])
+        self.assertNotIn("outside", spadek["oznaczenia"])
+
+    def test_granice_star_inside_outside(self):
+        teraz = T0 + 3 * DT
+        zero_korpus = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 10, 10)], teraz=teraz, usun_ostatnia=False
+        )["swiece"][0]
+        self.assertFalse(quant_candle.jest_gwiazda(zero_korpus))
+
+        gorny_rowny = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 13, 10, 11)], teraz=teraz, usun_ostatnia=False
+        )["swiece"][0]
+        self.assertTrue(quant_candle.jest_gwiazda(gorny_rowny))
+        gorny_ponizej = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12.99, 10, 11)], teraz=teraz, usun_ostatnia=False
+        )["swiece"][0]
+        self.assertFalse(quant_candle.jest_gwiazda(gorny_ponizej))
+
+        dolny_rowny = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 13, 9, 11)], teraz=teraz, usun_ostatnia=False
+        )["swiece"][0]
+        self.assertTrue(quant_candle.jest_gwiazda(dolny_rowny))
+        dolny_powyzej = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 13, 8.9, 11)], teraz=teraz, usun_ostatnia=False
+        )["swiece"][0]
+        self.assertFalse(quant_candle.jest_gwiazda(dolny_powyzej))
+
+        para = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 11.9, 8.1, 10.2)],
+            teraz=teraz,
+            usun_ostatnia=False,
+        )["swiece"]
+        self.assertTrue(quant_candle.jest_inside(para[0], para[1]))
+        rowne_high = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 12, 8.1, 10.2)],
+            teraz=teraz,
+            usun_ostatnia=False,
+        )["swiece"]
+        self.assertFalse(quant_candle.jest_inside(rowne_high[0], rowne_high[1]))
+        rowne_low = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 11.9, 8, 10.2)],
+            teraz=teraz,
+            usun_ostatnia=False,
+        )["swiece"]
+        self.assertFalse(quant_candle.jest_inside(rowne_low[0], rowne_low[1]))
+
+        poza = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 12.1, 7.9, 10.2)],
+            teraz=teraz,
+            usun_ostatnia=False,
+        )["swiece"]
+        self.assertTrue(quant_candle.jest_outside(poza[0], poza[1]))
+        poza_rowne_high = quant_candle.przygotuj_zamkniete(
+            [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 12, 7.9, 10.2)],
+            teraz=teraz,
+            usun_ostatnia=False,
+        )["swiece"]
+        self.assertFalse(quant_candle.jest_outside(poza_rowne_high[0], poza_rowne_high[1]))
+
+        samotna = quant_candle.rozpoznaj_formacje([gorny_rowny])
+        self.assertEqual(samotna["formacja"], "brak")
+        self.assertEqual(samotna["oznaczenia"], ["star"])
+        self.assertIn("geometria", samotna["uzasadnienie"])
+        self.assertIn("nie deklaracja odwrócenia", samotna["uzasadnienie"])
+        self.assertNotIn("inside", samotna["oznaczenia"])
+        self.assertNotIn("outside", samotna["oznaczenia"])
+
+    def test_nakladajace_sie_formacje(self):
+        teraz = T0 + 4 * DT
+        doji_star = quant_candle.analizuj_swiece(
+            _payload(_wiersz(T0, 10, 11.05, 10.0, 10.05), _otwarta(T0 + DT)),
+            teraz=T0 + DT,
+        )
+        self.assertEqual(doji_star["formacja"], "doji")
+        self.assertEqual(doji_star["oznaczenia"], ["star"])
+        self.assertIn("Doji", doji_star["uzasadnienie"])
+        self.assertIn("Gwiazda", doji_star["uzasadnienie"])
+        self.assertIn("nie deklaracja odwrócenia", doji_star["uzasadnienie"])
+
+        wzrost_inside = quant_candle.analizuj_swiece(
+            _payload(
+                _wiersz(T0, 12, 14, 8, 10.5),
+                _wiersz(T0 + DT, 10.4, 13.5, 9.0, 12.6),
+                _otwarta(T0 + 2 * DT),
+            ),
+            teraz=teraz,
+        )
+        self.assertEqual(wzrost_inside["formacja"], "objecie_wzrostowe")
+        self.assertIn("inside", wzrost_inside["oznaczenia"])
+        self.assertNotIn("outside", wzrost_inside["oznaczenia"])
+
+        wzrost_outside = quant_candle.analizuj_swiece(
+            _payload(
+                _wiersz(T0, 12, 12.2, 10, 10.5),
+                _wiersz(T0 + DT, 10.4, 13.5, 9.5, 12.6),
+                _otwarta(T0 + 2 * DT),
+            ),
+            teraz=teraz,
+        )
+        self.assertEqual(wzrost_outside["formacja"], "objecie_wzrostowe")
+        self.assertIn("outside", wzrost_outside["oznaczenia"])
+        self.assertNotIn("inside", wzrost_outside["oznaczenia"])
+
+        star_inside = quant_candle.rozpoznaj_formacje(
+            quant_candle.przygotuj_zamkniete(
+                [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + DT, 10, 10.5, 10, 10.1)],
+                teraz=teraz,
+                usun_ostatnia=False,
+            )["swiece"]
+        )
+        self.assertEqual(star_inside["formacja"], "brak")
+        self.assertEqual(star_inside["oznaczenia"], ["star", "inside"])
+
+    def test_luka_czasu_blokuje_inside_outside_nie_gwiazde(self):
+        poprzednia = _wiersz(T0, 10, 12, 8, 10)
+        gwiazda = _wiersz(T0 + 2 * DT, 10, 13, 10, 11)
+        przygotowane = quant_candle.przygotuj_zamkniete(
+            [poprzednia, gwiazda], teraz=T0 + 3 * DT, usun_ostatnia=False
+        )
+        self.assertEqual(przygotowane["luki"], 1)
+        formacja = quant_candle.rozpoznaj_formacje(przygotowane["swiece"])
+        self.assertEqual(formacja["formacja"], "brak")
+        self.assertEqual(formacja["oznaczenia"], ["star"])
+        self.assertFalse(formacja["ciagle"])
+        self.assertNotIn("inside", formacja["oznaczenia"])
+        self.assertNotIn("outside", formacja["oznaczenia"])
+
+        inside_po_luce = quant_candle.rozpoznaj_formacje(
+            quant_candle.przygotuj_zamkniete(
+                [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + 2 * DT, 10, 11, 9, 10.4)],
+                teraz=T0 + 3 * DT,
+                usun_ostatnia=False,
+            )["swiece"]
+        )
+        self.assertEqual(inside_po_luce["formacja"], "brak")
+        self.assertEqual(inside_po_luce["oznaczenia"], [])
+        self.assertIn("luka", inside_po_luce["uzasadnienie"])
+
+        outside_po_luce = quant_candle.rozpoznaj_formacje(
+            quant_candle.przygotuj_zamkniete(
+                [_wiersz(T0, 10, 12, 8, 10), _wiersz(T0 + 2 * DT, 10, 13, 7, 10.2)],
+                teraz=T0 + 3 * DT,
+                usun_ostatnia=False,
+            )["swiece"]
+        )
+        self.assertEqual(outside_po_luce["oznaczenia"], [])
+
+    def test_otwarta_swieca_odrzucana_wierszem_nie_polem_last(self):
+        zamkniete = [
+            _wiersz(T0, 10, 11, 9, 10.5),
+            _wiersz(T0 + DT, 10.5, 11.5, 10, 11),
+        ]
+        otwarta = _otwarta(T0 + 2 * DT)
+        teraz = T0 + 2 * DT
+        male_last = quant_candle.analizuj_swiece(
+            _payload(*zamkniete, otwarta, last=T0), teraz=teraz
+        )
+        duze_last = quant_candle.analizuj_swiece(
+            _payload(*zamkniete, otwarta, last=T0 + 9 * DT), teraz=teraz
+        )
+        self.assertEqual(male_last["liczba_zamknietych"], 2)
+        self.assertEqual(duze_last["liczba_zamknietych"], 2)
+        self.assertEqual(male_last["ohlcv"]["czas_unix"], T0 + DT)
+        self.assertEqual(duze_last["ohlcv"]["czas_unix"], T0 + DT)
+        kod = (
+            inspect.getsource(quant_candle.przygotuj_zamkniete)
+            + inspect.getsource(quant_candle.usun_otwarta_kraken)
+            + inspect.getsource(quant_candle.analizuj_swiece)
+        )
+        self.assertIn("usun_otwarta_kraken", inspect.getsource(quant_candle.przygotuj_zamkniete))
+        self.assertNotIn("api.last", kod)
+        self.assertNotIn("candle.time", kod)
+        wiersze, last = quant_candle.parsuj_kraken_ohlc(_payload(*zamkniete, otwarta, last=T0))
+        self.assertEqual(last, T0)
+        self.assertEqual(len(wiersze), 3)
+        przygotowane = quant_candle.przygotuj_zamkniete(wiersze, teraz=teraz)
+        self.assertEqual([item["czas"] for item in przygotowane["swiece"]], [T0, T0 + DT])
 
     def test_osobne_statusy_braku_bledu_i_nieaktualnych(self):
         brak = quant_candle.analizuj_swiece(_payload(_otwarta()), teraz=T0)
@@ -401,6 +584,10 @@ class TestQuantCandle(unittest.TestCase):
         self.assertIn('id="scout-karta"', html)
         self.assertIn("function renderScout", html)
         self.assertIn('id="quant-candle-sekcja"', html)
+        self.assertIn("etykietyOznaczen", html)
+        self.assertIn('"star"', html)
+        self.assertIn('"inside"', html)
+        self.assertIn('"outside"', html)
         self.assertIn("To nie są świece puli DEX", html)
         self.assertIn("Formacja nie jest gwarancją ruchu ceny ani zgodą na handel", html)
         self.assertIn("Quant Candle", html)

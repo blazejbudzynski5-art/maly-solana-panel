@@ -18,7 +18,8 @@ idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem
 cen. Analiza nie składa zleceń i nie zmienia strategii.
 
 Strategy Researcher bada historię tych zamkniętych świec (formacje
-doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych
+doji, młot, objęcie oraz oznaczenia star, inside, outside) i osobno
+zgłasza brak historii zsynchronizowanych
 kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza
 pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje
 Sniperem.
@@ -4820,6 +4821,7 @@ def _kontekst_swiec_sniper(widok: dict | None = None) -> dict:
         "czas_zamkniecia_utc": widok.get("czas_zamkniecia_utc"),
         "status": widok.get("status") or "",
         "formacja": widok.get("formacja"),
+        "oznaczenia": list(widok.get("oznaczenia") or []),
         "nie_jest_sygnalem": True,
     }
 

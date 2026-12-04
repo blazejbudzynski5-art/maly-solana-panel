@@ -60,6 +60,22 @@ def _normalna(t, close):
     return _wiersz(t, close - 0.4, close + 0.6, close - 0.5, close)
 
 
+def _star(t, close=100.0):
+    return _wiersz(t, close, close + 0.5, close, close + 0.1)
+
+
+def _inside_po(t):
+    poprzednia = _wiersz(t, 10, 12, 8, 10)
+    biezaca = _wiersz(t + DT, 10, 11, 9, 10.2)
+    return poprzednia, biezaca
+
+
+def _outside_po(t):
+    poprzednia = _wiersz(t, 10, 12, 8, 10)
+    biezaca = _wiersz(t + DT, 10, 13, 7, 10.2)
+    return poprzednia, biezaca
+
+
 def _zamkniete(wiersze, teraz=None):
     teraz = T0 + 40 * DT if teraz is None else teraz
     return quant_candle.przygotuj_zamkniete(wiersze, teraz=teraz, usun_ostatnia=False)["swiece"]
@@ -231,6 +247,108 @@ class TestStrategyResearcher(unittest.TestCase):
         self.assertEqual(baza_h1["obserwacje"], 2)
         self.assertIsNone(widok["formacje"]["doji"]["horyzonty"]["3"]["srednia"])
         self.assertEqual(widok["formacje"]["doji"]["horyzonty"]["3"]["obserwacje"], 0)
+
+    def test_statystyki_star_inside_outside_5_15_30(self):
+        star_t = T0
+        inside_a, inside_b = _inside_po(T0 + 8 * DT)
+        outside_a, outside_b = _outside_po(T0 + 16 * DT)
+        wiersze = (
+            [_star(star_t, 100)]
+            + [_normalna(T0 + i * DT, 100 + i) for i in range(1, 8)]
+            + [inside_a, inside_b]
+            + [_normalna(T0 + (10 + i) * DT, 110 + i) for i in range(6)]
+            + [outside_a, outside_b]
+            + [_normalna(T0 + (18 + i) * DT, 120 + i) for i in range(6)]
+        )
+        swiece = _zamkniete(wiersze)
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece, 0)["oznaczenia"], ["star"])
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece, 0)["formacja"], "brak")
+        self.assertIn("inside", strategy_researcher.rozpoznaj_w_chwili(swiece, 9)["oznaczenia"])
+        self.assertIn("outside", strategy_researcher.rozpoznaj_w_chwili(swiece, 17)["oznaczenia"])
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(swiece, 9),
+            quant_candle.rozpoznaj_formacje(swiece[:10]),
+        )
+        widok = strategy_researcher.zbadaj_formacje(swiece)
+        for nazwa in ("star", "inside", "outside"):
+            self.assertIn(nazwa, widok["formacje"])
+            for horyzont, minuty in (("1", 5), ("3", 15), ("6", 30)):
+                stats = widok["formacje"][nazwa]["horyzonty"][horyzont]
+                self.assertEqual(stats["horyzont_minuty"], minuty)
+                self.assertEqual(stats["obserwacje"], 1)
+                self.assertTrue(stats["mala_proba"])
+                self.assertIsNotNone(stats["srednia"])
+                self.assertIn("porownanie", stats)
+                self.assertEqual(stats["porownanie"]["obserwacje_bazy"], widok["baza"][horyzont]["obserwacje"])
+        start_star = swiece[0]["close"]
+        self.assertAlmostEqual(
+            widok["formacje"]["star"]["horyzonty"]["1"]["srednia"],
+            (swiece[1]["close"] - start_star) / start_star,
+        )
+        self.assertAlmostEqual(
+            widok["formacje"]["star"]["horyzonty"]["6"]["srednia"],
+            (swiece[6]["close"] - start_star) / start_star,
+        )
+
+    def test_nakladanie_liczy_obie_formacje_w_researcherze(self):
+        wiersze = [
+            _wiersz(T0, 10, 11.05, 10.0, 10.05),
+        ] + [_normalna(T0 + i * DT, 10 + i) for i in range(1, 8)]
+        swiece = _zamkniete(wiersze)
+        rozpoznana = strategy_researcher.rozpoznaj_w_chwili(swiece, 0)
+        self.assertEqual(rozpoznana["formacja"], "doji")
+        self.assertEqual(rozpoznana["oznaczenia"], ["star"])
+        self.assertEqual(strategy_researcher.klucze_statystyk(rozpoznana), ["doji", "star"])
+        widok = strategy_researcher.zbadaj_formacje(swiece)
+        self.assertEqual(widok["formacje"]["doji"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertEqual(widok["formacje"]["star"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertAlmostEqual(
+            widok["formacje"]["doji"]["horyzonty"]["1"]["srednia"],
+            widok["formacje"]["star"]["horyzonty"]["1"]["srednia"],
+        )
+
+    def test_luka_czasu_nie_liczy_inside_outside(self):
+        wiersze = [
+            _wiersz(T0, 10, 12, 8, 10),
+            _wiersz(T0 + 2 * DT, 10, 11, 9, 10.2),
+            _normalna(T0 + 3 * DT, 11),
+            _normalna(T0 + 4 * DT, 12),
+            _normalna(T0 + 5 * DT, 13),
+            _normalna(T0 + 6 * DT, 14),
+            _normalna(T0 + 7 * DT, 15),
+            _normalna(T0 + 8 * DT, 16),
+        ]
+        swiece = _zamkniete(wiersze)
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece, 1)["oznaczenia"], [])
+        widok = strategy_researcher.zbadaj_formacje(swiece)
+        self.assertEqual(widok["formacje"]["inside"]["horyzonty"]["1"]["obserwacje"], 0)
+        self.assertIsNone(widok["formacje"]["inside"]["horyzonty"]["1"]["srednia"])
+        self.assertEqual(widok["formacje"]["outside"]["horyzonty"]["1"]["obserwacje"], 0)
+
+        gwiazda_luka = [
+            _wiersz(T0, 10, 12, 8, 10),
+            _star(T0 + 2 * DT, 100),
+        ] + [_normalna(T0 + (3 + i) * DT, 101 + i) for i in range(7)]
+        swiece_g = _zamkniete(gwiazda_luka)
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece_g, 1)["oznaczenia"], ["star"])
+        widok_g = strategy_researcher.zbadaj_formacje(swiece_g)
+        self.assertEqual(widok_g["formacje"]["star"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertTrue(widok_g["formacje"]["star"]["horyzonty"]["1"]["mala_proba"])
+
+    def test_niepelny_horyzont_oznaczen_to_brak_nie_zero(self):
+        poprzednia, biezaca = _inside_po(T0)
+        swiece = _zamkniete([poprzednia, biezaca, _normalna(T0 + 2 * DT, 11)])
+        widok = strategy_researcher.zbadaj_formacje(swiece)
+        h1 = widok["formacje"]["inside"]["horyzonty"]["1"]
+        h6 = widok["formacje"]["inside"]["horyzonty"]["6"]
+        self.assertEqual(h1["obserwacje"], 1)
+        self.assertIsNotNone(h1["srednia"])
+        self.assertEqual(h6["obserwacje"], 0)
+        self.assertIsNone(h6["srednia"])
+        self.assertIsNone(h6["udzial_wzrostow"])
+        self.assertNotEqual(h6["srednia"], 0)
+        self.assertTrue(h1["mala_proba"])
+        self.assertTrue(h6["mala_proba"])
 
     def test_niepelny_horyzont_to_brak_nie_zero(self):
         wiersze = [_doji(T0 + i * DT, 100) for i in range(3)]
@@ -493,6 +611,9 @@ class TestStrategyResearcher(unittest.TestCase):
         self.assertIn('id="strategy-researcher-karta"', html)
         self.assertIn('id="strategy-researcher-sekcja"', html)
         self.assertIn("function renderStrategyResearcher", html)
+        self.assertIn('"star"', html)
+        self.assertIn('"inside"', html)
+        self.assertIn('"outside"', html)
         self.assertIn("To nie jest test strategii luk", html)
         self.assertIn("mała próba", html)
         self.assertNotIn("najlepsza strategia", html.lower())

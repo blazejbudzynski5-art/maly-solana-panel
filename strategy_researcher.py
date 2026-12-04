@@ -9,7 +9,8 @@ zsynchronizowanych kwotowań Jupiter, Binance, OKX i Kraken. Brak tej historii
 jest raportowany wprost, bez uzupełniania.
 
 Pierwsza wersja bada formacje Quant Candle (doji, młot, objęcie wzrostowe
-i spadkowe) na już pobranych zamkniętych świecach, tymi samymi regułami.
+i spadkowe oraz oznaczenia star, inside, outside) na już pobranych
+zamkniętych świecach, tymi samymi regułami.
 Rozpoznawanie używa wyłącznie danych znanych w chwili zamknięcia badanej
 świecy. Późniejsze ceny służą tylko do oceny brutto zmiany ceny po 1, 3
 i 6 świecach (5, 15 i 30 min). Niekompletny horyzont nie jest zerem ani
@@ -34,12 +35,18 @@ FORMACJE = (
     quant_candle.FORMACJA_MLOT,
     quant_candle.FORMACJA_OBJECIE_WZROSTOWE,
     quant_candle.FORMACJA_OBJECIE_SPADKOWE,
+    quant_candle.OZNACZENIE_STAR,
+    quant_candle.OZNACZENIE_INSIDE,
+    quant_candle.OZNACZENIE_OUTSIDE,
 )
 ETYKIETY_FORMACJI = {
     quant_candle.FORMACJA_DOJI: "doji",
     quant_candle.FORMACJA_MLOT: "młot",
     quant_candle.FORMACJA_OBJECIE_WZROSTOWE: "objęcie wzrostowe",
     quant_candle.FORMACJA_OBJECIE_SPADKOWE: "objęcie spadkowe",
+    quant_candle.OZNACZENIE_STAR: "gwiazda",
+    quant_candle.OZNACZENIE_INSIDE: "inside",
+    quant_candle.OZNACZENIE_OUTSIDE: "outside",
 }
 ZRODLA_LUKI = ("Jupiter", "Binance", "OKX", "Kraken")
 OSTRZEZENIE_WYNIKU = (
@@ -78,10 +85,23 @@ def rozpoznaj_w_chwili(swiece: list[dict], indeks: int, interwal_s: int = quant_
     if indeks < 0 or indeks >= len(swiece):
         return {
             "formacja": None,
+            "oznaczenia": [],
             "uzasadnienie": "Brak świecy w tej chwili. " + quant_candle.OSTRZEZENIE_FORMACJI,
             "ciagle": False,
         }
     return quant_candle.rozpoznaj_formacje(swiece[: indeks + 1], interwal_s)
+
+
+def klucze_statystyk(rozpoznana: dict) -> list[str]:
+    """Główna formacja i dodatkowe oznaczenia, bez podwójnego wpisu tego samego klucza."""
+    klucze = []
+    formacja = rozpoznana.get("formacja")
+    if formacja in FORMACJE:
+        klucze.append(formacja)
+    for tag in rozpoznana.get("oznaczenia") or []:
+        if tag in FORMACJE and tag not in klucze:
+            klucze.append(tag)
+    return klucze
 
 
 def horyzont_kompletny(
@@ -347,7 +367,7 @@ def zbadaj_formacje(
 
     for indeks in range(len(zamkniete)):
         rozpoznana = rozpoznaj_w_chwili(zamkniete, indeks, interwal_s)
-        formacja = rozpoznana.get("formacja")
+        klucze = klucze_statystyk(rozpoznana)
         for horyzont in HORYZONTY_SWIEC:
             if not horyzont_kompletny(zamkniete, indeks, horyzont, interwal_s):
                 continue
@@ -355,8 +375,8 @@ def zbadaj_formacje(
             if zmiana is None:
                 continue
             zmiany_bazy[horyzont].append(zmiana)
-            if formacja in zmiany_formacji:
-                zmiany_formacji[formacja][horyzont].append(zmiana)
+            for klucz in klucze:
+                zmiany_formacji[klucz][horyzont].append(zmiana)
 
     baza = {}
     formacje_widok = {}
@@ -423,7 +443,8 @@ def stan_agenta(widok: dict) -> tuple[str, str]:
         "AKTYWNY",
         "Kraken public OHLC SOL/USD 5 min. "
         + str(widok.get("liczba_swiec") or 0)
-        + " zamkniętych świec. Formacje doji, młot, objęcie. To nie jest test strategii luk."
+        + " zamkniętych świec. Formacje doji, młot, objęcie, gwiazda, inside, outside. "
+        + "To nie jest test strategii luk."
         + dopisek_luki
         + " "
         + OSTRZEZENIE_WYNIKU,
