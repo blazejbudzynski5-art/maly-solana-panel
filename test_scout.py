@@ -371,6 +371,76 @@ class TestScoutRanking(unittest.TestCase):
         self.assertEqual(wiele_ab[0]["shield"], "BLOKADA")
         self.assertFalse(wiele_ab[0]["dopuszczony"])
 
+    def test_duplikat_czysto_nieznany_i_blokady_niezalezne_od_kolejnosci(self):
+        pola = dict(
+            plynnosc=90,
+            dynamika=80,
+            przeplywy=80,
+            hype=70,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            buys=80,
+            sells=20,
+            volume_h1=200_000,
+            luka=0.02,
+            dex="raydium",
+            czas_utc="2026-12-04T00:00:00",
+        )
+        czysto = _kandydat("BONK", MINT_BONK, shield=_shield_czysty(), **pola)
+        nieznany = _kandydat(
+            "BONK",
+            MINT_BONK,
+            shield=ocen_shield({"bazowy": False, "sprawdzono_emisje": False}),
+            **pola,
+        )
+        po_czysto = scout_ranking([czysto, nieznany])
+        po_nieznanym = scout_ranking([nieznany, czysto])
+        self.assertEqual(po_czysto, po_nieznanym)
+        self.assertEqual(len(po_czysto), 1)
+        wiersz = po_czysto[0]
+        self.assertEqual(wiersz["shield"], "NIEZNANY")
+        self.assertNotEqual(wiersz["shield"], "CZYSTO")
+        self.assertFalse(wiersz["dopuszczony"])
+        self.assertIn("Nie dopuszczony do handlu", wiersz["uzasadnienie"])
+        self.assertNotIn("Dopuszczony do handlu", wiersz["uzasadnienie"])
+        self.assertNotIn("NIEZNANY", WERDYKTY_DO_HANDLU)
+
+        oceny = dict(
+            plynnosc=10,
+            dynamika=10,
+            przeplywy=10,
+            hype=10,
+            plynnosc_usd=500_000,
+            luka=0.02,
+            shield=_shield_blokada(),
+        )
+        raydium = _kandydat(
+            "BLOK",
+            MINT_WIF,
+            dex="raydium",
+            czas_utc="2026-12-04T00:00:00",
+            **oceny,
+        )
+        orca = _kandydat(
+            "BLOK",
+            MINT_WIF,
+            dex="orca",
+            czas_utc="2026-12-04T01:00:00",
+            **oceny,
+        )
+        po_raydium = scout_ranking([raydium, orca])
+        po_orca = scout_ranking([orca, raydium])
+        self.assertEqual(po_raydium, po_orca)
+        self.assertEqual(len(po_raydium), 1)
+        blok = po_raydium[0]
+        self.assertEqual(blok["shield"], "BLOKADA")
+        self.assertEqual(blok["nazwa"], "BLOK")
+        self.assertAlmostEqual(blok["wynik"], 10.0)
+        self.assertEqual(blok["zrodlo"], "orca")
+        self.assertEqual(blok["czas_utc"], "2026-12-04T01:00:00")
+        self.assertFalse(blok["dopuszczony"])
+        self.assertFalse(blok["kandydat"])
+
     def test_ujemne_i_poza_skala_to_blad(self):
         ujemne_kupna = _kandydat(
             "UJEMNE",

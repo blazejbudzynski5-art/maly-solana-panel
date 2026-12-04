@@ -4837,18 +4837,38 @@ def _werdykt_shield(moneta: dict) -> str:
     return str(_mapa(moneta.get("shield")).get("werdykt") or "")
 
 
+def _priorytet_werdyktu_scout(werdykt: str) -> int:
+    """BLOKADA pierwsza, potem werdykty bez dopuszczenia, na końcu handlowe."""
+    if werdykt == "BLOKADA":
+        return 0
+    if werdykt not in WERDYKTY_DO_HANDLU:
+        return 1
+    return 2
+
+
 def _pole_porownania(mapa: dict, klucz: str) -> tuple:
     wartosc = _liczba(mapa.get(klucz))
     return (wartosc is None, wartosc if wartosc is not None else 0.0)
 
 
+def _tekst_porownania(value) -> tuple:
+    tekst = value.strip() if isinstance(value, str) and value.strip() else ""
+    return (tekst == "", tekst)
+
+
 def _klucz_rekordu_scout(item: tuple[int, dict]) -> tuple:
-    """Stabilny wybór rekordu: nazwa, pola rynku i ocen, na końcu kolejność wejścia."""
-    indeks, moneta = item
+    """Wybór rekordu z zawartości. Indeks wejścia nie rozstrzyga remisu."""
+    _indeks, moneta = item
     rynek = _mapa(moneta.get("rynek"))
     wymiary = _mapa(moneta.get("wymiary"))
+    shield = _mapa(moneta.get("shield"))
+    werdykt = _werdykt_shield(moneta)
+    powody = shield.get("powody") if isinstance(shield.get("powody"), list) else []
     return (
+        _priorytet_werdyktu_scout(werdykt),
+        werdykt,
         str(moneta.get("nazwa") or ""),
+        str(moneta.get("mint") or ""),
         _pole_porownania(wymiary, "plynnosc"),
         _pole_porownania(wymiary, "dynamika"),
         _pole_porownania(wymiary, "przeplywy"),
@@ -4859,16 +4879,18 @@ def _klucz_rekordu_scout(item: tuple[int, dict]) -> tuple:
         _pole_porownania(rynek, "sells"),
         _pole_porownania(rynek, "volume_h1"),
         _pole_porownania(rynek, "txns_h1"),
-        indeks,
+        _pole_porownania(moneta, "luka"),
+        bool(moneta.get("bazowy")),
+        _tekst_porownania(rynek.get("dex")),
+        _tekst_porownania(moneta.get("czas_utc")),
+        tuple(str(powod) for powod in powody),
     )
 
 
 def _scal_duplikat_mintu(kopie: list[tuple[int, dict]]) -> dict:
-    """Jedna pozycja na mint. Przy BLOKADA bierz cały rekord blokujący."""
-    blokady = [item for item in kopie if _werdykt_shield(item[1]) == "BLOKADA"]
-    pula = blokady if blokady else kopie
-    indeks, wybrana = min(pula, key=_klucz_rekordu_scout)
-    return _wiersz_scout(wybrana, indeks)
+    """Jedna pozycja na mint. BLOKADA pierwsza, potem werdykt i pola rankingu."""
+    _indeks, wybrana = min(kopie, key=_klucz_rekordu_scout)
+    return _wiersz_scout(wybrana, 0)
 
 
 def scout_ranking(monety) -> list[dict]:
