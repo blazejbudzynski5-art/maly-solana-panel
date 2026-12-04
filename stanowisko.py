@@ -17,6 +17,12 @@ OHLC Krakena (interwał 5 min). To nie są świece puli DEX. Pobranie
 idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem
 cen. Analiza nie składa zleceń i nie zmienia strategii.
 
+Strategy Researcher bada historię tych zamkniętych świec (formacje
+doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych
+kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza
+pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje
+Sniperem.
+
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
 Panel nie podpisuje i nie wysyła transakcji on-chain.
@@ -63,7 +69,9 @@ from quant_candle import (
     pusty_widok,
     stan_agenta,
     widok_bledu_pobrania,
+    zamkniete_z_payload,
 )
+import strategy_researcher
 
 
 INTERWAL_S = 0.4
@@ -208,6 +216,7 @@ AGENCI = (
     "Pulse",
     "Scout",
     "Quant Candle",
+    "Strategy Researcher",
     "Conductor",
 )
 # Cztery ceny decyzji SOL. CoinGecko jest obok nich i, gdy jest referencyjne,
@@ -248,6 +257,8 @@ _udane_url: dict[str, str] = {}
 _serie_429: dict[str, int] = {}
 _cache: dict[str, dict] = {}
 _cache_swiec: dict = {}
+_historia_swiec: list[dict] = []
+_cache_badacza: dict = {}
 _ostatnie_pobranie_swiec: float | None = None
 _liczniki = {
     "porownania": 0,
@@ -2269,6 +2280,15 @@ def reset_quant_candle() -> None:
     with _lock:
         _cache_swiec = {}
         _ostatnie_pobranie_swiec = None
+    reset_strategy_researcher()
+
+
+def reset_strategy_researcher() -> None:
+    """Czyści wewnętrzną historię świec i gotowy wynik badania. Testy."""
+    global _historia_swiec, _cache_badacza
+    with _lock:
+        _historia_swiec = []
+        _cache_badacza = {}
 
 
 def widok_quant_candle() -> dict:
@@ -2277,6 +2297,24 @@ def widok_quant_candle() -> dict:
         if not _cache_swiec:
             return pusty_widok()
         return dict(_cache_swiec)
+
+
+def widok_strategy_researcher() -> dict:
+    """Gotowy wynik badania. Odświeżenie strony nie woła HTTP i nie liczy od nowa."""
+    with _lock:
+        if not _cache_badacza:
+            return strategy_researcher.pusty_widok()
+        widok = dict(_cache_badacza)
+    widok.pop("swiece", None)
+    widok.pop("_historia", None)
+    return widok
+
+
+def _kontekst_luk_badacza() -> tuple[dict, list]:
+    """Ostatnie tickery i diagnostyka HTTP. Bez szeregu zsynchronizowanych kwotowań."""
+    ticker = {nazwa: dict(_cache[nazwa]) for nazwa in ZRODLA_DECYZJI if nazwa in _cache}
+    diagnostyka = list(_diagnostyka)
+    return ticker, diagnostyka
 
 
 def _otwieracz_swiec(otwieracz):
@@ -2308,7 +2346,7 @@ def _wywolaj_klienta_ohlc(klient, url: str, timeout: float):
 
 def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None, wymus: bool = False) -> dict:
     """Jedno pobranie OHLC. Poza porównaniem cen i poza gniazdem tickera Krakena."""
-    global _cache_swiec, _ostatnie_pobranie_swiec
+    global _cache_swiec, _ostatnie_pobranie_swiec, _historia_swiec, _cache_badacza
     klient = otwieracz or _pobierz_kraken_ohlc
     budzet = TIMEOUT_OHLC_S if timeout is None else float(timeout)
     with _lock:
@@ -2321,6 +2359,7 @@ def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None,
             return dict(_cache_swiec)
         _ostatnie_pobranie_swiec = time.monotonic()
     czas_pobrania = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    historia: list[dict] = []
     try:
         surowe = _wywolaj_klienta_ohlc(klient, _KRAKEN_OHLC, budzet)
         if isinstance(surowe, OdpowiedzHTTP):
@@ -2330,12 +2369,28 @@ def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None,
     else:
         try:
             widok = analizuj_swiece(surowe, teraz=teraz, czas_pobrania_utc=czas_pobrania)
+            historia = list(zamkniete_z_payload(surowe, teraz=teraz).get("swiece") or [])
         except Exception as error:
             widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
-    stan, tekst = stan_agenta(widok)
+            historia = []
     with _lock:
+        ticker, diagnostyka = _kontekst_luk_badacza()
+    badanie = strategy_researcher.zbadaj_formacje(
+        historia,
+        widok_swiec=widok,
+        kwotowania_zsynchronizowane=None,
+        ticker_ostatnie=ticker,
+        diagnostyka_prob=diagnostyka,
+        czas_analizy_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    stan, tekst = stan_agenta(widok)
+    stan_b, tekst_b = strategy_researcher.stan_agenta(badanie)
+    with _lock:
+        _historia_swiec = historia
         _cache_swiec = dict(widok)
+        _cache_badacza = dict(badanie)
         _ustaw_agenta("Quant Candle", stan, tekst)
+        _ustaw_agenta("Strategy Researcher", stan_b, tekst_b)
         return dict(_cache_swiec)
 
 
@@ -6163,11 +6218,14 @@ def snapshot() -> dict:
     portfel = widok_portfela(radar_portfela)
     quant = widok_quant_candle()
     stan_q, tekst_q = stan_agenta(quant)
+    badacz = widok_strategy_researcher()
+    stan_b, tekst_b = strategy_researcher.stan_agenta(badacz)
     ranking_scout = scout_ranking(monety)
     with _lock:
         _ustaw_portfel_agenta(portfel)
         _ustaw_scout(ranking_scout)
         _ustaw_agenta("Quant Candle", stan_q, tekst_q)
+        _ustaw_agenta("Strategy Researcher", stan_b, tekst_b)
         if not _state.get("sniper"):
             _ustaw_sniper(
                 "CZEKA",
@@ -6220,6 +6278,7 @@ def snapshot() -> dict:
         "portfel": portfel,
         "scout": ranking_scout,
         "quant_candle": quant,
+        "strategy_researcher": badacz,
         "sniper": sniper,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }

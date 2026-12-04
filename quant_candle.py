@@ -585,3 +585,18 @@ def stan_agenta(widok: dict) -> tuple[str, str]:
 
 def pusty_widok() -> dict:
     return widok_braku("jeszcze nie pobrano świec Krakena")
+
+
+def zamkniete_z_payload(payload, teraz=None) -> dict:
+    """Zamknięte świece z już pobranej odpowiedzi OHLC. Bez sieci i bez widoku panelu."""
+    try:
+        wiersze, _last = parsuj_kraken_ohlc(payload)
+    except ValueError as error:
+        return {
+            "swiece": [],
+            "odrzucone": [str(error)],
+            "sprzeczne": 0,
+            "luki": 0,
+            "powod": str(error),
+        }
+    return przygotuj_zamkniete(wiersze, teraz=teraz)
