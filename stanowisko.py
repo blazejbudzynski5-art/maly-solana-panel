@@ -4564,27 +4564,44 @@ def _stan_wartosci(value) -> tuple[str, float | None]:
     return "liczba", liczba
 
 
+def _stan_nieujemny(value) -> tuple[str, float | None]:
+    """Jak _stan_wartosci, ale ujemna wartość to błąd danych."""
+    stan, liczba = _stan_wartosci(value)
+    if stan in ("brak", "blad"):
+        return stan, None
+    if liczba is None or liczba < 0:
+        return "blad", None
+    return stan, liczba
+
+
 def _mapa(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _ocena_w_skali(ocena: float) -> tuple[str, float | None]:
+    """Oceny Scouta są w 0–100. Poza skalą to błąd, bez obcinania."""
+    if not math.isfinite(ocena) or ocena < 0 or ocena > 100:
+        return "blad", None
+    ocena = round(ocena, 1)
+    if ocena == 0:
+        return "zero", 0.0
+    return "liczba", ocena
 
 
 def _ocena_z_zrodla(stan: str, wymiary_ocena, wyliczona: float) -> tuple[str, float | None]:
     """Zero ze źródła zostaje zerem. Stara ocena nie nadpisuje zera ani braku."""
     if stan in ("brak", "blad"):
         return stan, None
-    wyliczona = round(wyliczona, 1)
     if stan == "zero":
-        return ("zero" if wyliczona == 0 else "liczba"), wyliczona
+        return _ocena_w_skali(wyliczona)
     ocena = _liczba(wymiary_ocena)
     if ocena is None:
         ocena = wyliczona
-    if ocena == 0:
-        return "zero", 0.0
-    return "liczba", ocena
+    return _ocena_w_skali(ocena)
 
 
 def _wymiar_plynnosc(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
-    stan, usd = _stan_wartosci(rynek.get("plynnosc_usd"))
+    stan, usd = _stan_nieujemny(rynek.get("plynnosc_usd"))
     if stan in ("brak", "blad"):
         return stan, None
     return _ocena_z_zrodla(stan, wymiary.get("plynnosc"), wynik_plynnosci(usd))
@@ -4598,8 +4615,8 @@ def _wymiar_dynamika(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
 
 
 def _wymiar_przeplywy(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
-    stan_kupna, kupna = _stan_wartosci(rynek.get("buys"))
-    stan_sprzedazy, sprzedaz = _stan_wartosci(rynek.get("sells"))
+    stan_kupna, kupna = _stan_nieujemny(rynek.get("buys"))
+    stan_sprzedazy, sprzedaz = _stan_nieujemny(rynek.get("sells"))
     if stan_kupna == "blad" or stan_sprzedazy == "blad":
         return "blad", None
     if stan_kupna == "brak" or stan_sprzedazy == "brak":
@@ -4609,8 +4626,8 @@ def _wymiar_przeplywy(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
 
 
 def _wymiar_hype(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
-    stan_wolumenu, wolumen = _stan_wartosci(rynek.get("volume_h1"))
-    stan_tx, txns = _stan_wartosci(rynek.get("txns_h1"))
+    stan_wolumenu, wolumen = _stan_nieujemny(rynek.get("volume_h1"))
+    stan_tx, txns = _stan_nieujemny(rynek.get("txns_h1"))
     if stan_wolumenu == "blad" or stan_tx == "blad":
         return "blad", None
     if stan_wolumenu == "brak" and stan_tx == "brak":
@@ -4653,8 +4670,10 @@ def _filtry_kandydata(moneta: dict) -> tuple[bool, str]:
         return False, "aktywo bazowe SOL zostaje przy ExecutionTrader"
     rynek = _mapa(moneta.get("rynek"))
     wymiary = _mapa(moneta.get("wymiary"))
-    stan_plynnosci, plynnosc = _stan_wartosci(rynek.get("plynnosc_usd"))
-    if stan_plynnosci in ("brak", "blad") or plynnosc is None or plynnosc < 25000:
+    stan_plynnosci, plynnosc = _stan_nieujemny(rynek.get("plynnosc_usd"))
+    if stan_plynnosci == "blad":
+        return False, "błąd danych"
+    if stan_plynnosci == "brak" or plynnosc is None or plynnosc < 25000:
         return False, "brak filtra płynności 25 000 USD"
     luka = _liczba(moneta.get("luka"))
     if luka is not None and abs(luka) >= 0.01:
@@ -4662,7 +4681,9 @@ def _filtry_kandydata(moneta: dict) -> tuple[bool, str]:
     dynamika = _liczba(rynek.get("zmiana_h1_pct"))
     przeplyw_stan, przeplyw = _wymiar_przeplywy(rynek, wymiary)
     hype_stan, hype = _wymiar_hype(rynek, wymiary)
-    if dynamika is None or przeplyw_stan in ("brak", "blad") or przeplyw is None:
+    if przeplyw_stan == "blad" or hype_stan == "blad":
+        return False, "błąd danych"
+    if dynamika is None or przeplyw_stan == "brak" or przeplyw is None:
         return False, "nie spełnia filtrów dynamiki, przepływów i hype"
     hype_ok = (hype is not None and hype_stan not in ("brak", "blad") and hype >= 60) or abs(dynamika) >= 3
     if not hype_ok:
@@ -4748,7 +4769,15 @@ def _wiersz_scout(moneta: dict, kolejnosc: int) -> dict:
     wynik_stan, wynik = _wynik_scout(plynnosc, dynamika, przeplywy, hype)
     werdykt = str(shield.get("werdykt") or "")
     kandydat, filtr = _filtry_kandydata(moneta)
-    if werdykt == "BLOKADA":
+    blad_danych = (
+        wynik_stan == "blad"
+        or any(stan == "blad" for stan, _wartosc in (plynnosc, dynamika, przeplywy, hype))
+    )
+    if blad_danych:
+        dopuszczony = False
+        kandydat = False
+        filtr = "błąd danych"
+    elif werdykt == "BLOKADA":
         dopuszczony = False
         kandydat = False
         filtr = "blokada Shield"
@@ -4808,14 +4837,37 @@ def _werdykt_shield(moneta: dict) -> str:
     return str(_mapa(moneta.get("shield")).get("werdykt") or "")
 
 
+def _pole_porownania(mapa: dict, klucz: str) -> tuple:
+    wartosc = _liczba(mapa.get(klucz))
+    return (wartosc is None, wartosc if wartosc is not None else 0.0)
+
+
+def _klucz_rekordu_scout(item: tuple[int, dict]) -> tuple:
+    """Stabilny wybór rekordu: nazwa, pola rynku i ocen, na końcu kolejność wejścia."""
+    indeks, moneta = item
+    rynek = _mapa(moneta.get("rynek"))
+    wymiary = _mapa(moneta.get("wymiary"))
+    return (
+        str(moneta.get("nazwa") or ""),
+        _pole_porownania(wymiary, "plynnosc"),
+        _pole_porownania(wymiary, "dynamika"),
+        _pole_porownania(wymiary, "przeplywy"),
+        _pole_porownania(wymiary, "hype"),
+        _pole_porownania(rynek, "plynnosc_usd"),
+        _pole_porownania(rynek, "zmiana_h1_pct"),
+        _pole_porownania(rynek, "buys"),
+        _pole_porownania(rynek, "sells"),
+        _pole_porownania(rynek, "volume_h1"),
+        _pole_porownania(rynek, "txns_h1"),
+        indeks,
+    )
+
+
 def _scal_duplikat_mintu(kopie: list[tuple[int, dict]]) -> dict:
-    """Jedna pozycja na mint. BLOKADA Shield nie ginie przy deduplikacji."""
-    kopie = sorted(kopie, key=lambda item: item[0])
-    indeks, wybrana = kopie[0]
-    blokada = next((item for item in kopie if _werdykt_shield(item[1]) == "BLOKADA"), None)
-    if blokada is not None:
-        wybrana = dict(wybrana)
-        wybrana["shield"] = dict(_mapa(blokada[1].get("shield")))
+    """Jedna pozycja na mint. Przy BLOKADA bierz cały rekord blokujący."""
+    blokady = [item for item in kopie if _werdykt_shield(item[1]) == "BLOKADA"]
+    pula = blokady if blokady else kopie
+    indeks, wybrana = min(pula, key=_klucz_rekordu_scout)
     return _wiersz_scout(wybrana, indeks)
 
 

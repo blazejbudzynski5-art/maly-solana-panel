@@ -294,11 +294,14 @@ class TestScoutRanking(unittest.TestCase):
         bez_mintu_a = _kandydat("A", "", plynnosc=30, dynamika=30, przeplywy=30, hype=30)
         bez_mintu_b = _kandydat("B", "", plynnosc=15, dynamika=15, przeplywy=15, hype=15)
         ranking = scout_ranking([pierwszy, drugi, inny, bez_mintu_a, bez_mintu_b])
+        odwrotnie = scout_ranking([drugi, pierwszy, inny, bez_mintu_b, bez_mintu_a])
         mints = [wiersz["mint"] for wiersz in ranking]
         self.assertEqual(mints.count(MINT_BONK), 1)
         bonk = next(wiersz for wiersz in ranking if wiersz["mint"] == MINT_BONK)
-        self.assertEqual(bonk["nazwa"], "PIERWSZY")
-        self.assertAlmostEqual(bonk["wynik"], 10.0)
+        bonk_odwrotnie = next(wiersz for wiersz in odwrotnie if wiersz["mint"] == MINT_BONK)
+        self.assertEqual(bonk, bonk_odwrotnie)
+        self.assertEqual(bonk["nazwa"], "DRUGI")
+        self.assertAlmostEqual(bonk["wynik"], 99.0)
         self.assertEqual(len(ranking), 4)
         nazwy_bez_mintu = [wiersz["nazwa"] for wiersz in ranking if not wiersz["mint"]]
         self.assertEqual(sorted(nazwy_bez_mintu), ["A", "B"])
@@ -326,15 +329,141 @@ class TestScoutRanking(unittest.TestCase):
             luka=0.02,
             shield=_shield_blokada(),
         )
-        po_blokadzie = scout_ranking([czysty, blokada])
-        self.assertEqual(len([w for w in po_blokadzie if w["mint"] == MINT_POPCAT]), 1)
-        scalony = next(w for w in po_blokadzie if w["mint"] == MINT_POPCAT)
-        self.assertEqual(scalony["nazwa"], "CZYSTY")
+        po_czystym = scout_ranking([czysty, blokada])
+        po_blokadzie = scout_ranking([blokada, czysty])
+        self.assertEqual(po_czystym, po_blokadzie)
+        self.assertEqual(len([w for w in po_czystym if w["mint"] == MINT_POPCAT]), 1)
+        scalony = next(w for w in po_czystym if w["mint"] == MINT_POPCAT)
+        self.assertEqual(scalony["nazwa"], "BLOK")
+        self.assertAlmostEqual(scalony["wynik"], 10.0)
         self.assertEqual(scalony["shield"], "BLOKADA")
         self.assertFalse(scalony["dopuszczony"])
         self.assertFalse(scalony["kandydat"])
         self.assertIn("Nie dopuszczony do handlu", scalony["uzasadnienie"])
         self.assertNotIn("Dopuszczony do handlu", scalony["uzasadnienie"])
+
+        blok_a = _kandydat(
+            "AAA",
+            MINT_WIF,
+            plynnosc=80,
+            dynamika=80,
+            przeplywy=80,
+            hype=80,
+            plynnosc_usd=500_000,
+            luka=0.02,
+            shield=_shield_blokada(),
+        )
+        blok_b = _kandydat(
+            "BBB",
+            MINT_WIF,
+            plynnosc=10,
+            dynamika=10,
+            przeplywy=10,
+            hype=10,
+            plynnosc_usd=500_000,
+            luka=0.02,
+            shield=_shield_blokada(),
+        )
+        wiele_ab = scout_ranking([blok_a, blok_b])
+        wiele_ba = scout_ranking([blok_b, blok_a])
+        self.assertEqual(wiele_ab, wiele_ba)
+        self.assertEqual(wiele_ab[0]["nazwa"], "AAA")
+        self.assertEqual(wiele_ab[0]["shield"], "BLOKADA")
+        self.assertFalse(wiele_ab[0]["dopuszczony"])
+
+    def test_ujemne_i_poza_skala_to_blad(self):
+        ujemne_kupna = _kandydat(
+            "UJEMNE",
+            MINT_BONK,
+            plynnosc=80,
+            dynamika=4,
+            przeplywy=70,
+            hype=40,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            buys=-1,
+            sells=10,
+            luka=0.02,
+        )
+        wiersz_kupna = scout_ranking([ujemne_kupna])[0]
+        self.assertEqual(wiersz_kupna["przeplywy_stan"], "blad")
+        self.assertIsNone(wiersz_kupna["przeplywy"])
+        self.assertEqual(wiersz_kupna["wynik_stan"], "blad")
+        self.assertIsNone(wiersz_kupna["wynik"])
+        self.assertFalse(wiersz_kupna["dopuszczony"])
+        self.assertFalse(wiersz_kupna["kandydat"])
+        self.assertIn("przepływy błąd danych", wiersz_kupna["uzasadnienie"])
+        self.assertIn("Nie dopuszczony do handlu", wiersz_kupna["uzasadnienie"])
+        self.assertNotIn("Dopuszczony do handlu", wiersz_kupna["uzasadnienie"])
+
+        poza_skala = _kandydat(
+            "SKALA",
+            MINT_WIF,
+            plynnosc=1000,
+            dynamika=1000,
+            przeplywy=1000,
+            hype=1000,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            buys=80,
+            sells=20,
+            luka=0.02,
+        )
+        wiersz_skali = scout_ranking([poza_skala])[0]
+        self.assertEqual(wiersz_skali["plynnosc_stan"], "blad")
+        self.assertEqual(wiersz_skali["dynamika_stan"], "blad")
+        self.assertEqual(wiersz_skali["przeplywy_stan"], "blad")
+        self.assertEqual(wiersz_skali["hype_stan"], "blad")
+        self.assertEqual(wiersz_skali["wynik_stan"], "blad")
+        self.assertIsNone(wiersz_skali["wynik"])
+        self.assertNotEqual(wiersz_skali["wynik"], 1000)
+        self.assertFalse(wiersz_skali["dopuszczony"])
+        self.assertFalse(wiersz_skali["kandydat"])
+        self.assertIn("błąd danych", wiersz_skali["uzasadnienie"])
+        self.assertNotIn("Dopuszczony do handlu", wiersz_skali["uzasadnienie"])
+
+        ujemna_plynnosc = _kandydat(
+            "PLYN",
+            MINT_POPCAT,
+            plynnosc_usd=-100,
+            zmiana_h1_pct=4,
+            luka=0.02,
+        )
+        wiersz_plyn = scout_ranking([ujemna_plynnosc])[0]
+        self.assertEqual(wiersz_plyn["plynnosc_stan"], "blad")
+        self.assertFalse(wiersz_plyn["dopuszczony"])
+
+        ujemny_wolumen = _kandydat(
+            "WOL",
+            MINT_BONK,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            volume_h1=-1,
+            luka=0.02,
+        )
+        wiersz_wol = scout_ranking([ujemny_wolumen])[0]
+        self.assertEqual(wiersz_wol["hype_stan"], "blad")
+        self.assertEqual(wiersz_wol["wynik_stan"], "blad")
+        self.assertFalse(wiersz_wol["dopuszczony"])
+
+        ujemna_zmiana = _kandydat(
+            "SPADEK",
+            MINT_WIF,
+            plynnosc=80,
+            dynamika=80,
+            przeplywy=30,
+            hype=40,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=-4,
+            buys=20,
+            sells=80,
+            luka=0.02,
+        )
+        wiersz_spadek = scout_ranking([ujemna_zmiana])[0]
+        self.assertEqual(wiersz_spadek["dynamika_stan"], "liczba")
+        self.assertEqual(wiersz_spadek["dynamika"], 80.0)
+        self.assertNotEqual(wiersz_spadek["dynamika_stan"], "blad")
+        self.assertTrue(wiersz_spadek["dopuszczony"])
 
     def test_zero_zrodla_nie_bierze_starej_oceny(self):
         moneta = _kandydat(
