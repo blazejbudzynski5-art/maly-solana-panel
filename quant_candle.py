@@ -213,6 +213,8 @@ def parsuj_kraken_ohlc(payload) -> tuple[list, int | None]:
     bledy = payload.get("error") or []
     if isinstance(bledy, str):
         bledy = [bledy]
+    elif not isinstance(bledy, (list, tuple)):
+        bledy = [bledy]
     if bledy:
         raise ValueError("Kraken OHLC: " + "; ".join(str(item) for item in bledy))
     wynik = payload.get("result")
@@ -405,18 +407,6 @@ def rozpoznaj_formacje(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) 
                     ),
                     "ciagle": True,
                 }
-        elif jest_objeciem_wzrostowym(poprzednia, biezaca) or jest_objeciem_spadkowym(
-            poprzednia, biezaca
-        ):
-            return {
-                "formacja": FORMACJA_BRAK,
-                "uzasadnienie": (
-                    "Geometria objęcia jest, ale między świecami jest luka czasu — "
-                    "formacji dwuświecowej nie oceniam bez ciągłych danych. "
-                    + OSTRZEZENIE_FORMACJI
-                ),
-                "ciagle": False,
-            }
     if jest_mlotem(biezaca):
         return {
             "formacja": FORMACJA_MLOT,
@@ -436,6 +426,16 @@ def rozpoznaj_formacje(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) 
                 + OSTRZEZENIE_FORMACJI
             ),
             "ciagle": ciagle,
+        }
+    if len(swiece) >= 2 and not ciagle:
+        return {
+            "formacja": FORMACJA_BRAK,
+            "uzasadnienie": (
+                "Między świecami jest luka czasu — formacji dwuświecowej nie oceniam. "
+                "Ostatnia świeca nie spełnia reguł młota ani doji. "
+                + OSTRZEZENIE_FORMACJI
+            ),
+            "ciagle": False,
         }
     return {
         "formacja": FORMACJA_BRAK,

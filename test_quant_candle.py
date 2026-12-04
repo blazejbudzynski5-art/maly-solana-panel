@@ -184,6 +184,28 @@ class TestQuantCandle(unittest.TestCase):
         self.assertIn("luka", formacja["uzasadnienie"])
         self.assertIn("gwarancją", formacja["uzasadnienie"])
 
+    def test_luka_czasu_nie_blokuje_mlota(self):
+        poprzednia = _wiersz(T0, 10, 10.2, 8.9, 9)
+        biezaca = _wiersz(T0 + 2 * DT, 8.9, 10.1, 6, 10.1)
+        przygotowane = quant_candle.przygotuj_zamkniete(
+            [poprzednia, biezaca], teraz=T0 + 3 * DT, usun_ostatnia=False
+        )
+        self.assertEqual(przygotowane["luki"], 1)
+        swiece = przygotowane["swiece"]
+        self.assertTrue(quant_candle.jest_objeciem_wzrostowym(swiece[0], swiece[1]))
+        self.assertTrue(quant_candle.jest_mlotem(swiece[1]))
+        formacja = quant_candle.rozpoznaj_formacje(swiece)
+        self.assertEqual(formacja["formacja"], "mlot")
+        self.assertFalse(formacja["ciagle"])
+        self.assertIn("Młot", formacja["uzasadnienie"])
+        self.assertIn("gwarancją", formacja["uzasadnienie"])
+        widok = quant_candle.analizuj_swiece(
+            _payload(poprzednia, biezaca, _otwarta(T0 + 3 * DT)),
+            teraz=T0 + 3 * DT,
+        )
+        self.assertEqual(widok["formacja"], "mlot")
+        self.assertEqual(widok["status"], "ok")
+
     def test_wykrywa_doji_mlot_i_objecia(self):
         teraz = T0 + 4 * DT
         doji = quant_candle.analizuj_swiece(
@@ -248,6 +270,34 @@ class TestQuantCandle(unittest.TestCase):
         self.assertNotEqual(brak["status"], blad["status"])
         self.assertNotEqual(blad["status"], stara["status"])
         self.assertNotEqual(brak["status"], stara["status"])
+
+    def test_odpowiedz_error_1_nie_ponawia_http(self):
+        wywolania = []
+
+        def klient(url, timeout=1):
+            wywolania.append((url, timeout))
+            return {"error": 1, "result": {}}
+
+        wynik = stanowisko.pobierz_swiece_raz(
+            otwieracz=klient, wymus=True, timeout=1.7
+        )
+        self.assertEqual(len(wywolania), 1)
+        self.assertIn("OHLC", wywolania[0][0])
+        self.assertAlmostEqual(wywolania[0][1], 1.7)
+        self.assertEqual(wynik["status"], "blad_pobrania")
+
+        wywolania.clear()
+
+        def klient_bez_timeout(url):
+            wywolania.append(url)
+            return {"error": 1, "result": {}}
+
+        drugi = stanowisko.pobierz_swiece_raz(
+            otwieracz=klient_bez_timeout, wymus=True, timeout=1.7
+        )
+        self.assertEqual(len(wywolania), 1)
+        self.assertIn("OHLC", wywolania[0])
+        self.assertEqual(drugi["status"], "blad_pobrania")
 
     def test_awaria_zrodla_nie_blokuje_porownania_cen(self):
         bramka = threading.Event()
@@ -332,10 +382,13 @@ class TestQuantCandle(unittest.TestCase):
         self.assertEqual(widok["swiece_co_ms"], 60_000)
         nazwy = [agent["nazwa"] for agent in widok["agenci"]]
         self.assertIn("Quant Candle", nazwy)
+        self.assertIn("Scout", nazwy)
+        self.assertEqual(nazwy.count("Scout"), 1)
         self.assertIn("Validator", nazwy)
         self.assertIn("Risk Engine", nazwy)
         self.assertIn("ExecutionTrader", nazwy)
         self.assertIn("Portfolio Manager", nazwy)
+        self.assertIsInstance(widok["scout"], list)
         self.assertEqual(widok["limity"]["wyslano_on_chain"], "nie")
         self.assertEqual(widok["quant_candle"]["wyslano_on_chain"], "nie")
         kod_cyklu = inspect.getsource(stanowisko._cykl_cen)
@@ -345,6 +398,8 @@ class TestQuantCandle(unittest.TestCase):
     def test_panel_ma_karte_i_nie_zmienia_strategii(self):
         html = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
         self.assertIn('id="quant-candle-karta"', html)
+        self.assertIn('id="scout-karta"', html)
+        self.assertIn("function renderScout", html)
         self.assertIn('id="quant-candle-sekcja"', html)
         self.assertIn("To nie są świece puli DEX", html)
         self.assertIn("Formacja nie jest gwarancją ruchu ceny ani zgodą na handel", html)

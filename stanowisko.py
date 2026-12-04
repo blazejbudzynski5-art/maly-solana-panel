@@ -32,6 +32,7 @@ import csv
 from collections import deque
 import fcntl
 import http.client
+import inspect
 import io
 import json
 import logging
@@ -2259,6 +2260,27 @@ def _otwieracz_swiec(otwieracz):
     return otwieracz
 
 
+def _klient_ohlc_przyjmuje_timeout(klient) -> bool:
+    """Czy przekazać timeout przy pierwszym (i jedynym) wywołaniu HTTP."""
+    try:
+        parametry = inspect.signature(klient).parameters
+    except (TypeError, ValueError):
+        kod = getattr(klient, "__code__", None)
+        if kod is None:
+            return False
+        return "timeout" in kod.co_varnames or bool(kod.co_flags & (0x04 | 0x08))
+    return "timeout" in parametry or any(
+        parametr.kind is inspect.Parameter.VAR_KEYWORD for parametr in parametry.values()
+    )
+
+
+def _wywolaj_klienta_ohlc(klient, url: str, timeout: float):
+    """Jedno wywołanie klienta. timeout tylko gdy sygnatura go przyjmuje."""
+    if _klient_ohlc_przyjmuje_timeout(klient):
+        return klient(url, timeout=timeout)
+    return klient(url)
+
+
 def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None, wymus: bool = False) -> dict:
     """Jedno pobranie OHLC. Poza porównaniem cen i poza gniazdem tickera Krakena."""
     global _cache_swiec, _ostatnie_pobranie_swiec
@@ -2275,20 +2297,16 @@ def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None,
         _ostatnie_pobranie_swiec = time.monotonic()
     czas_pobrania = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        surowe = klient(_KRAKEN_OHLC, timeout=budzet)
+        surowe = _wywolaj_klienta_ohlc(klient, _KRAKEN_OHLC, budzet)
         if isinstance(surowe, OdpowiedzHTTP):
             surowe = surowe.dane
-        widok = analizuj_swiece(surowe, teraz=teraz, czas_pobrania_utc=czas_pobrania)
-    except TypeError:
+    except Exception as error:
+        widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
+    else:
         try:
-            surowe = klient(_KRAKEN_OHLC)
-            if isinstance(surowe, OdpowiedzHTTP):
-                surowe = surowe.dane
             widok = analizuj_swiece(surowe, teraz=teraz, czas_pobrania_utc=czas_pobrania)
         except Exception as error:
             widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
-    except Exception as error:
-        widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
     stan, tekst = stan_agenta(widok)
     with _lock:
         _cache_swiec = dict(widok)
