@@ -7,7 +7,10 @@ Risk Engine spina Shield i Tripwire: wyłącznie KUP albo SPRZEDAJ,
 zatwierdzone KUP i SPRZEDAJ wyłącznie na osobnym portfelu
 symulacyjnym. Portfolio Manager trzyma gotówkę, SOL i wynik.
 Scout porządkuje kandydatów z ocen już obecnych w panelu, bez HTTP
-i bez zleceń. Każda decyzja ląduje w dzienniku z uzasadnieniem.
+i bez zleceń. Sniper wskazuje okazję SOL według obecnej strategii
+i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis →
+ExecutionTrader. Nie otwiera drugiej pętli sygnałów ani równoległego
+wykonania. Każda decyzja ląduje w dzienniku z uzasadnieniem.
 
 Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST
 OHLC Krakena (interwał 5 min). To nie są świece puli DEX. Pobranie
@@ -177,6 +180,7 @@ AGENCI = (
     "Validator",
     "Shield",
     "Trigger",
+    "Sniper",
     "Orca",
     "Tripwire",
     "Risk Engine",
@@ -237,6 +241,8 @@ _liczniki = {
 _ostatnie_udane: dict[str, str] = {}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
+_zapisane_id: set[str] = set()
+_id_lock = threading.Lock()
 _portfel: dict | None = None
 _portfel_gotowy = False
 _portfel_blad = ""
@@ -3430,12 +3436,21 @@ def _zapamietaj(wiersz: dict) -> None:
 
 
 def zapisz_decyzje(wiersz: dict, sciezka: Path | None = None) -> dict:
-    """Zapis dziennika. Status nigdy nie oznacza wysłania środków."""
+    """Zapis dziennika. Status nigdy nie oznacza wysłania środków.
+
+    Ten sam identyfikator decyzji nie powoduje drugiego zapisu.
+    """
     if wiersz.get("wyslano_on_chain") != WYSLANO_ON_CHAIN:
         wiersz = {**wiersz, "wyslano_on_chain": WYSLANO_ON_CHAIN}
     if wiersz.get("akcja") in ZAKAZANE_AKCJE:
         wiersz = {**wiersz, "status": "ZAKAZANA", "udzial_kapitalu": "0", "kwota_usd": "0"}
-    dopisz_dziennik(wiersz, sciezka or sciezka_dziennika())
+    identyfikator = id_decyzji(wiersz)
+    with _id_lock:
+        if identyfikator and identyfikator in _zapisane_id:
+            return {**wiersz, "_zapis_pominiety": True}
+        dopisz_dziennik(wiersz, sciezka or sciezka_dziennika())
+        if identyfikator:
+            _zapisane_id.add(identyfikator)
     if sciezka is None:
         _zapamietaj(wiersz)
         with _lock:
@@ -4231,6 +4246,165 @@ def _laduj_dziennik() -> None:
 
 def _ustaw_agenta(nazwa: str, stan: str, tekst: str) -> None:
     _state["agenci"][nazwa] = {"nazwa": nazwa, "stan": stan, "tekst": tekst}
+
+
+def _kontekst_swiec_sniper(widok: dict | None = None) -> dict:
+    """Quant Candle jako kontekst. Formacja nie daje zgody na handel."""
+    if widok is None:
+        widok = widok_quant_candle()
+    return {
+        "zrodlo": widok.get("zrodlo") or "",
+        "czas_zamkniecia_utc": widok.get("czas_zamkniecia_utc"),
+        "status": widok.get("status") or "",
+        "formacja": widok.get("formacja"),
+        "nie_jest_sygnalem": True,
+    }
+
+
+def _widok_decyzji_sniper(wiersz: dict | None) -> dict | None:
+    if not wiersz:
+        return None
+    return {
+        "moneta": wiersz.get("moneta") or "SOL",
+        "akcja": wiersz.get("akcja") or "",
+        "status": wiersz.get("status") or "",
+        "id_decyzji": id_decyzji(wiersz),
+        "udzial_kapitalu": wiersz.get("udzial_kapitalu"),
+        "kwota_usd": wiersz.get("kwota_usd"),
+    }
+
+
+def _zapis_brak() -> dict:
+    return {
+        "stan": "BRAK",
+        "powod": "Brak zapisu. Strategia nie wygenerowała nowej decyzji.",
+    }
+
+
+def _wykonanie_brak() -> dict:
+    return {
+        "stan": "BRAK",
+        "powod": "Brak wykonania. SYGNAŁ nie oznacza zlecenia.",
+        "wykonano": False,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+    }
+
+
+def _ustaw_sniper(
+    stan: str,
+    powod: str,
+    *,
+    decyzja: dict | None = None,
+    zapis: dict | None = None,
+    wykonanie: dict | None = None,
+) -> None:
+    """Karta Sniper. Wołana także gdy strategia zwraca None, bez starej zgody."""
+    _state["sniper"] = {
+        "stan": stan,
+        "powod": powod,
+        "decyzja": decyzja,
+        "zapis": zapis or _zapis_brak(),
+        "wykonanie": wykonanie or _wykonanie_brak(),
+        "swiece": _kontekst_swiec_sniper(),
+        "moneta": "SOL",
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "wyplaty": "ZAKAZANE",
+        "dry_run": True,
+    }
+    _ustaw_agenta("Sniper", stan, "Sniper: " + stan + ". " + powod)
+
+
+def _uzupelnij_sniper_zapis(wiersz: dict) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    if wiersz.get("_zapis_pominiety"):
+        sniper["zapis"] = {
+            "stan": "POMINIETO",
+            "powod": "Ten sam identyfikator decyzji nie powoduje drugiego zapisu.",
+        }
+    else:
+        sniper["zapis"] = {
+            "stan": "ZAPISANO",
+            "powod": "Zapisano decyzję SOL w dzienniku. Status "
+            + str(wiersz.get("status") or "")
+            + ".",
+        }
+    if sniper.get("decyzja") is None:
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+
+
+def _uzupelnij_sniper_zapis_blad(powod: str) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    sniper["zapis"] = {
+        "stan": "BLAD",
+        "powod": "Zapis dziennika nie powiódł się: " + powod,
+    }
+
+
+def _ograniczenie_portfela(powod: str) -> bool:
+    tekst = powod or ""
+    return any(
+        fragment in tekst
+        for fragment in (
+            "Pozycja SOL jest już otwarta",
+            "Brak pozycji SOL",
+            "Brak posiadanego SOL",
+            "Brak gotówki",
+        )
+    )
+
+
+def _uzupelnij_sniper_wykonanie(wiersz: dict, wynik: dict | None) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    wynik = wynik or {}
+    wykonano = bool(wynik.get("wykonano"))
+    kontrola = str(wynik.get("kontrola") or "")
+    powod = str(wynik.get("powod") or "")
+    if wykonano:
+        stan_w = "WYKONANO"
+    elif kontrola == "BLOKADA":
+        stan_w = "BLOKADA"
+    elif kontrola == "POMINIETO":
+        stan_w = "POMINIETO"
+    else:
+        stan_w = "BRAK"
+    sniper["wykonanie"] = {
+        "stan": stan_w,
+        "powod": powod,
+        "wykonano": wykonano,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+    }
+    if sniper.get("decyzja") is None:
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+    if sniper.get("stan") == "SYGNAŁ":
+        if kontrola == "BLOKADA":
+            sniper["stan"] = "BLOKADA"
+            sniper["powod"] = powod or "Kontrola danych albo ryzyka nie przeszła przed wykonaniem."
+        elif kontrola == "POMINIETO" and (
+            _ograniczenie_portfela(powod) or "już wykonana" in powod
+        ):
+            sniper["stan"] = "CZEKA"
+            sniper["powod"] = powod
+    _ustaw_agenta(
+        "Sniper",
+        sniper["stan"],
+        "Sniper: " + sniper["stan"] + ". " + sniper["powod"],
+    )
+
+
+def reset_sniper() -> None:
+    """Czyści kartę Sniper i zbiór zapisanych identyfikatorów. Testy."""
+    with _id_lock:
+        _zapisane_id.clear()
+    with _lock:
+        _state.pop("sniper", None)
+        if "Sniper" in (_state.get("agenci") or {}):
+            _ustaw_agenta("Sniper", "CZEKA", "Start stanowiska.")
 
 
 def _ustaw_risk(kontrola: str, powod: str, stan: str) -> None:
@@ -5335,11 +5509,27 @@ def _cykl_cen() -> dict | None:
                     "Czekam na werdykt Shield dla SOL. Udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
                     "CZEKA",
                 )
+                _ustaw_sniper(
+                    "CZEKA",
+                    "Luka przekracza próg 0,40%. Czekam na werdykt Shield dla SOL.",
+                )
             else:
                 decyzja = decyzja_luki(radar, shield, kapital_usd(), teraz=t0, moneta=sol)
                 if decyzja is None:
                     _ustaw_agenta("Trigger", "AKTYWNY", "Luka nadal poza progiem. Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL.")
                     _odswiez_risk_bez_nowej_decyzji(shield)
+                    risk = _state.get("risk") or {}
+                    if risk.get("kontrola") == "BLOKADA":
+                        _ustaw_sniper(
+                            "BLOKADA",
+                            risk.get("powod") or "Shield albo Risk Engine zatrzymuje transakcję.",
+                        )
+                    else:
+                        _ustaw_sniper(
+                            "CZEKA",
+                            "Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL. "
+                            "Stara zgoda nie zostaje na karcie.",
+                        )
                 else:
                     info = decyzja.pop("_risk", None) or {}
                     if decyzja["status"] == "ZATWIERDZONA_NIEWYSLANA":
@@ -5350,6 +5540,23 @@ def _cykl_cen() -> dict | None:
                             info.get("powod") or "Limity spełnione: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%.",
                             "AKTYWNY",
                         )
+                        _ustaw_sniper(
+                            "SYGNAŁ",
+                            "Obecna strategia wygenerowała decyzję "
+                            + str(decyzja.get("akcja") or "")
+                            + " SOL. SYGNAŁ nie oznacza wykonanego zlecenia.",
+                            decyzja=_widok_decyzji_sniper(decyzja),
+                            zapis={
+                                "stan": "CZEKA",
+                                "powod": "Decyzja czeka na zapis w dzienniku.",
+                            },
+                            wykonanie={
+                                "stan": "CZEKA",
+                                "powod": "Zapis i ExecutionTrader dopiero po decyzji. SYGNAŁ nie oznacza zlecenia.",
+                                "wykonano": False,
+                                "wyslano_on_chain": WYSLANO_ON_CHAIN,
+                            },
+                        )
                     else:
                         _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
                         _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
@@ -5357,6 +5564,15 @@ def _cykl_cen() -> dict | None:
                             "BLOKADA",
                             info.get("powod") or "Shield albo Tripwire zatrzymuje transakcję.",
                             "BLOKADA",
+                        )
+                        _ustaw_sniper(
+                            "BLOKADA",
+                            info.get("powod") or "Shield albo Risk Engine zatrzymuje transakcję.",
+                            decyzja=_widok_decyzji_sniper(decyzja),
+                            zapis={
+                                "stan": "CZEKA",
+                                "powod": "Odrzucona decyzja czeka na zapis w dzienniku.",
+                            },
                         )
         else:
             if radar.get("swieze"):
@@ -5366,16 +5582,30 @@ def _cykl_cen() -> dict | None:
                     "Brak decyzji. Próg luki SOL to 0,40%. Shield i Tripwire: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
                     "AKTYWNY",
                 )
+                if luka_radar is None:
+                    powod_sniper = "Brak okazji. Luka SOL nie jest liczbą."
+                else:
+                    powod_sniper = (
+                        "Brak okazji. Luka "
+                        + _fmt_pct(luka_radar)
+                        + " jest węższa niż próg 0,40%."
+                    )
+                _ustaw_sniper("CZEKA", powod_sniper)
             else:
                 tekst_triggera = "Sygnał wstrzymany. " + (
                     radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
                 )
+                powod_danych = (
+                    (radar.get("validator") or {}).get("powod")
+                    or radar.get("powod_wstrzymania")
+                    or "ceny błędne albo nieświeże"
+                )
                 _ustaw_risk(
                     "BLOKADA",
-                    "Decyzja SOL stoi, bo Validator blokuje dane. "
-                    + ((radar.get("validator") or {}).get("powod") or "ceny błędne albo nieświeże"),
+                    "Decyzja SOL stoi, bo Validator blokuje dane. " + powod_danych,
                     "BLOKADA",
                 )
+                _ustaw_sniper("BLOKADA", powod_danych)
             _ustaw_agenta(
                 "Trigger",
                 "AKTYWNY",
@@ -5464,6 +5694,29 @@ def _petla_pobrania(otwieracz) -> None:
             return
 
 
+def _obsluz_decyzje_sol(decyzja: dict | None) -> dict | None:
+    """Zapis i ExecutionTrader na istniejącej ścieżce. Bez drugiej pętli."""
+    if decyzja is None:
+        return None
+    try:
+        zapisana = zapisz_decyzje(decyzja)
+        with _lock:
+            if zapisana.get("_zapis_pominiety"):
+                _uzupelnij_sniper_zapis(zapisana)
+            else:
+                _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
+                _uzupelnij_sniper_zapis(zapisana)
+    except OSError as error:
+        with _lock:
+            _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
+            _uzupelnij_sniper_zapis_blad(str(error))
+        return None
+    wynik = execution_trader(zapisana)
+    with _lock:
+        _uzupelnij_sniper_wykonanie(zapisana, wynik)
+    return wynik
+
+
 def _petla_cen() -> None:
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -5473,16 +5726,8 @@ def _petla_cen() -> None:
             decyzja = None
             with _lock:
                 _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
-        if decyzja is not None:
-            try:
-                zapisana = zapisz_decyzje(decyzja)
-                with _lock:
-                    _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
-            except OSError as error:
-                with _lock:
-                    _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
-            else:
-                execution_trader(zapisana)
+        # Jedyna ścieżka fillu: zapisz_decyzje, potem execution_trader. Bez równoległego zlecenia.
+        _obsluz_decyzje_sol(decyzja)
         zostalo = INTERWAL_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
@@ -5678,6 +5923,23 @@ def snapshot() -> dict:
         _ustaw_portfel_agenta(portfel)
         _ustaw_scout(ranking_scout)
         _ustaw_agenta("Quant Candle", stan_q, tekst_q)
+        if not _state.get("sniper"):
+            _ustaw_sniper(
+                "CZEKA",
+                "Sniper czeka na okazję SOL według obecnej strategii. "
+                "Bez nowej strategii i bez automatycznego wyjścia.",
+            )
+        else:
+            _state["sniper"]["swiece"] = _kontekst_swiec_sniper(quant)
+            _ustaw_agenta(
+                "Sniper",
+                _state["sniper"].get("stan") or "CZEKA",
+                "Sniper: "
+                + (_state["sniper"].get("stan") or "CZEKA")
+                + ". "
+                + (_state["sniper"].get("powod") or ""),
+            )
+        sniper = dict(_state.get("sniper") or {})
         agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
     kapital = kapital_usd()
     return {
@@ -5713,6 +5975,7 @@ def snapshot() -> dict:
         "portfel": portfel,
         "scout": ranking_scout,
         "quant_candle": quant,
+        "sniper": sniper,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

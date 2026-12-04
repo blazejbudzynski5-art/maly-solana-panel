@@ -1,0 +1,479 @@
+import csv
+import inspect
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+import stanowisko
+from stanowisko import (
+    PROG_LUKI,
+    SWIEZOSC_S,
+    WYSLANO_ON_CHAIN,
+    execution_trader,
+    ocen_shield,
+    scout_ranking,
+    snapshot,
+)
+
+
+MINT_BONK = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+
+
+def _shield_bazowy():
+    return ocen_shield({
+        "bazowy": True,
+        "sprawdzono_emisje": True,
+        "mint_authority": None,
+        "freeze_authority": None,
+        "holders": [],
+        "lp_locked_pct": None,
+    })
+
+
+def _shield_blokada():
+    return ocen_shield({
+        "bazowy": False,
+        "sprawdzono_emisje": True,
+        "mint_authority": None,
+        "freeze_authority": "FreezeAuthority111",
+        "holders": [{"udzial": 0.05}],
+        "lp_locked_pct": 100,
+        "buys": 10,
+        "sells": 10,
+    })
+
+
+class TestSniperSol(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._dziennik = Path(self._tmp.name) / "uzasadnienia.csv"
+        self._portfel = Path(self._tmp.name) / "portfel.json"
+        self._saved = {}
+        for nazwa in (
+            "PANEL_DZIENNIK",
+            "PANEL_PORTFEL",
+            "PANEL_PROWIZJA",
+            "PANEL_POSLIZG_SYMULACJI",
+            "PANEL_KAPITAL_USD",
+        ):
+            self._saved[nazwa] = os.environ.get(nazwa)
+        os.environ["PANEL_DZIENNIK"] = str(self._dziennik)
+        os.environ["PANEL_PORTFEL"] = str(self._portfel)
+        os.environ["PANEL_PROWIZJA"] = "0"
+        os.environ["PANEL_POSLIZG_SYMULACJI"] = "0"
+        os.environ["PANEL_KAPITAL_USD"] = "1000"
+        stanowisko.reset_sniper()
+        stanowisko.reset_quant_candle()
+        stanowisko._cooldown.clear()
+        stanowisko._dziennik_gotowy = True
+        stanowisko._dziennik.clear()
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
+        stanowisko._state.pop("execution", None)
+        stanowisko._state.pop("sniper", None)
+        stanowisko._state.pop("risk", None)
+        self._monety = list(stanowisko._state.get("monety") or [])
+        self._cache = dict(stanowisko._cache)
+        stanowisko._state["monety"] = [{
+            "bazowy": True,
+            "nazwa": "SOL",
+            "mint": stanowisko.SOL_MINT,
+            "shield": _shield_bazowy(),
+            "rynek": {},
+            "wymiary": {},
+        }]
+
+    def tearDown(self):
+        stanowisko._state["monety"] = self._monety
+        stanowisko._cache.clear()
+        stanowisko._cache.update(self._cache)
+        stanowisko.reset_sniper()
+        stanowisko.reset_quant_candle()
+        stanowisko._cooldown.clear()
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
+        for nazwa, wartosc in self._saved.items():
+            if wartosc is None:
+                os.environ.pop(nazwa, None)
+            else:
+                os.environ[nazwa] = wartosc
+        self._tmp.cleanup()
+
+    def _wstaw_ceny(self, jup, cex, wiek=0.1, extra=None):
+        teraz = time.monotonic()
+        ceny = {
+            "Jupiter": {
+                "cena": jup,
+                "pobrano": None if wiek is None else teraz - wiek,
+                "blad": "",
+                "nieudane": False,
+                "host": "lite-api.jup.ag",
+            },
+        }
+        for nazwa, cena in zip(("Binance", "OKX", "Kraken"), cex):
+            ceny[nazwa] = {
+                "cena": cena,
+                "pobrano": None if wiek is None else teraz - wiek,
+                "blad": "",
+                "nieudane": False,
+                "host": nazwa.lower(),
+            }
+        if extra:
+            ceny.update(extra)
+        stanowisko._cache.clear()
+        stanowisko._cache.update(ceny)
+        return ceny
+
+    def _karta(self):
+        return snapshot()["sniper"]
+
+    def _wiersze_dziennika(self):
+        if not self._dziennik.is_file():
+            return []
+        with self._dziennik.open(encoding="utf-8", newline="") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_brak_sygnalu_ponizej_progu(self):
+        self.assertEqual(PROG_LUKI, 0.004)
+        self._wstaw_ceny(99.7, (100.0, 100.0, 100.0))
+        przed_http = stanowisko._liczniki["pobrania"]
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNone(decyzja)
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertIn("Brak okazji", karta["powod"])
+        self.assertIn("0,40%", karta["powod"])
+        self.assertIsNone(karta["decyzja"])
+        self.assertEqual(karta["zapis"]["stan"], "BRAK")
+        self.assertEqual(karta["wykonanie"]["stan"], "BRAK")
+        self.assertFalse(karta["wykonanie"]["wykonano"])
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed_http)
+        self.assertEqual(self._wiersze_dziennika(), [])
+
+    def test_granica_progu_0_40_procent(self):
+        mediana = 100.0
+        jup_granica = mediana * (1.0 - PROG_LUKI)
+        self._wstaw_ceny(jup_granica, (mediana, mediana, mediana))
+        radar = stanowisko.validator(dict(stanowisko._cache), teraz=time.monotonic())
+        self.assertEqual(radar["validator"]["kontrola"], "PRZECHODZI")
+        self.assertGreaterEqual(abs(radar["luka"]), PROG_LUKI - 1e-12)
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        self.assertEqual(decyzja["akcja"], "KUP")
+        self.assertEqual(decyzja["status"], "ZATWIERDZONA_NIEWYSLANA")
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "SYGNAŁ")
+        self.assertIn("nie oznacza", karta["powod"])
+        self.assertEqual(karta["decyzja"]["akcja"], "KUP")
+        self.assertEqual(karta["decyzja"]["status"], "ZATWIERDZONA_NIEWYSLANA")
+        self.assertEqual(karta["zapis"]["stan"], "CZEKA")
+        self.assertFalse(karta["wykonanie"]["wykonano"])
+        self.assertEqual(karta["wyslano_on_chain"], "nie")
+
+        jup_ponizej = mediana * (1.0 - PROG_LUKI + 0.0005)
+        stanowisko.reset_sniper()
+        stanowisko._cooldown.clear()
+        self._wstaw_ceny(jup_ponizej, (mediana, mediana, mediana))
+        radar_nizej = stanowisko.validator(dict(stanowisko._cache), teraz=time.monotonic())
+        self.assertLess(abs(radar_nizej["luka"]), PROG_LUKI)
+        self.assertIsNone(stanowisko._cykl_cen())
+        karta_nizej = self._karta()
+        self.assertEqual(karta_nizej["stan"], "CZEKA")
+        self.assertIn("Brak okazji", karta_nizej["powod"])
+
+    def test_nieswieze_i_bledne_ceny_blokada(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0), wiek=SWIEZOSC_S + 0.6)
+        self.assertIsNone(stanowisko._cykl_cen())
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "BLOKADA")
+        self.assertIn("nieświeża", karta["powod"])
+        self.assertIsNone(karta["decyzja"])
+
+        for zla in (float("nan"), float("inf"), 0, -1):
+            stanowisko.reset_sniper()
+            stanowisko._cooldown.clear()
+            self._wstaw_ceny(zla, (100.0, 100.0, 100.0))
+            self.assertIsNone(stanowisko._cykl_cen())
+            zla_karta = self._karta()
+            self.assertEqual(zla_karta["stan"], "BLOKADA", zla)
+            self.assertIsNone(zla_karta["decyzja"])
+
+        stanowisko.reset_sniper()
+        self._wstaw_ceny(
+            99.6,
+            (100.0, 100.0, 100.0),
+            extra={
+                "CoinGecko": {
+                    "cena": float("nan"),
+                    "pobrano": time.monotonic() - 90,
+                    "blad": "timeout",
+                    "nieudane": True,
+                    "host": "pro-api.coingecko.com",
+                    "referencyjna": True,
+                }
+            },
+        )
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        self.assertEqual(self._karta()["stan"], "SYGNAŁ")
+
+    def test_shield_i_risk_engine_blokada(self):
+        self.assertEqual(_shield_blokada()["werdykt"], "BLOKADA")
+        stanowisko._state["monety"][0]["shield"] = _shield_blokada()
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        self.assertEqual(decyzja["status"], "ODRZUCONA")
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "BLOKADA")
+        self.assertIn("Shield", karta["powod"])
+        self.assertEqual(karta["decyzja"]["status"], "ODRZUCONA")
+        self.assertFalse(karta["wykonanie"]["wykonano"])
+        wynik = stanowisko._obsluz_decyzje_sol(decyzja)
+        self.assertFalse(wynik["wykonano"])
+        po_zapisie = self._karta()
+        self.assertEqual(po_zapisie["stan"], "BLOKADA")
+        self.assertEqual(po_zapisie["zapis"]["stan"], "ZAPISANO")
+        self.assertFalse(po_zapisie["wykonanie"]["wykonano"])
+        self.assertEqual(po_zapisie["wyslano_on_chain"], "nie")
+        self.assertEqual(po_zapisie["wyplaty"], "ZAKAZANE")
+
+    def test_cooldown_bez_starej_zgody_na_karcie(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        pierwsza = stanowisko._cykl_cen()
+        self.assertIsNotNone(pierwsza)
+        self.assertEqual(self._karta()["stan"], "SYGNAŁ")
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        druga = stanowisko._cykl_cen()
+        self.assertIsNone(druga)
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertIn("przerwa 2 minuty", karta["powod"])
+        self.assertIn("Stara zgoda nie zostaje", karta["powod"])
+        self.assertNotEqual(karta["stan"], "SYGNAŁ")
+        self.assertIsNone(karta["decyzja"])
+        self.assertEqual(karta["zapis"]["stan"], "BRAK")
+
+    def test_brak_podwojnego_zapisu_i_wykonania(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertEqual(decyzja["status"], "ZATWIERDZONA_NIEWYSLANA")
+        pierwsze = stanowisko._obsluz_decyzje_sol(decyzja)
+        self.assertTrue(pierwsze["wykonano"])
+        self.assertEqual(pierwsze["wyslano_on_chain"], "nie")
+        karta = self._karta()
+        self.assertEqual(karta["zapis"]["stan"], "ZAPISANO")
+        self.assertTrue(karta["wykonanie"]["wykonano"])
+        self.assertEqual(len(self._wiersze_dziennika()), 1)
+        ilosc = snapshot()["portfel"]["ilosc_sol"]
+        self.assertGreater(ilosc, 0)
+
+        drugie = stanowisko._obsluz_decyzje_sol(decyzja)
+        self.assertFalse(drugie["wykonano"])
+        self.assertIn("już wykonana", drugie["powod"])
+        po = self._karta()
+        self.assertEqual(po["zapis"]["stan"], "POMINIETO")
+        self.assertIn("drugiego zapisu", po["zapis"]["powod"])
+        self.assertFalse(po["wykonanie"]["wykonano"])
+        self.assertEqual(len(self._wiersze_dziennika()), 1)
+        self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], ilosc)
+        self.assertEqual(po["wyslano_on_chain"], "nie")
+
+    def test_brak_nowych_http(self):
+        kod_cyklu = inspect.getsource(stanowisko._cykl_cen)
+        kod_sniper = inspect.getsource(stanowisko._ustaw_sniper)
+        kod_sciezki = inspect.getsource(stanowisko._obsluz_decyzje_sol)
+        for kod in (kod_cyklu, kod_sniper, kod_sciezki):
+            self.assertNotIn("pobierz_json", kod)
+            self.assertNotIn("pobierz_z_naglowkami", kod)
+            self.assertNotIn("pobierz_swiece_raz", kod)
+            self.assertNotIn("urlopen", kod)
+            self.assertNotIn("http.client", kod)
+        self.assertNotIn("OHLC", kod_cyklu)
+        self.assertIn("decyzja_luki", kod_cyklu)
+        self.assertIn("execution_trader", kod_sciezki)
+        self.assertIn("_obsluz_decyzje_sol", inspect.getsource(stanowisko._petla_cen))
+        self.assertIn("execution_trader", inspect.getsource(stanowisko._petla_cen))
+
+        wywolania = []
+        oryginal = stanowisko.pobierz_z_naglowkami
+
+        def szpieg(*args, **kwargs):
+            wywolania.append((args, kwargs))
+            raise AssertionError("Sniper nie woła HTTP")
+
+        stanowisko.pobierz_z_naglowkami = szpieg
+        try:
+            przed = stanowisko._liczniki["pobrania"]
+            przed_jup = stanowisko._liczniki["jupiter_zapytania"]
+            przed_cg = stanowisko._liczniki["coingecko_zapytania"]
+            self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+            decyzja = stanowisko._cykl_cen()
+            self.assertIsNotNone(decyzja)
+            stanowisko._obsluz_decyzje_sol(decyzja)
+            self.assertEqual(wywolania, [])
+            self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+            self.assertEqual(stanowisko._liczniki["jupiter_zapytania"], przed_jup)
+            self.assertEqual(stanowisko._liczniki["coingecko_zapytania"], przed_cg)
+        finally:
+            stanowisko.pobierz_z_naglowkami = oryginal
+
+    def test_quant_candle_kontekst_nie_daje_zgody(self):
+        stanowisko._cache_swiec = {
+            "zrodlo": "Kraken public REST OHLC",
+            "czas_zamkniecia_utc": "2026-12-04T03:00:00+00:00",
+            "status": "ok",
+            "formacja": "mlot",
+            "nie_jest_sygnalem": True,
+        }
+        self._wstaw_ceny(99.7, (100.0, 100.0, 100.0))
+        self.assertIsNone(stanowisko._cykl_cen())
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertEqual(karta["swiece"]["formacja"], "mlot")
+        self.assertEqual(karta["swiece"]["zrodlo"], "Kraken public REST OHLC")
+        self.assertEqual(karta["swiece"]["czas_zamkniecia_utc"], "2026-12-04T03:00:00+00:00")
+        self.assertEqual(karta["swiece"]["status"], "ok")
+        self.assertTrue(karta["swiece"]["nie_jest_sygnalem"])
+        html = Path(stanowisko.__file__).with_name("app.py").read_text(encoding="utf-8")
+        self.assertIn("Formacja nie jest zgodą na handel", html)
+        self.assertIn('id="sniper-karta"', html)
+        self.assertIn("function renderSniper", html)
+
+        stanowisko.reset_sniper()
+        stanowisko._cache_swiec = {
+            "zrodlo": "Kraken public REST OHLC",
+            "status": "blad_pobrania",
+            "formacja": None,
+            "czas_zamkniecia_utc": None,
+            "powod": "timeout OHLC",
+        }
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        self.assertIsNotNone(decyzja)
+        self.assertEqual(decyzja["status"], "ZATWIERDZONA_NIEWYSLANA")
+        karta_ok = self._karta()
+        self.assertEqual(karta_ok["stan"], "SYGNAŁ")
+        self.assertEqual(karta_ok["swiece"]["status"], "blad_pobrania")
+        self.assertTrue(karta_ok["swiece"]["nie_jest_sygnalem"])
+
+        stanowisko.reset_sniper()
+        stanowisko.reset_quant_candle()
+        stanowisko._cooldown.clear()
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        self.assertIsNotNone(stanowisko._cykl_cen())
+        karta_brak = self._karta()
+        self.assertEqual(karta_brak["stan"], "SYGNAŁ")
+        self.assertIn(karta_brak["swiece"]["status"], ("brak_danych", ""))
+
+    def test_scout_nie_uprawnia_innych_tokenow(self):
+        ranking = scout_ranking([{
+            "nazwa": "BONK",
+            "mint": MINT_BONK,
+            "bazowy": False,
+            "wymiary": {"plynnosc": 90, "dynamika": 80, "przeplywy": 70, "hype": 60},
+            "rynek": {"plynnosc_usd": 500_000, "dex": "raydium"},
+            "shield": ocen_shield({
+                "bazowy": False,
+                "sprawdzono_emisje": True,
+                "mint_authority": None,
+                "freeze_authority": None,
+                "holders": [{"udzial": 0.04}],
+                "lp_locked_pct": 90,
+            }),
+        }])
+        self.assertEqual(ranking[0]["mint"], MINT_BONK)
+        self._wstaw_ceny(99.7, (100.0, 100.0, 100.0))
+        self.assertIsNone(stanowisko._cykl_cen())
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertEqual(karta["moneta"], "SOL")
+        wynik = execution_trader(
+            {
+                "moneta": "BONK",
+                "akcja": "KUP",
+                "status": "ZATWIERDZONA_NIEWYSLANA",
+                "wyslano_on_chain": "nie",
+                "udzial_kapitalu": "0.05",
+                "kwota_usd": "50.00",
+            },
+            czytaj_stan=False,
+        )
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("wyłącznie SOL", wynik["powod"])
+        html = Path(stanowisko.__file__).with_name("app.py").read_text(encoding="utf-8")
+        self.assertIn("Scout nie uprawnia do handlu innymi tokenami", html)
+
+    def test_sygnal_nie_oznacza_zlecenia_i_dry_run(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        decyzja = stanowisko._cykl_cen()
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "SYGNAŁ")
+        self.assertFalse(karta["wykonanie"]["wykonano"])
+        self.assertEqual(karta["zapis"]["stan"], "CZEKA")
+        self.assertEqual(karta["dry_run"], True)
+        self.assertEqual(karta["wyslano_on_chain"], WYSLANO_ON_CHAIN)
+        self.assertEqual(karta["wyplaty"], "ZAKAZANE")
+        self.assertEqual(len(self._wiersze_dziennika()), 0)
+        widok = snapshot()
+        self.assertEqual(widok["limity"]["wyslano_on_chain"], "nie")
+        nazwy = [agent["nazwa"] for agent in widok["agenci"]]
+        self.assertIn("Sniper", nazwy)
+        self.assertEqual(nazwy.count("Sniper"), 1)
+        self.assertIn("Scout", nazwy)
+        self.assertIn("Quant Candle", nazwy)
+        self.assertIn("ExecutionTrader", nazwy)
+        kod = Path(stanowisko.__file__).read_text(encoding="utf-8") + Path(
+            stanowisko.__file__
+        ).with_name("app.py").read_text(encoding="utf-8")
+        self.assertNotIn("send_transaction", kod)
+        self.assertNotIn("sign_transaction", kod)
+        self.assertIn('WYSLANO_ON_CHAIN = "nie"', Path(stanowisko.__file__).read_text(encoding="utf-8"))
+        self.assertIn("decyzja_luki", inspect.getsource(stanowisko._cykl_cen))
+        self.assertNotIn("decyzja_monety", inspect.getsource(stanowisko._cykl_cen))
+        wynik = stanowisko._obsluz_decyzje_sol(decyzja)
+        self.assertTrue(wynik["wykonano"])
+        po = self._karta()
+        self.assertEqual(po["decyzja"]["id_decyzji"], decyzja["id_decyzji"])
+        self.assertEqual(po["zapis"]["stan"], "ZAPISANO")
+        self.assertEqual(po["wykonanie"]["stan"], "WYKONANO")
+        self.assertTrue(po["wykonanie"]["wykonano"])
+        self.assertEqual(po["wyslano_on_chain"], "nie")
+
+    def test_ograniczenie_portfela_czeka(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        pierwsza = stanowisko._cykl_cen()
+        self.assertTrue(stanowisko._obsluz_decyzje_sol(pierwsza)["wykonano"])
+        stanowisko._cooldown.clear()
+        self._wstaw_ceny(99.5, (100.0, 100.0, 100.0))
+        druga = stanowisko._cykl_cen()
+        self.assertIsNotNone(druga)
+        self.assertEqual(druga["akcja"], "KUP")
+        self.assertEqual(self._karta()["stan"], "SYGNAŁ")
+        wynik = stanowisko._obsluz_decyzje_sol(druga)
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("już otwarta", wynik["powod"])
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertIn("już otwarta", karta["powod"])
+        self.assertEqual(karta["zapis"]["stan"], "ZAPISANO")
+        self.assertEqual(karta["wykonanie"]["stan"], "POMINIETO")
+        self.assertFalse(karta["wykonanie"]["wykonano"])
+
+    def test_karta_aktualizuje_gdy_strategia_zwraca_none(self):
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        self.assertIsNotNone(stanowisko._cykl_cen())
+        self.assertEqual(self._karta()["stan"], "SYGNAŁ")
+        self._wstaw_ceny(99.9, (100.0, 100.0, 100.0))
+        self.assertIsNone(stanowisko._cykl_cen())
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "CZEKA")
+        self.assertIn("Brak okazji", karta["powod"])
+        self.assertIsNone(karta["decyzja"])
+
+
+if __name__ == "__main__":
+    unittest.main()
