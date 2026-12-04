@@ -197,12 +197,13 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
 <div class="card" id="risk-karta">Risk Engine: ładowanie limitów.</div>
 <div class="card" id="execution-karta">ExecutionTrader: ładowanie wykonania symulacyjnego.</div>
+<div class="card" id="sniper-karta">Sniper: ładowanie okazji SOL.</div>
 <div class="card" id="portfel-karta">Portfolio Manager: ładowanie portfela symulacyjnego.</div>
 <div class="card" id="scout-karta">Scout: ładowanie rankingu kandydatów.</div>
 <div class="card" id="quant-candle-karta">Quant Candle: ładowanie analizy świec Krakena.</div>
@@ -457,6 +458,7 @@ function renderKontrole(data){
  }
  renderPortfelTabela(portfel);
  renderQuantCandleKarta(data.quant_candle);
+ renderSniper(data.sniper);
  const scoutKarta = document.getElementById("scout-karta");
  const scout = data.scout || [];
  if(scoutKarta){
@@ -494,6 +496,33 @@ function renderQuantCandleKarta(quant){
   + "To nie są świece puli DEX. "
   + "Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. "
   + "WYSLANO_ON_CHAIN=" + (quant.wyslano_on_chain || "nie") + ".";
+}
+function renderSniper(sniper){
+ const karta = document.getElementById("sniper-karta");
+ if(!karta) return;
+ sniper = sniper || {};
+ const swiece = sniper.swiece || {};
+ const decyzja = sniper.decyzja || {};
+ const zapis = sniper.zapis || {};
+ const wykonanie = sniper.wykonanie || {};
+ const idDecyzji = decyzja.id_decyzji ? " id " + decyzja.id_decyzji : "";
+ karta.textContent = "Sniper: " + (sniper.stan || "CZEKA") + ". "
+  + (sniper.powod || "Brak okazji SOL.")
+  + " Decyzja: " + (decyzja.status || "brak")
+  + (decyzja.akcja ? " " + decyzja.akcja : "")
+  + idDecyzji
+  + ". Zapis: " + (zapis.stan || "BRAK")
+  + (zapis.powod ? " (" + zapis.powod + ")" : "")
+  + ". Wykonanie: " + (wykonanie.stan || "BRAK")
+  + (wykonanie.wykonano ? " (wykonano w symulacji)" : " (nie wykonano)")
+  + (wykonanie.powod ? " " + wykonanie.powod : "")
+  + ". Quant Candle kontekst: źródło " + (swiece.zrodlo || "brak")
+  + ", zamknięcie " + (swiece.czas_zamkniecia_utc || "brak")
+  + ", status " + etykietaStatusuSwiec(swiece.status)
+  + ", formacja " + etykietaFormacji(swiece.formacja)
+  + ". Formacja nie jest zgodą na handel."
+  + " Scout nie uprawnia do handlu innymi tokenami."
+  + " Tylko SOL. DRY_RUN. WYSLANO_ON_CHAIN=" + (sniper.wyslano_on_chain || "nie") + ".";
 }
 function renderQuantCandle(quant){
  const box = document.getElementById("quant-candle-sekcja");
@@ -556,7 +585,7 @@ function renderAgenci(list){
   title.textContent = agent.nazwa || "";
   const state = document.createElement("div");
   const stan = agent.stan || "CZEKA";
-  state.className = "status " + (stan === "AKTYWNY" ? "active" : stan === "CZEKA" ? "wait" : "inactive");
+  state.className = "status " + (stan === "AKTYWNY" || stan === "SYGNAŁ" ? "active" : stan === "CZEKA" ? "wait" : "inactive");
   state.textContent = stan;
   const text = document.createElement("p");
   text.className = "muted";

@@ -7,7 +7,10 @@ Risk Engine spina Shield i Tripwire: wyłącznie KUP albo SPRZEDAJ,
 zatwierdzone KUP i SPRZEDAJ wyłącznie na osobnym portfelu
 symulacyjnym. Portfolio Manager trzyma gotówkę, SOL i wynik.
 Scout porządkuje kandydatów z ocen już obecnych w panelu, bez HTTP
-i bez zleceń. Każda decyzja ląduje w dzienniku z uzasadnieniem.
+i bez zleceń. Sniper wskazuje okazję SOL według obecnej strategii
+i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis →
+ExecutionTrader. Nie otwiera drugiej pętli sygnałów ani równoległego
+wykonania. Każda decyzja ląduje w dzienniku z uzasadnieniem.
 
 Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST
 OHLC Krakena (interwał 5 min). To nie są świece puli DEX. Pobranie
@@ -40,6 +43,7 @@ import math
 import os
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import uuid
@@ -158,7 +162,24 @@ POLA_DZIENNIKA = [
     "status",
     "wyslano_on_chain",
     "uzasadnienie",
+    "id_decyzji",
 ]
+POLA_TOZSAMOSCI_DECYZJI = (
+    "moneta",
+    "akcja",
+    "udzial_kapitalu",
+    "kwota_usd",
+    "poslizg_max",
+    "stop_loss",
+    "status",
+    "wyslano_on_chain",
+)
+POLA_LICZBOWE_DECYZJI = frozenset({
+    "udzial_kapitalu",
+    "kwota_usd",
+    "poslizg_max",
+    "stop_loss",
+})
 WERSJA_PORTFELA = 1
 POLA_PORTFELA = (
     "wersja",
@@ -177,6 +198,7 @@ AGENCI = (
     "Validator",
     "Shield",
     "Trigger",
+    "Sniper",
     "Orca",
     "Tripwire",
     "Risk Engine",
@@ -237,6 +259,9 @@ _liczniki = {
 _ostatnie_udane: dict[str, str] = {}
 _dziennik: list[dict] = []
 _dziennik_gotowy = False
+_zapisane: dict[str, dict] = {}
+_indeks_wczytane: set[str] = set()
+_id_lock = threading.RLock()
 _portfel: dict | None = None
 _portfel_gotowy = False
 _portfel_blad = ""
@@ -3350,44 +3375,126 @@ def zbuduj_uzasadnienie(czesci: dict) -> str:
     return " ".join(zdania)
 
 
-def czytaj_dziennik(sciezka: Path, limit: int = 40) -> list[dict]:
+def czytaj_dziennik(sciezka: Path, limit: int | None = 40) -> list[dict]:
     if not sciezka.is_file():
         return []
     with sciezka.open("r", encoding="utf-8", newline="") as handle:
-        return list(csv.DictReader(handle))[-limit:]
+        wiersze = list(csv.DictReader(handle))
+    if limit is None or limit <= 0:
+        return wiersze
+    return wiersze[-limit:]
 
 
 _zapis_lock = threading.Lock()
 
 
-def _linia_csv(wiersz: dict | None) -> str:
+def _linia_csv(wiersz: dict | None, pola: list[str] | None = None) -> str:
+    pola = list(pola or POLA_DZIENNIKA)
     buf = io.StringIO(newline="")
     writer = csv.DictWriter(
         buf,
-        fieldnames=POLA_DZIENNIKA,
+        fieldnames=pola,
         extrasaction="ignore",
         lineterminator="\n",
     )
     if wiersz is None:
         writer.writeheader()
     else:
-        writer.writerow({pole: wiersz.get(pole, "") for pole in POLA_DZIENNIKA})
+        writer.writerow({pole: wiersz.get(pole, "") or "" for pole in pola})
     return buf.getvalue()
 
 
+def _pola_csv_z_linii(linia: str) -> list[str]:
+    try:
+        return next(csv.reader([linia]))
+    except StopIteration:
+        return []
+
+
+def _uzupelnij_pola_dziennika(pola: list[str]) -> list[str]:
+    wynik = list(pola)
+    for pole in POLA_DZIENNIKA:
+        if pole not in wynik:
+            wynik.append(pole)
+    return wynik
+
+
+def _tresc_migracji_dziennika(pola: list[str], reszta: str, wiersz: dict) -> str:
+    if reszta and not reszta.endswith(("\n", "\r")):
+        reszta += "\n"
+    return _linia_csv(None, pola) + reszta + _linia_csv(wiersz, pola)
+
+
+def _zapisz_migracje_dziennika(handle, tresc: str) -> None:
+    handle.write(tresc)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _zastap_dziennik_atomowo(sciezka: Path, tresc: str) -> None:
+    """Pełna zmigrowana treść idzie do pliku tymczasowego. Oryginał zastępuje dopiero po fsync."""
+    katalog = sciezka.parent
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="." + sciezka.name + ".",
+        suffix=".tmp",
+        dir=str(katalog),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tmp:
+            fd = -1
+            _zapisz_migracje_dziennika(tmp, tresc)
+        os.replace(tmp_name, sciezka)
+        tmp_name = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
-    """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków."""
+    """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków.
+
+    Stary plik bez id_decyzji nie jest resetowany: nagłówek dostaje brakującą
+    kolumnę w atomowej migracji. Zwykłe dopisanie nie przepisuje historii.
+    """
     sciezka.parent.mkdir(parents=True, exist_ok=True)
-    linia = _linia_csv(wiersz)
-    naglowek = _linia_csv(None)
     with _zapis_lock:
         with sciezka.open("a+", encoding="utf-8", newline="") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
                 handle.seek(0, os.SEEK_END)
                 if handle.tell() == 0:
-                    handle.write(naglowek)
-                handle.write(linia)
+                    pola = list(POLA_DZIENNIKA)
+                    handle.write(_linia_csv(None, pola))
+                    handle.write(_linia_csv(wiersz, pola))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    return
+                handle.seek(0)
+                pierwsza = handle.readline()
+                pola = _pola_csv_z_linii(pierwsza) if pierwsza.strip() else []
+                if not pola:
+                    reszta = handle.read()
+                    pola = list(POLA_DZIENNIKA)
+                    _zastap_dziennik_atomowo(
+                        sciezka,
+                        _tresc_migracji_dziennika(pola, reszta, wiersz),
+                    )
+                    return
+                uzupelnione = _uzupelnij_pola_dziennika(pola)
+                if uzupelnione != pola:
+                    reszta = handle.read()
+                    _zastap_dziennik_atomowo(
+                        sciezka,
+                        _tresc_migracji_dziennika(uzupelnione, reszta, wiersz),
+                    )
+                    return
+                handle.seek(0, os.SEEK_END)
+                handle.write(_linia_csv(wiersz, pola))
                 handle.flush()
                 os.fsync(handle.fileno())
             finally:
@@ -3430,12 +3537,31 @@ def _zapamietaj(wiersz: dict) -> None:
 
 
 def zapisz_decyzje(wiersz: dict, sciezka: Path | None = None) -> dict:
-    """Zapis dziennika. Status nigdy nie oznacza wysłania środków."""
+    """Zapis dziennika. Status nigdy nie oznacza wysłania środków.
+
+    Ten sam identyfikator decyzji nie powoduje drugiego zapisu, także po
+    restarcie. Sprzeczna treść pod istniejącym ID wraca z oryginalnym
+    wierszem i flagą _zapis_sprzeczny, bez nowego wpisu.
+    """
     if wiersz.get("wyslano_on_chain") != WYSLANO_ON_CHAIN:
         wiersz = {**wiersz, "wyslano_on_chain": WYSLANO_ON_CHAIN}
     if wiersz.get("akcja") in ZAKAZANE_AKCJE:
         wiersz = {**wiersz, "status": "ZAKAZANA", "udzial_kapitalu": "0", "kwota_usd": "0"}
-    dopisz_dziennik(wiersz, sciezka or sciezka_dziennika())
+    cel = sciezka or sciezka_dziennika()
+    identyfikator = id_decyzji(wiersz)
+    with _id_lock:
+        _laduj_indeks_decyzji(cel)
+        poprzednia = _zapisane.get(identyfikator) if identyfikator else None
+        if poprzednia is not None:
+            kopia = dict(poprzednia)
+            kopia["_zapis_pominiety"] = True
+            if not _decyzje_tozsami(poprzednia, wiersz):
+                kopia["_zapis_sprzeczny"] = True
+                kopia["_powod_sprzecznosci"] = _powod_sprzecznej_tresci(poprzednia, wiersz)
+            return kopia
+        dopisz_dziennik(wiersz, cel)
+        if identyfikator:
+            _zapisane[identyfikator] = _kopia_kanoniczna(wiersz)
     if sciezka is None:
         _zapamietaj(wiersz)
         with _lock:
@@ -3483,6 +3609,98 @@ def id_decyzji(wiersz: dict | None) -> str:
             "status",
         )
     )
+
+
+def _kopia_kanoniczna(wiersz: dict) -> dict:
+    kopia = {}
+    for pole in POLA_DZIENNIKA:
+        wartosc = wiersz.get(pole, "")
+        kopia[pole] = "" if wartosc is None else wartosc
+    identyfikator = id_decyzji(wiersz)
+    if identyfikator:
+        kopia["id_decyzji"] = identyfikator
+    return kopia
+
+
+def _norma_pola_decyzji(wiersz: dict, pole: str) -> str:
+    wartosc = wiersz.get(pole)
+    if pole == "akcja":
+        return str(wartosc or "").strip().upper()
+    if pole in POLA_LICZBOWE_DECYZJI:
+        liczba = _liczba(wartosc)
+        if liczba is None:
+            return "" if wartosc in (None, "") else str(wartosc).strip()
+        if pole == "kwota_usd":
+            return f"{liczba:.2f}"
+        return f"{liczba:.4f}"
+    return str(wartosc or "").strip()
+
+
+def _odcisk_decyzji(wiersz: dict) -> tuple:
+    return tuple(_norma_pola_decyzji(wiersz, pole) for pole in POLA_TOZSAMOSCI_DECYZJI)
+
+
+def _decyzje_tozsami(zapisany: dict, podany: dict) -> bool:
+    return _odcisk_decyzji(zapisany) == _odcisk_decyzji(podany)
+
+
+def _powod_sprzecznej_tresci(zapisany: dict, podany: dict) -> str:
+    etykiety = {
+        "moneta": "moneta",
+        "akcja": "akcja",
+        "udzial_kapitalu": "udział",
+        "kwota_usd": "kwota",
+        "poslizg_max": "poślizg",
+        "stop_loss": "stop-loss",
+        "status": "status",
+        "wyslano_on_chain": "wysłano on-chain",
+    }
+    roznice = []
+    for pole in POLA_TOZSAMOSCI_DECYZJI:
+        a = _norma_pola_decyzji(zapisany, pole)
+        b = _norma_pola_decyzji(podany, pole)
+        if a != b:
+            nazwa = etykiety.get(pole, pole)
+            if pole == "kwota_usd":
+                a = (a + " USD") if a else "brak"
+                b = (b + " USD") if b else "brak"
+            roznice.append(nazwa + " zapisane " + (a or "brak") + ", podane " + (b or "brak"))
+    if not roznice:
+        return (
+            "Sprzeczna treść pod identyfikatorem decyzji. "
+            "Odrzucono przed wykonaniem."
+        )
+    return (
+        "Sprzeczna treść pod identyfikatorem decyzji. "
+        + "; ".join(roznice)
+        + ". Odrzucono przed wykonaniem."
+    )
+
+
+def _klucz_indeksu_dziennika(sciezka: Path) -> str:
+    try:
+        return str(sciezka.resolve())
+    except OSError:
+        return str(sciezka)
+
+
+def _laduj_indeks_decyzji(sciezka: Path) -> None:
+    """Odtwarza identyfikatory z dziennika. Przeżywa restart, nie resetuje historii."""
+    klucz = _klucz_indeksu_dziennika(sciezka)
+    with _id_lock:
+        if klucz in _indeks_wczytane:
+            return
+        try:
+            wiersze = czytaj_dziennik(sciezka, None)
+        except OSError:
+            wiersze = []
+        for wiersz in wiersze:
+            if not isinstance(wiersz, dict):
+                continue
+            identyfikator = id_decyzji(wiersz)
+            if identyfikator and identyfikator not in _zapisane:
+                _zapisane[identyfikator] = _kopia_kanoniczna(wiersz)
+        _indeks_wczytane.add(klucz)
 
 
 def _pieniadze(value: float) -> float:
@@ -3917,6 +4135,15 @@ def execution_trader(
     poslizg_do_bramki = max(poslizg_zlecenia, poslizg_fill)
 
     identyfikator = id_decyzji(wiersz)
+    with _id_lock:
+        kanoniczna = _zapisane.get(identyfikator) if identyfikator else None
+    if kanoniczna is not None and not _decyzje_tozsami(kanoniczna, wiersz):
+        return wynik(
+            False,
+            _powod_sprzecznej_tresci(kanoniczna, wiersz),
+            "BLOKADA",
+            "BLOKADA",
+        )
     fill = None
     qty = None
     powod = ""
@@ -4219,10 +4446,12 @@ def _laduj_dziennik() -> None:
     global _dziennik_gotowy
     if _dziennik_gotowy:
         return
+    sciezka = sciezka_dziennika()
     try:
-        wiersze = czytaj_dziennik(sciezka_dziennika(), 40)
+        wiersze = czytaj_dziennik(sciezka, 40)
     except OSError:
         wiersze = []
+    _laduj_indeks_decyzji(sciezka)
     with _lock:
         if not _dziennik_gotowy:
             _dziennik[:] = wiersze
@@ -4231,6 +4460,180 @@ def _laduj_dziennik() -> None:
 
 def _ustaw_agenta(nazwa: str, stan: str, tekst: str) -> None:
     _state["agenci"][nazwa] = {"nazwa": nazwa, "stan": stan, "tekst": tekst}
+
+
+def _kontekst_swiec_sniper(widok: dict | None = None) -> dict:
+    """Quant Candle jako kontekst. Formacja nie daje zgody na handel."""
+    if widok is None:
+        widok = widok_quant_candle()
+    return {
+        "zrodlo": widok.get("zrodlo") or "",
+        "czas_zamkniecia_utc": widok.get("czas_zamkniecia_utc"),
+        "status": widok.get("status") or "",
+        "formacja": widok.get("formacja"),
+        "nie_jest_sygnalem": True,
+    }
+
+
+def _widok_decyzji_sniper(wiersz: dict | None) -> dict | None:
+    if not wiersz:
+        return None
+    return {
+        "moneta": wiersz.get("moneta") or "SOL",
+        "akcja": wiersz.get("akcja") or "",
+        "status": wiersz.get("status") or "",
+        "id_decyzji": id_decyzji(wiersz),
+        "udzial_kapitalu": wiersz.get("udzial_kapitalu"),
+        "kwota_usd": wiersz.get("kwota_usd"),
+    }
+
+
+def _zapis_brak() -> dict:
+    return {
+        "stan": "BRAK",
+        "powod": "Brak zapisu. Strategia nie wygenerowała nowej decyzji.",
+    }
+
+
+def _wykonanie_brak() -> dict:
+    return {
+        "stan": "BRAK",
+        "powod": "Brak wykonania. SYGNAŁ nie oznacza zlecenia.",
+        "wykonano": False,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+    }
+
+
+def _ustaw_sniper(
+    stan: str,
+    powod: str,
+    *,
+    decyzja: dict | None = None,
+    zapis: dict | None = None,
+    wykonanie: dict | None = None,
+) -> None:
+    """Karta Sniper. Wołana także gdy strategia zwraca None, bez starej zgody."""
+    _state["sniper"] = {
+        "stan": stan,
+        "powod": powod,
+        "decyzja": decyzja,
+        "zapis": zapis or _zapis_brak(),
+        "wykonanie": wykonanie or _wykonanie_brak(),
+        "swiece": _kontekst_swiec_sniper(),
+        "moneta": "SOL",
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+        "wyplaty": "ZAKAZANE",
+        "dry_run": True,
+    }
+    _ustaw_agenta("Sniper", stan, "Sniper: " + stan + ". " + powod)
+
+
+def _uzupelnij_sniper_zapis(wiersz: dict) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    if wiersz.get("_zapis_sprzeczny"):
+        sniper["zapis"] = {
+            "stan": "BLOKADA",
+            "powod": str(
+                wiersz.get("_powod_sprzecznosci")
+                or "Sprzeczna treść pod identyfikatorem decyzji. Odrzucono przed wykonaniem."
+            ),
+        }
+        sniper["stan"] = "BLOKADA"
+        sniper["powod"] = sniper["zapis"]["powod"]
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+        _ustaw_agenta("Sniper", "BLOKADA", "Sniper: BLOKADA. " + sniper["powod"])
+        return
+    if wiersz.get("_zapis_pominiety"):
+        sniper["zapis"] = {
+            "stan": "POMINIETO",
+            "powod": "Ten sam identyfikator decyzji nie powoduje drugiego zapisu.",
+        }
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+    else:
+        sniper["zapis"] = {
+            "stan": "ZAPISANO",
+            "powod": "Zapisano decyzję SOL w dzienniku. Status "
+            + str(wiersz.get("status") or "")
+            + ".",
+        }
+        if sniper.get("decyzja") is None:
+            sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+
+
+def _uzupelnij_sniper_zapis_blad(powod: str) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    sniper["zapis"] = {
+        "stan": "BLAD",
+        "powod": "Zapis dziennika nie powiódł się: " + powod,
+    }
+
+
+def _ograniczenie_portfela(powod: str) -> bool:
+    tekst = powod or ""
+    return any(
+        fragment in tekst
+        for fragment in (
+            "Pozycja SOL jest już otwarta",
+            "Brak pozycji SOL",
+            "Brak posiadanego SOL",
+            "Brak gotówki",
+        )
+    )
+
+
+def _uzupelnij_sniper_wykonanie(wiersz: dict, wynik: dict | None) -> None:
+    sniper = _state.get("sniper")
+    if not sniper:
+        return
+    wynik = wynik or {}
+    wykonano = bool(wynik.get("wykonano"))
+    kontrola = str(wynik.get("kontrola") or "")
+    powod = str(wynik.get("powod") or "")
+    if wykonano:
+        stan_w = "WYKONANO"
+    elif kontrola == "BLOKADA":
+        stan_w = "BLOKADA"
+    elif kontrola == "POMINIETO":
+        stan_w = "POMINIETO"
+    else:
+        stan_w = "BRAK"
+    sniper["wykonanie"] = {
+        "stan": stan_w,
+        "powod": powod,
+        "wykonano": wykonano,
+        "wyslano_on_chain": WYSLANO_ON_CHAIN,
+    }
+    if sniper.get("decyzja") is None:
+        sniper["decyzja"] = _widok_decyzji_sniper(wiersz)
+    if sniper.get("stan") == "SYGNAŁ":
+        if kontrola == "BLOKADA":
+            sniper["stan"] = "BLOKADA"
+            sniper["powod"] = powod or "Kontrola danych albo ryzyka nie przeszła przed wykonaniem."
+        elif kontrola == "POMINIETO" and (
+            _ograniczenie_portfela(powod) or "już wykonana" in powod
+        ):
+            sniper["stan"] = "CZEKA"
+            sniper["powod"] = powod
+    _ustaw_agenta(
+        "Sniper",
+        sniper["stan"],
+        "Sniper: " + sniper["stan"] + ". " + sniper["powod"],
+    )
+
+
+def reset_sniper() -> None:
+    """Czyści kartę Sniper i indeks zapisanych decyzji. Testy."""
+    with _id_lock:
+        _zapisane.clear()
+        _indeks_wczytane.clear()
+    with _lock:
+        _state.pop("sniper", None)
+        if "Sniper" in (_state.get("agenci") or {}):
+            _ustaw_agenta("Sniper", "CZEKA", "Start stanowiska.")
 
 
 def _ustaw_risk(kontrola: str, powod: str, stan: str) -> None:
@@ -5335,11 +5738,27 @@ def _cykl_cen() -> dict | None:
                     "Czekam na werdykt Shield dla SOL. Udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
                     "CZEKA",
                 )
+                _ustaw_sniper(
+                    "CZEKA",
+                    "Luka przekracza próg 0,40%. Czekam na werdykt Shield dla SOL.",
+                )
             else:
                 decyzja = decyzja_luki(radar, shield, kapital_usd(), teraz=t0, moneta=sol)
                 if decyzja is None:
                     _ustaw_agenta("Trigger", "AKTYWNY", "Luka nadal poza progiem. Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL.")
                     _odswiez_risk_bez_nowej_decyzji(shield)
+                    risk = _state.get("risk") or {}
+                    if risk.get("kontrola") == "BLOKADA":
+                        _ustaw_sniper(
+                            "BLOKADA",
+                            risk.get("powod") or "Shield albo Risk Engine zatrzymuje transakcję.",
+                        )
+                    else:
+                        _ustaw_sniper(
+                            "CZEKA",
+                            "Obowiązuje przerwa 2 minuty od poprzedniej decyzji SOL. "
+                            "Stara zgoda nie zostaje na karcie.",
+                        )
                 else:
                     info = decyzja.pop("_risk", None) or {}
                     if decyzja["status"] == "ZATWIERDZONA_NIEWYSLANA":
@@ -5350,6 +5769,23 @@ def _cykl_cen() -> dict | None:
                             info.get("powod") or "Limity spełnione: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%.",
                             "AKTYWNY",
                         )
+                        _ustaw_sniper(
+                            "SYGNAŁ",
+                            "Obecna strategia wygenerowała decyzję "
+                            + str(decyzja.get("akcja") or "")
+                            + " SOL. SYGNAŁ nie oznacza wykonanego zlecenia.",
+                            decyzja=_widok_decyzji_sniper(decyzja),
+                            zapis={
+                                "stan": "CZEKA",
+                                "powod": "Decyzja czeka na zapis w dzienniku.",
+                            },
+                            wykonanie={
+                                "stan": "CZEKA",
+                                "powod": "Zapis i ExecutionTrader dopiero po decyzji. SYGNAŁ nie oznacza zlecenia.",
+                                "wykonano": False,
+                                "wyslano_on_chain": WYSLANO_ON_CHAIN,
+                            },
+                        )
                     else:
                         _ustaw_agenta("Trigger", "BLOKADA", "Luka jest, ale Shield albo Tripwire zatrzymuje transakcję.")
                         _ustaw_agenta("Tripwire", "BLOKADA", decyzja["uzasadnienie"][-180:])
@@ -5357,6 +5793,15 @@ def _cykl_cen() -> dict | None:
                             "BLOKADA",
                             info.get("powod") or "Shield albo Tripwire zatrzymuje transakcję.",
                             "BLOKADA",
+                        )
+                        _ustaw_sniper(
+                            "BLOKADA",
+                            info.get("powod") or "Shield albo Risk Engine zatrzymuje transakcję.",
+                            decyzja=_widok_decyzji_sniper(decyzja),
+                            zapis={
+                                "stan": "CZEKA",
+                                "powod": "Odrzucona decyzja czeka na zapis w dzienniku.",
+                            },
                         )
         else:
             if radar.get("swieze"):
@@ -5366,16 +5811,30 @@ def _cykl_cen() -> dict | None:
                     "Brak decyzji. Próg luki SOL to 0,40%. Shield i Tripwire: udział do 35% kapitału, poślizg do 1,5%, stop-loss −5%. Wypłata zablokowana.",
                     "AKTYWNY",
                 )
+                if luka_radar is None:
+                    powod_sniper = "Brak okazji. Luka SOL nie jest liczbą."
+                else:
+                    powod_sniper = (
+                        "Brak okazji. Luka "
+                        + _fmt_pct(luka_radar)
+                        + " jest węższa niż próg 0,40%."
+                    )
+                _ustaw_sniper("CZEKA", powod_sniper)
             else:
                 tekst_triggera = "Sygnał wstrzymany. " + (
                     radar.get("powod_wstrzymania") or "ceny błędne albo nieświeże"
                 )
+                powod_danych = (
+                    (radar.get("validator") or {}).get("powod")
+                    or radar.get("powod_wstrzymania")
+                    or "ceny błędne albo nieświeże"
+                )
                 _ustaw_risk(
                     "BLOKADA",
-                    "Decyzja SOL stoi, bo Validator blokuje dane. "
-                    + ((radar.get("validator") or {}).get("powod") or "ceny błędne albo nieświeże"),
+                    "Decyzja SOL stoi, bo Validator blokuje dane. " + powod_danych,
                     "BLOKADA",
                 )
+                _ustaw_sniper("BLOKADA", powod_danych)
             _ustaw_agenta(
                 "Trigger",
                 "AKTYWNY",
@@ -5464,6 +5923,45 @@ def _petla_pobrania(otwieracz) -> None:
             return
 
 
+def _obsluz_decyzje_sol(decyzja: dict | None) -> dict | None:
+    """Zapis i ExecutionTrader na istniejącej ścieżce. Bez drugiej pętli."""
+    if decyzja is None:
+        return None
+    try:
+        zapisana = zapisz_decyzje(decyzja)
+        with _lock:
+            if zapisana.get("_zapis_pominiety"):
+                _uzupelnij_sniper_zapis(zapisana)
+            else:
+                _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
+                _uzupelnij_sniper_zapis(zapisana)
+            if zapisana.get("_zapis_sprzeczny"):
+                wynik = {
+                    "wykonano": False,
+                    "akcja": str(zapisana.get("akcja") or ""),
+                    "powod": str(
+                        zapisana.get("_powod_sprzecznosci")
+                        or "Sprzeczna treść pod identyfikatorem decyzji. Odrzucono przed wykonaniem."
+                    ),
+                    "id_decyzji": id_decyzji(zapisana),
+                    "ilosc_sol": None,
+                    "cena_fill": None,
+                    "wyslano_on_chain": WYSLANO_ON_CHAIN,
+                    "kontrola": "BLOKADA",
+                }
+                _uzupelnij_sniper_wykonanie(zapisana, wynik)
+                return wynik
+    except OSError as error:
+        with _lock:
+            _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
+            _uzupelnij_sniper_zapis_blad(str(error))
+        return None
+    wynik = execution_trader(zapisana)
+    with _lock:
+        _uzupelnij_sniper_wykonanie(zapisana, wynik)
+    return wynik
+
+
 def _petla_cen() -> None:
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -5473,16 +5971,8 @@ def _petla_cen() -> None:
             decyzja = None
             with _lock:
                 _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
-        if decyzja is not None:
-            try:
-                zapisana = zapisz_decyzje(decyzja)
-                with _lock:
-                    _ustaw_agenta("Harvest", "AKTYWNY", "Zapisano uzasadnienie decyzji SOL.")
-            except OSError as error:
-                with _lock:
-                    _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
-            else:
-                execution_trader(zapisana)
+        # Jedyna ścieżka fillu: zapisz_decyzje, potem execution_trader. Bez równoległego zlecenia.
+        _obsluz_decyzje_sol(decyzja)
         zostalo = INTERWAL_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
@@ -5678,6 +6168,23 @@ def snapshot() -> dict:
         _ustaw_portfel_agenta(portfel)
         _ustaw_scout(ranking_scout)
         _ustaw_agenta("Quant Candle", stan_q, tekst_q)
+        if not _state.get("sniper"):
+            _ustaw_sniper(
+                "CZEKA",
+                "Sniper czeka na okazję SOL według obecnej strategii. "
+                "Bez nowej strategii i bez automatycznego wyjścia.",
+            )
+        else:
+            _state["sniper"]["swiece"] = _kontekst_swiec_sniper(quant)
+            _ustaw_agenta(
+                "Sniper",
+                _state["sniper"].get("stan") or "CZEKA",
+                "Sniper: "
+                + (_state["sniper"].get("stan") or "CZEKA")
+                + ". "
+                + (_state["sniper"].get("powod") or ""),
+            )
+        sniper = dict(_state.get("sniper") or {})
         agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
     kapital = kapital_usd()
     return {
@@ -5713,6 +6220,7 @@ def snapshot() -> dict:
         "portfel": portfel,
         "scout": ranking_scout,
         "quant_candle": quant,
+        "sniper": sniper,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
