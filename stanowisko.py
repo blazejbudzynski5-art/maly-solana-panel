@@ -6,7 +6,8 @@ Risk Engine spina Shield i Tripwire: wyłącznie KUP albo SPRZEDAJ,
 35% kapitału, poślizg 1,5%, stop-loss −5%. ExecutionTrader wykonuje
 zatwierdzone KUP i SPRZEDAJ wyłącznie na osobnym portfelu
 symulacyjnym. Portfolio Manager trzyma gotówkę, SOL i wynik.
-Każda taka decyzja ląduje w dzienniku z uzasadnieniem.
+Scout porządkuje kandydatów z ocen już obecnych w panelu, bez HTTP
+i bez zleceń. Każda decyzja ląduje w dzienniku z uzasadnieniem.
 
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
@@ -165,6 +166,7 @@ AGENCI = (
     "ExecutionTrader",
     "Portfolio Manager",
     "Pulse",
+    "Scout",
     "Conductor",
 )
 # Cztery ceny decyzji SOL. CoinGecko jest obok nich i, gdy jest referencyjne,
@@ -3493,6 +3495,31 @@ def _ustaw_execution(kontrola: str, powod: str, stan: str, wykonano: bool = Fals
     _ustaw_agenta("ExecutionTrader", stan, "Kontrola " + kontrola + ". " + powod)
 
 
+def _ustaw_scout(ranking: list[dict]) -> None:
+    """Widok Scout. Ranking z danych panelu, bez zleceń i bez HTTP."""
+    pozycje = list(ranking or [])
+    dopuszczeni = sum(1 for wiersz in pozycje if wiersz.get("dopuszczony"))
+    blokady = sum(1 for wiersz in pozycje if str(wiersz.get("shield") or "") == "BLOKADA")
+    if not pozycje:
+        _ustaw_agenta(
+            "Scout",
+            "CZEKA",
+            "Brak ocenionych monet w panelu. Scout nie woła HTTP i nie składa zleceń.",
+        )
+        return
+    _ustaw_agenta(
+        "Scout",
+        "AKTYWNY",
+        "Ranking "
+        + str(len(pozycje))
+        + " pozycji z danych panelu. Dopuszczonych do handlu: "
+        + str(dopuszczeni)
+        + ". Blokada Shield: "
+        + str(blokady)
+        + ". Bez zleceń, bez nowej strategii.",
+    )
+
+
 def _ustaw_portfel_agenta(widok: dict) -> None:
     if widok.get("blokada"):
         _ustaw_agenta(
@@ -4525,6 +4552,389 @@ def zbuduj_monete(nazwa: str, mint: str, rynek: dict, shield: dict, luka: float 
     }
 
 
+def _stan_wartosci(value) -> tuple[str, float | None]:
+    """Oddziela brak, zero, liczbę i błąd. Nic nie dopisuje."""
+    if value is None or value == "":
+        return "brak", None
+    liczba = _liczba(value)
+    if liczba is None:
+        return "blad", None
+    if liczba == 0:
+        return "zero", 0.0
+    return "liczba", liczba
+
+
+def _stan_nieujemny(value) -> tuple[str, float | None]:
+    """Jak _stan_wartosci, ale ujemna wartość to błąd danych."""
+    stan, liczba = _stan_wartosci(value)
+    if stan in ("brak", "blad"):
+        return stan, None
+    if liczba is None or liczba < 0:
+        return "blad", None
+    return stan, liczba
+
+
+def _mapa(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _ocena_w_skali(ocena: float) -> tuple[str, float | None]:
+    """Oceny Scouta są w 0–100. Poza skalą to błąd, bez obcinania."""
+    if not math.isfinite(ocena) or ocena < 0 or ocena > 100:
+        return "blad", None
+    ocena = round(ocena, 1)
+    if ocena == 0:
+        return "zero", 0.0
+    return "liczba", ocena
+
+
+def _ocena_z_zrodla(stan: str, wymiary_ocena, wyliczona: float) -> tuple[str, float | None]:
+    """Zero ze źródła zostaje zerem. Stara ocena nie nadpisuje zera ani braku."""
+    if stan in ("brak", "blad"):
+        return stan, None
+    if stan == "zero":
+        return _ocena_w_skali(wyliczona)
+    ocena = _liczba(wymiary_ocena)
+    if ocena is None:
+        ocena = wyliczona
+    return _ocena_w_skali(ocena)
+
+
+def _wymiar_plynnosc(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
+    stan, usd = _stan_nieujemny(rynek.get("plynnosc_usd"))
+    if stan in ("brak", "blad"):
+        return stan, None
+    return _ocena_z_zrodla(stan, wymiary.get("plynnosc"), wynik_plynnosci(usd))
+
+
+def _wymiar_dynamika(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
+    stan, zmiana = _stan_wartosci(rynek.get("zmiana_h1_pct"))
+    if stan in ("brak", "blad"):
+        return stan, None
+    return _ocena_z_zrodla(stan, wymiary.get("dynamika"), wynik_dynamiki(zmiana))
+
+
+def _wymiar_przeplywy(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
+    stan_kupna, kupna = _stan_nieujemny(rynek.get("buys"))
+    stan_sprzedazy, sprzedaz = _stan_nieujemny(rynek.get("sells"))
+    if stan_kupna == "blad" or stan_sprzedazy == "blad":
+        return "blad", None
+    if stan_kupna == "brak" or stan_sprzedazy == "brak":
+        return "brak", None
+    stan = "zero" if stan_kupna == "zero" and stan_sprzedazy == "zero" else "liczba"
+    return _ocena_z_zrodla(stan, wymiary.get("przeplywy"), wynik_przeplywu(kupna, sprzedaz))
+
+
+def _wymiar_hype(rynek: dict, wymiary: dict) -> tuple[str, float | None]:
+    stan_wolumenu, wolumen = _stan_nieujemny(rynek.get("volume_h1"))
+    stan_tx, txns = _stan_nieujemny(rynek.get("txns_h1"))
+    if stan_wolumenu == "blad" or stan_tx == "blad":
+        return "blad", None
+    if stan_wolumenu == "brak" and stan_tx == "brak":
+        return "brak", None
+    stan = "zero" if stan_wolumenu in ("brak", "zero") and stan_tx in ("brak", "zero") else "liczba"
+    return _ocena_z_zrodla(
+        stan,
+        wymiary.get("hype"),
+        wynik_hype(
+            wolumen if stan_wolumenu != "brak" else None,
+            rynek.get("plynnosc_usd"),
+            txns if stan_tx != "brak" else None,
+        ),
+    )
+
+
+def _wynik_scout(
+    plynnosc: tuple[str, float | None],
+    dynamika: tuple[str, float | None],
+    przeplywy: tuple[str, float | None],
+    hype: tuple[str, float | None],
+) -> tuple[str, float | None]:
+    """Wynik tylko z kompletnych czterech ocen. Braków nie wstawia jako zera."""
+    stany = (plynnosc, dynamika, przeplywy, hype)
+    if any(stan == "blad" for stan, _wartosc in stany):
+        return "blad", None
+    if any(stan == "brak" or wartosc is None for stan, wartosc in stany):
+        return "brak", None
+    wynik = round(sum(wartosc for _stan, wartosc in stany) / 4.0, 1)
+    if wynik == 0:
+        return "zero", 0.0
+    return "liczba", wynik
+
+
+def _filtry_kandydata(moneta: dict) -> tuple[bool, str]:
+    """Progi z decyzja_monety, bez zapisu i bez cooldownu."""
+    if not isinstance(moneta, dict):
+        return False, "błędny rekord monety"
+    if moneta.get("bazowy"):
+        return False, "aktywo bazowe SOL zostaje przy ExecutionTrader"
+    rynek = _mapa(moneta.get("rynek"))
+    wymiary = _mapa(moneta.get("wymiary"))
+    stan_plynnosci, plynnosc = _stan_nieujemny(rynek.get("plynnosc_usd"))
+    if stan_plynnosci == "blad":
+        return False, "błąd danych"
+    if stan_plynnosci == "brak" or plynnosc is None or plynnosc < 25000:
+        return False, "brak filtra płynności 25 000 USD"
+    luka = _liczba(moneta.get("luka"))
+    if luka is not None and abs(luka) >= 0.01:
+        return True, "filtr luki między pulami DEX"
+    dynamika = _liczba(rynek.get("zmiana_h1_pct"))
+    przeplyw_stan, przeplyw = _wymiar_przeplywy(rynek, wymiary)
+    hype_stan, hype = _wymiar_hype(rynek, wymiary)
+    if przeplyw_stan == "blad" or hype_stan == "blad":
+        return False, "błąd danych"
+    if dynamika is None or przeplyw_stan == "brak" or przeplyw is None:
+        return False, "nie spełnia filtrów dynamiki, przepływów i hype"
+    hype_ok = (hype is not None and hype_stan not in ("brak", "blad") and hype >= 60) or abs(dynamika) >= 3
+    if not hype_ok:
+        return False, "nie spełnia filtrów dynamiki, przepływów i hype"
+    if przeplyw >= 62 and dynamika > 0:
+        return True, "filtr przewagi kupna i dodatniej dynamiki"
+    if przeplyw <= 38 and dynamika < 0:
+        return True, "filtr przewagi sprzedaży i ujemnej dynamiki"
+    return False, "nie spełnia filtrów dynamiki, przepływów i hype"
+
+
+def _opis_wymiaru(etykieta: str, stan: str, wartosc: float | None) -> str:
+    if stan == "blad":
+        return etykieta + " błąd danych"
+    if stan == "brak" or wartosc is None:
+        return etykieta + " brak"
+    return etykieta + " " + _fmt_pkt(wartosc)
+
+
+def _uzasadnienie_scout(
+    *,
+    nazwa: str,
+    mint: str,
+    wynik_stan: str,
+    wynik: float | None,
+    plynnosc: tuple[str, float | None],
+    dynamika: tuple[str, float | None],
+    przeplywy: tuple[str, float | None],
+    hype: tuple[str, float | None],
+    werdykt: str,
+    powody: list,
+    dopuszczony: bool,
+    filtr: str,
+    zrodlo: str | None,
+    czas_utc: str | None,
+) -> str:
+    zdania = [
+        "Scout: "
+        + (nazwa or "brak nazwy")
+        + (", mint " + mint if mint else ", mint brak")
+        + ".",
+        "Oceny: "
+        + ", ".join((
+            _opis_wymiaru("płynność", plynnosc[0], plynnosc[1]),
+            _opis_wymiaru("dynamika", dynamika[0], dynamika[1]),
+            _opis_wymiaru("przepływy", przeplywy[0], przeplywy[1]),
+            _opis_wymiaru("hype", hype[0], hype[1]),
+        ))
+        + ".",
+    ]
+    if wynik_stan == "blad":
+        zdania.append("Wyniku nie wyliczono z błędnych danych.")
+    elif wynik_stan == "brak" or wynik is None:
+        zdania.append("Wyniku nie uzupełniono z brakujących wymiarów.")
+    else:
+        zdania.append("Wynik " + _fmt_pkt(wynik) + ".")
+    zdania.append("Shield " + (werdykt or "brak") + ".")
+    if powody:
+        zdania.append("Shield: " + "; ".join(str(powod) for powod in powody) + ".")
+    zdania.append(filtr + ".")
+    if werdykt == "BLOKADA" or not dopuszczony:
+        zdania.append("Nie dopuszczony do handlu.")
+    else:
+        zdania.append("Dopuszczony do handlu według Shield i filtrów panelu.")
+    if zrodlo:
+        zdania.append("Źródło " + zrodlo + ".")
+    if czas_utc:
+        zdania.append("Czas danych " + czas_utc + ".")
+    zdania.append("Scout tylko porządkuje dane panelu, bez zlecenia i bez nowej strategii.")
+    return " ".join(zdania)
+
+
+def _wiersz_scout(moneta: dict, kolejnosc: int) -> dict:
+    rynek = _mapa(moneta.get("rynek"))
+    wymiary = _mapa(moneta.get("wymiary"))
+    shield = _mapa(moneta.get("shield"))
+    mint = str(moneta.get("mint") or "").strip()
+    nazwa = str(moneta.get("nazwa") or "").strip()
+    plynnosc = _wymiar_plynnosc(rynek, wymiary)
+    dynamika = _wymiar_dynamika(rynek, wymiary)
+    przeplywy = _wymiar_przeplywy(rynek, wymiary)
+    hype = _wymiar_hype(rynek, wymiary)
+    wynik_stan, wynik = _wynik_scout(plynnosc, dynamika, przeplywy, hype)
+    werdykt = str(shield.get("werdykt") or "")
+    kandydat, filtr = _filtry_kandydata(moneta)
+    blad_danych = (
+        wynik_stan == "blad"
+        or any(stan == "blad" for stan, _wartosc in (plynnosc, dynamika, przeplywy, hype))
+    )
+    if blad_danych:
+        dopuszczony = False
+        kandydat = False
+        filtr = "błąd danych"
+    elif werdykt == "BLOKADA":
+        dopuszczony = False
+        kandydat = False
+        filtr = "blokada Shield"
+    elif not mint:
+        dopuszczony = False
+    elif werdykt not in WERDYKTY_DO_HANDLU:
+        dopuszczony = False
+    elif moneta.get("bazowy"):
+        dopuszczony = False
+    else:
+        dopuszczony = kandydat
+    zrodlo_surowe = rynek.get("dex")
+    zrodlo = zrodlo_surowe.strip() if isinstance(zrodlo_surowe, str) and zrodlo_surowe.strip() else None
+    czas_surowy = moneta.get("czas_utc")
+    czas_utc = czas_surowy.strip() if isinstance(czas_surowy, str) and czas_surowy.strip() else None
+    powody = list(shield.get("powody") or []) if isinstance(shield.get("powody"), list) else []
+    return {
+        "pozycja": 0,
+        "nazwa": nazwa,
+        "mint": mint,
+        "wynik": wynik,
+        "wynik_stan": wynik_stan,
+        "uzasadnienie": _uzasadnienie_scout(
+            nazwa=nazwa,
+            mint=mint,
+            wynik_stan=wynik_stan,
+            wynik=wynik,
+            plynnosc=plynnosc,
+            dynamika=dynamika,
+            przeplywy=przeplywy,
+            hype=hype,
+            werdykt=werdykt,
+            powody=powody,
+            dopuszczony=dopuszczony,
+            filtr=filtr,
+            zrodlo=zrodlo,
+            czas_utc=czas_utc,
+        ),
+        "plynnosc": plynnosc[1],
+        "plynnosc_stan": plynnosc[0],
+        "dynamika": dynamika[1],
+        "dynamika_stan": dynamika[0],
+        "przeplywy": przeplywy[1],
+        "przeplywy_stan": przeplywy[0],
+        "hype": hype[1],
+        "hype_stan": hype[0],
+        "shield": werdykt,
+        "dopuszczony": dopuszczony,
+        "kandydat": kandydat,
+        "zrodlo": zrodlo,
+        "czas_utc": czas_utc,
+        "_kolejnosc": kolejnosc,
+    }
+
+
+def _werdykt_shield(moneta: dict) -> str:
+    return str(_mapa(moneta.get("shield")).get("werdykt") or "")
+
+
+def _priorytet_werdyktu_scout(werdykt: str) -> int:
+    """BLOKADA pierwsza, potem werdykty bez dopuszczenia, na końcu handlowe."""
+    if werdykt == "BLOKADA":
+        return 0
+    if werdykt not in WERDYKTY_DO_HANDLU:
+        return 1
+    return 2
+
+
+_STAN_POROWNANIA = {"blad": 0, "brak": 1, "zero": 2, "liczba": 3}
+
+
+def _pole_porownania(mapa: dict, klucz: str) -> tuple:
+    """Rozróżnia brak, błąd, zero i liczbę. Błąd nie jest tym samym co brak."""
+    stan, wartosc = _stan_wartosci(mapa.get(klucz))
+    return (
+        _STAN_POROWNANIA.get(stan, 9),
+        stan,
+        wartosc if wartosc is not None else 0.0,
+    )
+
+
+def _tekst_porownania(value) -> tuple:
+    tekst = value.strip() if isinstance(value, str) and value.strip() else ""
+    return (tekst == "", tekst)
+
+
+def _klucz_rekordu_scout(item: tuple[int, dict]) -> tuple:
+    """Wybór rekordu z zawartości. Indeks wejścia nie rozstrzyga remisu."""
+    _indeks, moneta = item
+    rynek = _mapa(moneta.get("rynek"))
+    wymiary = _mapa(moneta.get("wymiary"))
+    shield = _mapa(moneta.get("shield"))
+    werdykt = _werdykt_shield(moneta)
+    powody = shield.get("powody") if isinstance(shield.get("powody"), list) else []
+    return (
+        _priorytet_werdyktu_scout(werdykt),
+        werdykt,
+        str(moneta.get("nazwa") or ""),
+        str(moneta.get("mint") or ""),
+        _pole_porownania(wymiary, "plynnosc"),
+        _pole_porownania(wymiary, "dynamika"),
+        _pole_porownania(wymiary, "przeplywy"),
+        _pole_porownania(wymiary, "hype"),
+        _pole_porownania(rynek, "plynnosc_usd"),
+        _pole_porownania(rynek, "zmiana_h1_pct"),
+        _pole_porownania(rynek, "buys"),
+        _pole_porownania(rynek, "sells"),
+        _pole_porownania(rynek, "volume_h1"),
+        _pole_porownania(rynek, "txns_h1"),
+        _pole_porownania(moneta, "luka"),
+        bool(moneta.get("bazowy")),
+        _tekst_porownania(rynek.get("dex")),
+        _tekst_porownania(moneta.get("czas_utc")),
+        tuple(str(powod) for powod in powody),
+    )
+
+
+def _scal_duplikat_mintu(kopie: list[tuple[int, dict]]) -> dict:
+    """Jedna pozycja na mint. BLOKADA pierwsza, potem werdykt i pola rankingu."""
+    _indeks, wybrana = min(kopie, key=_klucz_rekordu_scout)
+    return _wiersz_scout(wybrana, 0)
+
+
+def scout_ranking(monety) -> list[dict]:
+    """Ranking z ocen panelu. Bez HTTP, bez zleceń, bez dopisywania braków."""
+    if not isinstance(monety, list):
+        return []
+    grupy: dict[str, list[tuple[int, dict]]] = {}
+    wiersze = []
+    for indeks, surowa in enumerate(monety):
+        if not isinstance(surowa, dict):
+            continue
+        mint = str(surowa.get("mint") or "").strip()
+        if not mint:
+            wiersze.append(_wiersz_scout(surowa, indeks))
+            continue
+        grupy.setdefault(mint, []).append((indeks, surowa))
+    for kopie in grupy.values():
+        wiersze.append(_scal_duplikat_mintu(kopie))
+    wiersze.sort(
+        key=lambda wiersz: (
+            wiersz.get("wynik") is None,
+            -(wiersz["wynik"] if wiersz.get("wynik") is not None else 0.0),
+            str(wiersz.get("mint") or ""),
+            str(wiersz.get("nazwa") or ""),
+            int(wiersz.get("_kolejnosc") or 0),
+        )
+    )
+    ranking = []
+    for pozycja, wiersz in enumerate(wiersze, start=1):
+        wiersz = dict(wiersz)
+        wiersz["pozycja"] = pozycja
+        wiersz.pop("_kolejnosc", None)
+        ranking.append(wiersz)
+    return ranking
+
+
 def _rynek_sol_z_dex(pary: list[dict], radar: dict) -> tuple[dict, float | None]:
     najlepsza = pary[0] if pary else {}
     rynek = {
@@ -5133,8 +5543,10 @@ def snapshot() -> dict:
         })
         radar_portfela = dict(radar)
     portfel = widok_portfela(radar_portfela)
+    ranking_scout = scout_ranking(monety)
     with _lock:
         _ustaw_portfel_agenta(portfel)
+        _ustaw_scout(ranking_scout)
         agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
     kapital = kapital_usd()
     return {
@@ -5167,6 +5579,7 @@ def snapshot() -> dict:
         "risk": risk,
         "execution": execution,
         "portfel": portfel,
+        "scout": ranking_scout,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
