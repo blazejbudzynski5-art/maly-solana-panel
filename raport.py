@@ -52,13 +52,25 @@ def _czas(value) -> datetime | None:
     return dt
 
 
+def _poczatek_dnia(dzien: date) -> datetime:
+    """Północ Europe/Warsaw."""
+    return datetime(dzien.year, dzien.month, dzien.day, tzinfo=WARSAW)
+
+
+def _sekundy_utc(start: datetime, koniec: datetime) -> float:
+    """Rzeczywiste sekundy UTC. Odejmowanie dwóch dat z tym samym tzinfo gubi DST."""
+    return (
+        koniec.astimezone(timezone.utc) - start.astimezone(timezone.utc)
+    ).total_seconds()
+
+
 def _okno(dzien: date, teraz: datetime) -> tuple[datetime, datetime, bool]:
     if teraz.tzinfo is None:
         teraz = teraz.replace(tzinfo=timezone.utc)
     else:
         teraz = teraz.astimezone(WARSAW)
-    start = datetime(dzien.year, dzien.month, dzien.day, tzinfo=WARSAW)
-    koniec_dnia = start + timedelta(days=1)
+    start = _poczatek_dnia(dzien)
+    koniec_dnia = _poczatek_dnia(dzien + timedelta(days=1))
     if teraz < start:
         return start, start, True
     if teraz < koniec_dnia:
@@ -92,11 +104,14 @@ def _segmenty(wiersze: list[dict]) -> list[tuple[datetime, datetime | None, dict
 
 
 def _nakladanie(start: datetime, koniec: datetime | None, od: datetime, do: datetime) -> float:
+    """Czas tylko między kolejnymi wpisami. Ostatni stan nie przedłuża się bez końca."""
+    if koniec is None:
+        return 0.0
     lewy = max(start, od)
-    prawy = do if koniec is None else min(koniec, do)
+    prawy = min(koniec, do)
     if prawy <= lewy:
         return 0.0
-    return (prawy - lewy).total_seconds()
+    return _sekundy_utc(lewy, prawy)
 
 
 def _klasa(wiersz: dict, skladnik: str) -> str:
@@ -138,8 +153,41 @@ def _puste_skladniki() -> dict:
             "czas_nieznany_s": None,
             "liczba_awarii": None,
             "dostepnosc": None,
+            "pokrycie": None,
+            "pokrycie_s": None,
         }
         for nazwa in SKLADNIKI
+    }
+
+
+def _zbuduj_skladnik(
+    ok_s: float,
+    awaria_s: float,
+    nieznany_zmierzony_s: float,
+    liczba: int,
+    okno: float,
+) -> dict:
+    pokrycie_s = ok_s + awaria_s + nieznany_zmierzony_s
+    luka_s = max(0.0, okno - pokrycie_s)
+    if pokrycie_s <= 0:
+        return {
+            "czas_ok_s": None,
+            "czas_awarii_s": None,
+            "czas_nieznany_s": okno if okno > 0 else None,
+            "liczba_awarii": None,
+            "dostepnosc": None,
+            "pokrycie": 0.0 if okno > 0 else None,
+            "pokrycie_s": 0.0,
+        }
+    znany = ok_s + awaria_s
+    return {
+        "czas_ok_s": ok_s,
+        "czas_awarii_s": awaria_s,
+        "czas_nieznany_s": nieznany_zmierzony_s + luka_s,
+        "liczba_awarii": liczba,
+        "dostepnosc": (ok_s / znany) if znany > 0 else None,
+        "pokrycie": (pokrycie_s / okno) if okno > 0 else None,
+        "pokrycie_s": pokrycie_s,
     }
 
 
@@ -150,63 +198,44 @@ def _podsumuj_awarie(wiersze: list[dict] | None, od: datetime, do: datetime) -> 
     if not segmenty:
         return _puste_skladniki(), None, None
 
-    okno = (do - od).total_seconds()
+    okno = _sekundy_utc(od, do)
     skladniki = {}
     for nazwa in SKLADNIKI:
         ok_s = 0.0
         awaria_s = 0.0
         nieznany_s = 0.0
         liczba = 0
+        poprzednia = None
         for start, koniec, wiersz in segmenty:
+            klasa = _klasa(wiersz, nazwa)
+            if klasa == "awaria" and poprzednia != "awaria" and od <= start < do:
+                liczba += 1
+            poprzednia = klasa
             sekundy = _nakladanie(start, koniec, od, do)
             if sekundy <= 0:
                 continue
-            klasa = _klasa(wiersz, nazwa)
             if klasa == "ok":
                 ok_s += sekundy
             elif klasa == "awaria":
                 awaria_s += sekundy
-                liczba += 1
             else:
                 nieznany_s += sekundy
-        if segmenty[0][0] > od:
-            nieznany_s += min(okno, (min(segmenty[0][0], do) - od).total_seconds())
-        znany = ok_s + awaria_s
-        if znany <= 0 and nieznany_s <= 0:
-            skladniki[nazwa] = {
-                "czas_ok_s": None,
-                "czas_awarii_s": None,
-                "czas_nieznany_s": None,
-                "liczba_awarii": 0,
-                "dostepnosc": None,
-            }
-        elif znany <= 0:
-            skladniki[nazwa] = {
-                "czas_ok_s": None,
-                "czas_awarii_s": None,
-                "czas_nieznany_s": nieznany_s,
-                "liczba_awarii": liczba,
-                "dostepnosc": None,
-            }
-        else:
-            skladniki[nazwa] = {
-                "czas_ok_s": ok_s,
-                "czas_awarii_s": awaria_s,
-                "czas_nieznany_s": nieznany_s,
-                "liczba_awarii": liczba,
-                "dostepnosc": ok_s / znany,
-            }
+        skladniki[nazwa] = _zbuduj_skladnik(ok_s, awaria_s, nieznany_s, liczba, okno)
 
     odcinki = []
+    aktywny = None
     for start, koniec, wiersz in segmenty:
         if _klasa(wiersz, "siec") != "awaria":
+            if aktywny is not None:
+                odcinki.append(aktywny)
+                aktywny = None
             continue
         sekundy = _nakladanie(start, koniec, od, do)
         if sekundy <= 0:
             continue
         lewy = max(start, od)
-        prawy = do if koniec is None else min(koniec, do)
-        odcinki.append({
+        prawy = min(koniec, do)
+        pozycja = {
             "od": lewy,
             "do": prawy,
             "sekundy": sekundy,
@@ -214,12 +243,24 @@ def _podsumuj_awarie(wiersze: list[dict] | None, od: datetime, do: datetime) -> 
             "api": _pole(wiersz, "api"),
             "http": _pole(wiersz, "http"),
             "blad": _pole(wiersz, "blad"),
-        })
+        }
+        if aktywny is None:
+            aktywny = pozycja
+        else:
+            aktywny["do"] = prawy
+            aktywny["sekundy"] += sekundy
+            for pole in ("dns", "api", "http", "blad"):
+                aktywny[pole] = pozycja[pole]
+    if aktywny is not None:
+        odcinki.append(aktywny)
 
     alerty = 0
+    poprzednia = None
     for start, _koniec, wiersz in segmenty:
-        if _klasa(wiersz, "siec") == "awaria" and od <= start < do:
+        klasa = _klasa(wiersz, "siec")
+        if klasa == "awaria" and poprzednia != "awaria" and od <= start < do:
             alerty += 1
+        poprzednia = klasa
     return skladniki, odcinki, alerty
 
 
@@ -276,6 +317,7 @@ def zbierz(dzien: date, teraz: datetime | None = None) -> dict:
         "strefa": "Europe/Warsaw",
         "od": od,
         "do": do,
+        "okno_s": _sekundy_utc(od, do),
         "przyszly": przyszly,
         "skladniki": skladniki,
         "odcinki": odcinki,
@@ -314,14 +356,18 @@ def render(dane: dict) -> str:
         f"# Raport dzienny {dane['dzien']}",
         "",
         f"Strefa: {dane['strefa']}. Okno: {_txt_czas(dane['od'])} – {_txt_czas(dane['do'])}.",
+        f"Długość okna: {_txt_sekundy(dane.get('okno_s'))} (rzeczywiste sekundy UTC).",
         "",
         "## Dostępność i awarie",
         "",
         "Źródło: awarie_sieci.csv. Składniki to sieć oraz dns, api i http z tego pliku.",
+        "Pokrycie to czas między kolejnymi wpisami. Ostatni stan nie przedłuża się.",
+        "Brak kolejnej obserwacji jest nieznany i nie potwierdza dostępności.",
         "Brak pliku albo brak obserwacji zostaje brakiem danych, a nie zerem.",
+        "Liczba awarii to początki ciągłych przerw, nie każdy wiersz.",
         "",
-        "| Składnik | Czas OK | Czas awarii | Liczba awarii | Dostępność | Czas nieznany |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Składnik | Czas OK | Czas awarii | Liczba awarii | Dostępność | Czas nieznany | Pokrycie |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     nazwy = {"siec": "sieć", "dns": "dns", "api": "api", "http": "http"}
     for klucz in SKLADNIKI:
@@ -335,6 +381,7 @@ def render(dane: dict) -> str:
                 _txt_liczba(wiersz["liczba_awarii"]),
                 _txt_dostepnosc(wiersz["dostepnosc"]),
                 _txt_sekundy(wiersz["czas_nieznany_s"]),
+                _txt_dostepnosc(wiersz.get("pokrycie")),
             ))
             + " |"
         )

@@ -102,7 +102,7 @@ class TestRaport(unittest.TestCase):
         self.assertIsNone(puste["skladniki"]["dns"]["czas_awarii_s"])
         self.assertIsNone(puste["wnioski"])
         tresc = raport.render(puste)
-        self.assertIn("| sieć | brak danych | brak danych | brak danych | brak danych | brak danych |", tresc)
+        self.assertIn("| sieć | brak danych | brak danych | brak danych | brak danych | brak danych | brak danych |", tresc)
         self.assertIn("Liczba zdarzeń: brak danych", tresc)
         self.assertIn("Liczba wejść w AWARIA rozpoczętych tego dnia: brak danych", tresc)
         self.assertIn("## Wnioski badacza strategii\n\nbrak danych", tresc)
@@ -111,7 +111,7 @@ class TestRaport(unittest.TestCase):
         self._zapisz(
             "awarie_sieci.csv",
             [{
-                "czas_utc": _iso(datetime(2026, 1, 14, 18, 0, tzinfo=WARSAW)),
+                "czas_utc": _iso(datetime(2026, 11, 1, 0, 0, tzinfo=WARSAW)),
                 "stan": "OK",
                 "dns": "OK",
                 "api": "OK",
@@ -120,18 +120,21 @@ class TestRaport(unittest.TestCase):
             }],
             ["czas_utc", "stan", "dns", "api", "http", "blad"],
         )
-        cicho = raport.zbierz(date(2026, 1, 15), teraz=teraz)
+        cicho = raport.zbierz(date(2026, 12, 4), teraz=datetime(2026, 12, 5, 8, 0, tzinfo=WARSAW))
         siec = cicho["skladniki"]["siec"]
-        self.assertAlmostEqual(siec["czas_ok_s"], 86400.0)
-        self.assertAlmostEqual(siec["czas_awarii_s"], 0.0)
-        self.assertEqual(siec["liczba_awarii"], 0)
-        self.assertAlmostEqual(siec["dostepnosc"], 1.0)
+        self.assertIsNone(siec["czas_ok_s"])
+        self.assertIsNone(siec["czas_awarii_s"])
+        self.assertIsNone(siec["dostepnosc"])
+        self.assertIsNone(siec["liczba_awarii"])
+        self.assertAlmostEqual(siec["pokrycie"], 0.0)
+        self.assertAlmostEqual(siec["czas_nieznany_s"], 86400.0)
         self.assertEqual(cicho["alerty_sieci"], 0)
         self.assertIsNone(cicho["rozjazdy"])
         tekst = raport.render(cicho)
-        self.assertIn("Okno: 2026-01-15 00:00:00 – 2026-01-16 00:00:00", tekst)
-        self.assertIn("| sieć | 86400,0 s | 0,0 s | 0 | 100,0% | 0,0 s |", tekst)
-        self.assertIn("Nie było awarii w tym oknie.", tekst)
+        self.assertIn("Okno: 2026-12-04 00:00:00 – 2026-12-05 00:00:00", tekst)
+        self.assertIn("Pokrycie", tekst)
+        self.assertIn("0,0%", tekst)
+        self.assertNotIn("100,0%", tekst)
         self.assertIn("Liczba zdarzeń: brak danych", tekst)
 
     def test_awaria_skladnikow_alert_i_rozjazdy(self):
@@ -186,11 +189,13 @@ class TestRaport(unittest.TestCase):
         dane = raport.zbierz(date(2026, 1, 15), teraz=teraz)
         siec = dane["skladniki"]["siec"]
         self.assertAlmostEqual(siec["czas_awarii_s"], 3600.0 + 1800.0)
-        self.assertEqual(siec["liczba_awarii"], 2)
+        self.assertAlmostEqual(siec["czas_ok_s"], 10 * 3600.0)
+        self.assertAlmostEqual(siec["czas_nieznany_s"], 12.5 * 3600.0)
+        self.assertEqual(siec["liczba_awarii"], 1)
         self.assertEqual(dane["alerty_sieci"], 1)
         dns = dane["skladniki"]["dns"]
         self.assertAlmostEqual(dns["czas_awarii_s"], 3600.0)
-        self.assertEqual(dns["liczba_awarii"], 1)
+        self.assertEqual(dns["liczba_awarii"], 0)
         api = dane["skladniki"]["api"]
         self.assertAlmostEqual(api["czas_awarii_s"], 1800.0)
         self.assertEqual(api["liczba_awarii"], 1)
@@ -285,6 +290,18 @@ class TestRaport(unittest.TestCase):
         self.assertGreaterEqual(len(historia), 1)
         self.assertIn("AWARIA", {wiersz["stan"] for wiersz in historia})
 
+    def test_zapisuje_zmiane_skladnika_przy_tej_samej_awarii(self):
+        network_history.zapisz_stan({"dns": "BRAK", "api": "OK", "http": 200, "blad": "DNS"})
+        network_history.zapisz_stan({"dns": "BRAK", "api": "BLAD", "http": 500, "blad": "API"})
+        network_history.zapisz_stan({"dns": "BRAK", "api": "BLAD", "http": 500, "blad": "API"})
+        historia = network_history.pobierz_historie()
+        self.assertEqual(len(historia), 2)
+        self.assertEqual(historia[0]["stan"], "AWARIA")
+        self.assertEqual(historia[1]["stan"], "AWARIA")
+        self.assertEqual(historia[0]["api"], "OK")
+        self.assertEqual(historia[1]["api"], "BLAD")
+        self.assertEqual(historia[1]["http"], "500")
+
     def test_http_i_cli_waliduja_date(self):
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         self._watek = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -349,6 +366,125 @@ class TestRaport(unittest.TestCase):
             raport.tresc_raportu = oryginal
         self.assertEqual(kod, 500)
         self.assertNotIn(SEKR, tresc)
+
+    def test_stary_ok_nie_daje_dostepnosci_bez_pokrycia(self):
+        self._zapisz(
+            "awarie_sieci.csv",
+            [{
+                "czas_utc": _iso(datetime(2026, 11, 1, 8, 0, tzinfo=WARSAW)),
+                "stan": "OK",
+                "dns": "OK",
+                "api": "OK",
+                "http": "200",
+                "blad": "",
+            }],
+            ["czas_utc", "stan", "dns", "api", "http", "blad"],
+        )
+        dane = raport.zbierz(date(2026, 12, 4), teraz=datetime(2026, 12, 6, 12, 0, tzinfo=WARSAW))
+        self.assertAlmostEqual(dane["okno_s"], 86400.0)
+        siec = dane["skladniki"]["siec"]
+        self.assertAlmostEqual(siec["pokrycie"], 0.0)
+        self.assertIsNone(siec["dostepnosc"])
+        self.assertIsNone(siec["czas_ok_s"])
+        self.assertAlmostEqual(siec["czas_nieznany_s"], 86400.0)
+        self.assertIn("nie potwierdza dostępności", raport.render(dane))
+
+    def test_dst_marzec_i_pazdziernik_licza_rzeczywiste_sekundy_utc(self):
+        teraz = datetime(2026, 11, 1, 12, 0, tzinfo=WARSAW)
+        self._zapisz(
+            "awarie_sieci.csv",
+            [
+                {
+                    "czas_utc": _iso(datetime(2026, 3, 28, 12, 0, tzinfo=WARSAW)),
+                    "stan": "OK",
+                    "dns": "OK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "",
+                },
+                {
+                    "czas_utc": _iso(datetime(2026, 3, 30, 12, 0, tzinfo=WARSAW)),
+                    "stan": "OK",
+                    "dns": "OK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "",
+                },
+                {
+                    "czas_utc": _iso(datetime(2026, 10, 24, 12, 0, tzinfo=WARSAW)),
+                    "stan": "OK",
+                    "dns": "OK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "",
+                },
+                {
+                    "czas_utc": _iso(datetime(2026, 10, 26, 12, 0, tzinfo=WARSAW)),
+                    "stan": "OK",
+                    "dns": "OK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "",
+                },
+            ],
+            ["czas_utc", "stan", "dns", "api", "http", "blad"],
+        )
+        marzec = raport.zbierz(date(2026, 3, 29), teraz=teraz)
+        pazdziernik = raport.zbierz(date(2026, 10, 25), teraz=teraz)
+        self.assertAlmostEqual(marzec["okno_s"], 82800.0)
+        self.assertAlmostEqual(pazdziernik["okno_s"], 90000.0)
+        self.assertAlmostEqual(marzec["skladniki"]["siec"]["czas_ok_s"], 82800.0)
+        self.assertAlmostEqual(pazdziernik["skladniki"]["siec"]["czas_ok_s"], 90000.0)
+        self.assertAlmostEqual(marzec["skladniki"]["siec"]["pokrycie"], 1.0)
+        self.assertAlmostEqual(pazdziernik["skladniki"]["siec"]["pokrycie"], 1.0)
+        self.assertNotAlmostEqual(marzec["okno_s"], 86400.0)
+        self.assertNotAlmostEqual(pazdziernik["okno_s"], 86400.0)
+        tresc_m = raport.render(marzec)
+        tresc_p = raport.render(pazdziernik)
+        self.assertIn("82800,0 s", tresc_m)
+        self.assertIn("90000,0 s", tresc_p)
+
+    def test_ciagla_awaria_z_zmiana_skladnika_to_jeden_poczatek(self):
+        self._zapisz(
+            "awarie_sieci.csv",
+            [
+                {
+                    "czas_utc": _iso(datetime(2026, 1, 15, 10, 0, tzinfo=WARSAW)),
+                    "stan": "AWARIA",
+                    "dns": "BRAK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "DNS",
+                },
+                {
+                    "czas_utc": _iso(datetime(2026, 1, 15, 10, 10, tzinfo=WARSAW)),
+                    "stan": "AWARIA",
+                    "dns": "BRAK",
+                    "api": "BLAD",
+                    "http": "500",
+                    "blad": "API",
+                },
+                {
+                    "czas_utc": _iso(datetime(2026, 1, 15, 10, 20, tzinfo=WARSAW)),
+                    "stan": "OK",
+                    "dns": "OK",
+                    "api": "OK",
+                    "http": "200",
+                    "blad": "",
+                },
+            ],
+            ["czas_utc", "stan", "dns", "api", "http", "blad"],
+        )
+        dane = raport.zbierz(date(2026, 1, 15), teraz=self._teraz())
+        siec = dane["skladniki"]["siec"]
+        self.assertEqual(siec["liczba_awarii"], 1)
+        self.assertEqual(dane["alerty_sieci"], 1)
+        self.assertAlmostEqual(siec["czas_awarii_s"], 20 * 60.0)
+        self.assertEqual(len(dane["odcinki"]), 1)
+        self.assertEqual(dane["odcinki"][0]["api"], "BLAD")
+        tekst = raport.render(dane)
+        self.assertIn("Liczba wejść w AWARIA rozpoczętych tego dnia: 1.", tekst)
+        self.assertEqual(tekst.count("10:00:00–10:20:00"), 1)
 
 
 if __name__ == "__main__":
