@@ -8,6 +8,11 @@ zatwierdzone KUP i SPRZEDAJ wyłącznie na osobnym portfelu
 symulacyjnym. Portfolio Manager trzyma gotówkę, SOL i wynik.
 Każda taka decyzja ląduje w dzienniku z uzasadnieniem.
 
+Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST
+OHLC Krakena (interwał 5 min). To nie są świece puli DEX. Pobranie
+idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem
+cen. Analiza nie składa zleceń i nie zmienia strategii.
+
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
 Panel nie podpisuje i nie wysyła transakcji on-chain.
@@ -45,6 +50,14 @@ from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+from quant_candle import (
+    URL_KRAKEN_OHLC,
+    analizuj_swiece,
+    pusty_widok,
+    stan_agenta,
+    widok_bledu_pobrania,
+)
 
 
 INTERWAL_S = 0.4
@@ -107,6 +120,10 @@ WYSLANO_ON_CHAIN = "nie"
 INTERWAL_COINGECKO_S = 1.5
 INTERWAL_COINGECKO_DEMO_S = 600.0
 TIMEOUT_COINGECKO_S = 1.5
+# Świece Kraken OHLC: osobny takt i osobne gniazdo. Nie wchodzi w 400 ms
+# ani w limit 1 s tickera. Deadline nie zmienia 0,9 s tickera.
+INTERWAL_POBRANIA_SWIEC_S = 60.0
+TIMEOUT_OHLC_S = 2.2
 DNI_PROGNOZY_COINGECKO = 31
 COINGECKO_PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 COINGECKO_DEMO_BASE = "https://api.coingecko.com/api/v3"
@@ -165,6 +182,7 @@ AGENCI = (
     "ExecutionTrader",
     "Portfolio Manager",
     "Pulse",
+    "Quant Candle",
     "Conductor",
 )
 # Cztery ceny decyzji SOL. CoinGecko jest obok nich i, gdy jest referencyjne,
@@ -180,6 +198,7 @@ _BINANCE = (
 )
 _OKX = "https://www.okx.com/api/v5/market/ticker?instId=SOL-USDT"
 _KRAKEN = "https://api.kraken.com/0/public/Ticker?pair=SOLUSD"
+_KRAKEN_OHLC = URL_KRAKEN_OHLC
 _DEX = "https://api.dexscreener.com/latest/dex/tokens/"
 _RUG = "https://api.rugcheck.xyz/v1/tokens/"
 _RPC = "https://api.mainnet-beta.solana.com"
@@ -203,6 +222,8 @@ _nastepne: dict[str, float] = {}
 _udane_url: dict[str, str] = {}
 _serie_429: dict[str, int] = {}
 _cache: dict[str, dict] = {}
+_cache_swiec: dict = {}
+_ostatnie_pobranie_swiec: float | None = None
 _liczniki = {
     "porownania": 0,
     "pobrania": 0,
@@ -1055,7 +1076,7 @@ _jupiter_slad: dict = {
 }
 
 
-def _slot_utrzymany(klucz: tuple[str, int]) -> _UtrzymanyHost:
+def _slot_utrzymany(klucz: tuple) -> _UtrzymanyHost:
     with _utrzymane_lock:
         slot = _utrzymane.get(klucz)
         if slot is None:
@@ -1370,6 +1391,7 @@ def _pobierz_utrzymane(
     limituj_zadania: bool,
     ponawiaj_po_zerwaniu: bool = True,
     harmonogram: str | None = None,
+    kanal: str | None = None,
 ):
     parsed = urlparse(url)
     host = parsed.hostname
@@ -1377,7 +1399,8 @@ def _pobierz_utrzymane(
         raise URLError("brak hosta")
     port = parsed.port or 443
     koniec = _koniec_pobrania(timeout)
-    slot = _slot_utrzymany((host, port))
+    klucz: tuple = (host, port, kanal) if kanal else (host, port)
+    slot = _slot_utrzymany(klucz)
     zostalo = max(0.0, koniec - time.monotonic())
     if not slot.lock.acquire(timeout=zostalo):
         _przerwij_etap("deadline")
@@ -1419,6 +1442,12 @@ def _pobierz_kraken_utrzymane(url: str, data: bytes | None = None, timeout: floa
     """Cena Kraken po utrzymanym HTTPS. Deadline obejmuje zamek i limit żądań."""
     del data
     return _pobierz_utrzymane(url, timeout, limituj_zadania=True)
+
+
+def _pobierz_kraken_ohlc(url: str, data: bytes | None = None, timeout: float = 5.0):
+    """Świece OHLC osobnym połączeniem. Nie dzieli gniazda ani limitu 1 s z tickerem."""
+    del data
+    return _pobierz_utrzymane(url, timeout, limituj_zadania=False, kanal="ohlc")
 
 
 def _pobierz_surowe(
@@ -2202,6 +2231,79 @@ def _petla_coingecko() -> None:
         except Exception as error:
             _log_coingecko("CoinGecko pętla: " + _bez_sekretu(_blad_pobrania(error)))
         zostalo = odstep_coingecko(time.monotonic() - t0, kara)
+        if zostalo > 0 and _stop.wait(zostalo):
+            return
+
+
+def reset_quant_candle() -> None:
+    """Czyści pamięć podręczną świec. Testy i start od zera."""
+    global _cache_swiec, _ostatnie_pobranie_swiec
+    with _lock:
+        _cache_swiec = {}
+        _ostatnie_pobranie_swiec = None
+
+
+def widok_quant_candle() -> dict:
+    """Wyłącznie pamięć podręczna. Odświeżenie strony nie woła HTTP."""
+    with _lock:
+        if not _cache_swiec:
+            return pusty_widok()
+        return dict(_cache_swiec)
+
+
+def _otwieracz_swiec(otwieracz):
+    if otwieracz is None or otwieracz is pobierz_z_naglowkami:
+        return _pobierz_kraken_ohlc
+    return otwieracz
+
+
+def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None, wymus: bool = False) -> dict:
+    """Jedno pobranie OHLC. Poza porównaniem cen i poza gniazdem tickera Krakena."""
+    global _cache_swiec, _ostatnie_pobranie_swiec
+    klient = otwieracz or _pobierz_kraken_ohlc
+    budzet = TIMEOUT_OHLC_S if timeout is None else float(timeout)
+    with _lock:
+        if (
+            not wymus
+            and _ostatnie_pobranie_swiec is not None
+            and time.monotonic() - _ostatnie_pobranie_swiec < INTERWAL_POBRANIA_SWIEC_S
+            and _cache_swiec
+        ):
+            return dict(_cache_swiec)
+        _ostatnie_pobranie_swiec = time.monotonic()
+    czas_pobrania = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        surowe = klient(_KRAKEN_OHLC, timeout=budzet)
+        if isinstance(surowe, OdpowiedzHTTP):
+            surowe = surowe.dane
+        widok = analizuj_swiece(surowe, teraz=teraz, czas_pobrania_utc=czas_pobrania)
+    except TypeError:
+        try:
+            surowe = klient(_KRAKEN_OHLC)
+            if isinstance(surowe, OdpowiedzHTTP):
+                surowe = surowe.dane
+            widok = analizuj_swiece(surowe, teraz=teraz, czas_pobrania_utc=czas_pobrania)
+        except Exception as error:
+            widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
+    except Exception as error:
+        widok = widok_bledu_pobrania(_blad_pobrania(error), czas_pobrania)
+    stan, tekst = stan_agenta(widok)
+    with _lock:
+        _cache_swiec = dict(widok)
+        _ustaw_agenta("Quant Candle", stan, tekst)
+        return dict(_cache_swiec)
+
+
+def _petla_swiec(otwieracz=None) -> None:
+    """Własny takt 60 s. Poza porównaniem co 400 ms i poza tickerem Krakena."""
+    klient = _otwieracz_swiec(otwieracz)
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            pobierz_swiece_raz(otwieracz=klient, wymus=True)
+        except Exception:
+            pass
+        zostalo = INTERWAL_POBRANIA_SWIEC_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
 
@@ -5004,6 +5106,14 @@ def start(otwieracz=None, oceny: bool = True) -> None:
         )
         coingecko.start()
         _threads.append(coingecko)
+        swiece = threading.Thread(
+            target=_petla_swiec,
+            args=(otwieracz,),
+            name="stanowisko-swiece",
+            daemon=True,
+        )
+        swiece.start()
+        _threads.append(swiece)
         if oceny and otwieracz is None:
             ocena = threading.Thread(
                 target=_petla_oceny,
@@ -5133,8 +5243,11 @@ def snapshot() -> dict:
         })
         radar_portfela = dict(radar)
     portfel = widok_portfela(radar_portfela)
+    quant = widok_quant_candle()
+    stan_q, tekst_q = stan_agenta(quant)
     with _lock:
         _ustaw_portfel_agenta(portfel)
+        _ustaw_agenta("Quant Candle", stan_q, tekst_q)
         agenci = [_state["agenci"][nazwa] for nazwa in AGENCI]
     kapital = kapital_usd()
     return {
@@ -5142,6 +5255,7 @@ def snapshot() -> dict:
         "pobranie_co_ms": int(INTERWAL_POBRANIA_S * 1000),
         "jupiter_co_ms": int(INTERWAL_JUPITER_S * 1000),
         "coingecko_co_ms": int(interwal_coingecko() * 1000),
+        "swiece_co_ms": int(INTERWAL_POBRANIA_SWIEC_S * 1000),
         "porownania": porownania,
         "pobrania": pobrania,
         "kapital_usd": kapital,
@@ -5167,6 +5281,7 @@ def snapshot() -> dict:
         "risk": risk,
         "execution": execution,
         "portfel": portfel,
+        "quant_candle": quant,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
