@@ -441,6 +441,37 @@ class TestScoutRanking(unittest.TestCase):
         self.assertFalse(blok["dopuszczony"])
         self.assertFalse(blok["kandydat"])
 
+    def test_duplikat_brak_nie_ukrywa_bledu_danych(self):
+        wspolne = dict(
+            plynnosc=80,
+            dynamika=50,
+            przeplywy=70,
+            hype=40,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            sells=10,
+            luka=0.02,
+        )
+        brak = _kandydat("BONK", MINT_BONK, buys=None, **wspolne)
+        blad = _kandydat("BONK", MINT_BONK, buys="abc", **wspolne)
+        po_braku = scout_ranking([brak, blad])
+        po_bledzie = scout_ranking([blad, brak])
+        self.assertEqual(po_braku, po_bledzie)
+        self.assertEqual(len(po_braku), 1)
+        wiersz = po_braku[0]
+        self.assertEqual(wiersz["przeplywy_stan"], "blad")
+        self.assertNotEqual(wiersz["przeplywy_stan"], "brak")
+        self.assertEqual(wiersz["wynik_stan"], "blad")
+        self.assertIsNone(wiersz["wynik"])
+        self.assertFalse(wiersz["dopuszczony"])
+        self.assertIn("przepływy błąd danych", wiersz["uzasadnienie"])
+        self.assertIn("Nie dopuszczony do handlu", wiersz["uzasadnienie"])
+        klucz_brak = stanowisko._pole_porownania({"buys": None}, "buys")
+        klucz_blad = stanowisko._pole_porownania({"buys": "abc"}, "buys")
+        self.assertNotEqual(klucz_brak, klucz_blad)
+        self.assertEqual(stanowisko._stan_wartosci(None)[0], "brak")
+        self.assertEqual(stanowisko._stan_wartosci("abc")[0], "blad")
+
     def test_ujemne_i_poza_skala_to_blad(self):
         ujemne_kupna = _kandydat(
             "UJEMNE",

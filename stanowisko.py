@@ -4846,9 +4846,17 @@ def _priorytet_werdyktu_scout(werdykt: str) -> int:
     return 2
 
 
+_STAN_POROWNANIA = {"blad": 0, "brak": 1, "zero": 2, "liczba": 3}
+
+
 def _pole_porownania(mapa: dict, klucz: str) -> tuple:
-    wartosc = _liczba(mapa.get(klucz))
-    return (wartosc is None, wartosc if wartosc is not None else 0.0)
+    """Rozróżnia brak, błąd, zero i liczbę. Błąd nie jest tym samym co brak."""
+    stan, wartosc = _stan_wartosci(mapa.get(klucz))
+    return (
+        _STAN_POROWNANIA.get(stan, 9),
+        stan,
+        wartosc if wartosc is not None else 0.0,
+    )
 
 
 def _tekst_porownania(value) -> tuple:
