@@ -23,6 +23,12 @@ kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza
 pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje
 Sniperem.
 
+On-chain Solana czyta publiczny JSON-RPC: potwierdzony slot i czas
+jego bloku. Najwyżej dwa żądania na cykl, nie częściej niż co 60 s,
+z limitem czasu i bez ponowień. Poza porównaniem cen i poza świecami.
+Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst
+analityczny: bez nowej zgody i bez nowej blokady handlu.
+
 Wypłata środków jest zablokowana w kodzie: nie ma funkcji, która
 przenosi środki, a żądanie wypłaty dostaje status ZAKAZANA.
 Panel nie podpisuje i nie wysyła transakcji on-chain.
@@ -61,7 +67,7 @@ from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from quant_candle import (
     URL_KRAKEN_OHLC,
@@ -72,6 +78,7 @@ from quant_candle import (
     zamkniete_z_payload,
 )
 import strategy_researcher
+import onchain_solana
 
 
 INTERWAL_S = 0.4
@@ -138,6 +145,9 @@ TIMEOUT_COINGECKO_S = 1.5
 # ani w limit 1 s tickera. Deadline nie zmienia 0,9 s tickera.
 INTERWAL_POBRANIA_SWIEC_S = 60.0
 TIMEOUT_OHLC_S = 2.2
+# Sieć Solana: getSlot + getBlockTime. Osobny takt, poza 400 ms i poza OHLC.
+INTERWAL_POBRANIA_ONCHAIN_S = onchain_solana.INTERWAL_S
+TIMEOUT_ONCHAIN_S = onchain_solana.TIMEOUT_CYKLU_S
 DNI_PROGNOZY_COINGECKO = 31
 COINGECKO_PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 COINGECKO_DEMO_BASE = "https://api.coingecko.com/api/v3"
@@ -217,6 +227,7 @@ AGENCI = (
     "Scout",
     "Quant Candle",
     "Strategy Researcher",
+    "On-chain Solana",
     "Conductor",
 )
 # Cztery ceny decyzji SOL. CoinGecko jest obok nich i, gdy jest referencyjne,
@@ -259,7 +270,9 @@ _cache: dict[str, dict] = {}
 _cache_swiec: dict = {}
 _historia_swiec: list[dict] = []
 _cache_badacza: dict = {}
+_cache_onchain: dict = {}
 _ostatnie_pobranie_swiec: float | None = None
+_ostatnie_pobranie_onchain: float | None = None
 _liczniki = {
     "porownania": 0,
     "pobrania": 0,
@@ -1070,7 +1083,7 @@ def _czytaj_tresc_do_deadline(response, koniec: float, limit: int) -> bytes:
             blok = response.read1(min(65536, limit - razem))
         except TimeoutError:
             raise _KoniecCzasu("koniec czasu pobrania") from None
-        except OSError as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             budzik = _budzik_gniazda_dla(sock)
             if (budzik is not None and budzik.odpalony) or time.monotonic() >= koniec:
                 raise _KoniecCzasu("koniec czasu pobrania") from exc
@@ -2404,6 +2417,287 @@ def _petla_swiec(otwieracz=None) -> None:
         except Exception:
             pass
         zostalo = INTERWAL_POBRANIA_SWIEC_S - (time.monotonic() - t0)
+        if zostalo > 0 and _stop.wait(zostalo):
+            return
+
+
+def reset_onchain_solana() -> None:
+    """Czyści pamięć podręczną odczytu sieci. Testy i start od zera."""
+    global _cache_onchain, _ostatnie_pobranie_onchain
+    with _lock:
+        _cache_onchain = {}
+        _ostatnie_pobranie_onchain = None
+
+
+def widok_onchain_solana(teraz=None) -> dict:
+    """Wyłącznie pamięć podręczna. Odświeżenie strony nie woła HTTP."""
+    with _lock:
+        if not _cache_onchain:
+            widok = onchain_solana.pusty_widok()
+        else:
+            widok = dict(_cache_onchain)
+    return onchain_solana.odswiez_wiek(widok, teraz)
+
+
+def _pule_z_pamieci():
+    """Gotowa pamięć zakładki pul. Bez HTTP, nawet gdy wpis jest stary."""
+    try:
+        import zaufanie_ceny
+    except ImportError:
+        return None
+    odczyt_pamieci = getattr(zaufanie_ceny, "odczyt_pamieci", None)
+    if odczyt_pamieci is None:
+        return None
+    try:
+        return odczyt_pamieci()
+    except Exception:
+        return None
+
+
+def _moneta_sol_z_pamieci() -> dict | None:
+    """Kopia SOL z już policzonej oceny. Bez skanera i bez RPC Shield."""
+    with _lock:
+        for moneta in _state.get("monety") or []:
+            if isinstance(moneta, dict) and moneta.get("bazowy"):
+                return dict(moneta)
+    return None
+
+
+class _PolaczenieHTTPOnchain(http.client.HTTPConnection):
+    """TCP z wspólnym deadline. Osobne od tickerów i OHLC — bez keep-alive puli."""
+
+    def connect(self):
+        self.sock = _gniazdo_tls(self.host, self.port, self.timeout)
+        koniec = _koniec_gniazda.get(self.sock)
+        if koniec is None:
+            koniec = _koniec_pobrania(self.timeout)
+        fd = self.sock.fileno()
+        budzik = _Budzik(fd, koniec)
+        self._maly_budzik = budzik
+        self._maly_koniec = koniec
+        _budzik_gniazda[self.sock] = budzik
+        _koniec_gniazda[self.sock] = koniec
+
+
+class _ObslugaHTTPOnchain(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PolaczenieHTTPOnchain, req)
+
+
+_otwieracz_rpc_onchain_http = None
+
+
+def _otwieracz_rpc_onchain():
+    """Osobny opener. Nie współdzieli gniazda tickerów ani OHLC Krakena."""
+    global _otwieracz_rpc_onchain_http
+    if _otwieracz_rpc_onchain_http is None:
+        _otwieracz_rpc_onchain_http = build_opener(
+            ProxyHandler({}),
+            _ObslugaHTTPOnchain(),
+            _ObslugaTLS(),
+        )
+    return _otwieracz_rpc_onchain_http
+
+
+def _pobierz_rpc_onchain(url: str, data: bytes | None = None, timeout: float = TIMEOUT_ONCHAIN_S):
+    """Osobne połączenie. Jeden deadline: DNS, TCP, TLS, nagłówki i całe body."""
+    koniec = _koniec_pobrania(timeout)
+    poprzedni = _ustaw_deadline(koniec)
+    zostalo = max(0.05, koniec - time.monotonic())
+    zadanie = Request(
+        url,
+        data=data,
+        method="POST" if data is not None else "GET",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "MalyPanel/1.0",
+        },
+    )
+    try:
+        odpowiedz = _otwieracz_rpc_onchain().open(zadanie, timeout=zostalo)
+    except BaseException:
+        _czysc_deadline(poprzedni)
+        raise
+    try:
+        tresc = _odczytaj_odpowiedz(odpowiedz, koniec, limit=1_000_000)
+    finally:
+        _czysc_deadline(poprzedni)
+        try:
+            odpowiedz.close()
+        except Exception:
+            pass
+    return json.loads(tresc.decode("utf-8"))
+
+
+def _otwieracz_onchain(otwieracz):
+    if otwieracz is None or otwieracz is pobierz_z_naglowkami or otwieracz is pobierz_json:
+        return _pobierz_rpc_onchain
+    return otwieracz
+
+
+def _argumenty_klienta_rpc_onchain(klient, url: str, body: bytes, timeout: float):
+    """Dopasowuje data/timeout do sygnatury. Bez wywołania klienta."""
+    args = [url]
+    kwargs: dict = {}
+    try:
+        parametry = list(inspect.signature(klient).parameters.values())
+    except (TypeError, ValueError):
+        kod = getattr(klient, "__code__", None)
+        if kod is None:
+            return [url], {"data": body, "timeout": timeout}
+        nazwy = list(kod.co_varnames[: kod.co_argcount])
+        if nazwy and nazwy[0] in ("self", "cls"):
+            nazwy = nazwy[1:]
+        zbior = set(nazwy)
+        przyjmuje_var = bool(kod.co_flags & 0x08)
+        przyjmuje_var_pos = bool(kod.co_flags & 0x04)
+        if "data" in zbior or przyjmuje_var:
+            kwargs["data"] = body
+        elif przyjmuje_var_pos or (len(nazwy) >= 2 and nazwy[1] != "timeout"):
+            args.append(body)
+        if "timeout" in zbior or przyjmuje_var:
+            kwargs["timeout"] = timeout
+        return args, kwargs
+    nazwy = {parametr.name for parametr in parametry}
+    przyjmuje_var = any(
+        parametr.kind is inspect.Parameter.VAR_KEYWORD for parametr in parametry
+    )
+    przyjmuje_var_pos = any(
+        parametr.kind is inspect.Parameter.VAR_POSITIONAL for parametr in parametry
+    )
+    pozycyjne = [
+        parametr
+        for parametr in parametry
+        if parametr.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if "data" in nazwy or przyjmuje_var:
+        kwargs["data"] = body
+    else:
+        pozostale = pozycyjne[1:]
+        if pozostale and pozostale[0].name != "timeout":
+            args.append(body)
+        elif przyjmuje_var_pos:
+            args.append(body)
+    if "timeout" in nazwy or przyjmuje_var:
+        kwargs["timeout"] = timeout
+    return args, kwargs
+
+
+def _klient_rpc_onchain(klient, url: str, body: bytes, timeout: float):
+    """Jedno wywołanie. Argumenty dopasowane przed wywołaniem. TypeError kończy próbę."""
+    args, kwargs = _argumenty_klienta_rpc_onchain(klient, url, body, timeout)
+    return klient(*args, **kwargs)
+
+
+def _wynik_rpc_onchain(surowe):
+    if isinstance(surowe, OdpowiedzHTTP):
+        return surowe.dane
+    return surowe
+
+
+def pobierz_onchain_raz(
+    otwieracz=None,
+    timeout: float | None = None,
+    teraz=None,
+    wymus: bool = False,
+) -> dict:
+    """Jedno pobranie getSlot + getBlockTime. Poza porównaniem cen. Bez globalnego zamka na HTTP."""
+    global _cache_onchain, _ostatnie_pobranie_onchain
+    klient = _otwieracz_onchain(otwieracz)
+    budzet = TIMEOUT_ONCHAIN_S if timeout is None else float(timeout)
+    with _lock:
+        if (
+            not wymus
+            and _ostatnie_pobranie_onchain is not None
+            and time.monotonic() - _ostatnie_pobranie_onchain < INTERWAL_POBRANIA_ONCHAIN_S
+            and _cache_onchain
+        ):
+            return onchain_solana.odswiez_wiek(dict(_cache_onchain), teraz)
+        _ostatnie_pobranie_onchain = time.monotonic()
+    start = time.monotonic()
+    koniec = start + max(0.05, budzet)
+    czas_pobrania_unix = int(datetime.now(timezone.utc).timestamp())
+    if teraz is not None:
+        czas_pobrania_unix = onchain_solana._teraz_unix(teraz)
+    url = onchain_solana.RPC_URL
+    metody: list[str] = []
+    zadania = 0
+    slot_payload = None
+    czas_payload = None
+    blad_cyklu = ""
+    slot = None
+    poprzedni_deadline = _ustaw_deadline(koniec)
+    try:
+        pozostalo = koniec - time.monotonic()
+        if pozostalo <= 0:
+            raise TimeoutError("koniec czasu cyklu RPC przed getSlot")
+        zadania += 1
+        metody.append(onchain_solana.METODA_SLOT)
+        surowe = _klient_rpc_onchain(
+            klient, url, onchain_solana.zadanie_get_slot(), pozostalo
+        )
+        slot_payload = _wynik_rpc_onchain(surowe)
+        slot, powod_slotu = onchain_solana.parsuj_slot(slot_payload)
+        if slot is None:
+            blad_cyklu = powod_slotu
+        else:
+            pozostalo = koniec - time.monotonic()
+            if pozostalo <= 0.05:
+                blad_cyklu = "limit czasu cyklu — pominięto getBlockTime"
+            elif zadania >= onchain_solana.MAX_ZADAN_RPC:
+                blad_cyklu = "limit dwóch żądań RPC — pominięto getBlockTime"
+            else:
+                zadania += 1
+                metody.append(onchain_solana.METODA_CZAS_BLOKU)
+                surowe_czas = _klient_rpc_onchain(
+                    klient,
+                    url,
+                    onchain_solana.zadanie_get_block_time(slot),
+                    pozostalo,
+                )
+                czas_payload = _wynik_rpc_onchain(surowe_czas)
+    except Exception as error:
+        blad_cyklu = onchain_solana.ukryj_sekret(
+            _bez_sekretu(_blad_pobrania(error)),
+            _sekret_coingecko(),
+        )
+    finally:
+        _czysc_deadline(poprzedni_deadline)
+    pule = _pule_z_pamieci()
+    sol = _moneta_sol_z_pamieci()
+    widok = onchain_solana.zbuduj_widok(
+        slot_payload=slot_payload,
+        czas_bloku_payload=czas_payload,
+        zadania_rpc=zadania,
+        metody=metody,
+        czas_pobrania_unix=czas_pobrania_unix,
+        teraz=teraz if teraz is not None else czas_pobrania_unix,
+        blad_cyklu=blad_cyklu,
+        pule_cache=pule,
+        moneta_sol=sol,
+        zrodlo_adres=onchain_solana.adres_rpc_diagnostyka(url),
+    )
+    stan, tekst = onchain_solana.stan_agenta(widok)
+    with _lock:
+        _cache_onchain = dict(widok)
+        _ustaw_agenta("On-chain Solana", stan, tekst)
+        return dict(_cache_onchain)
+
+
+def _petla_onchain(otwieracz=None) -> None:
+    """Własny takt 60 s. Poza porównaniem co 400 ms, poza OHLC i poza tickerami."""
+    klient = _otwieracz_onchain(otwieracz)
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            pobierz_onchain_raz(otwieracz=klient, wymus=True)
+        except Exception:
+            pass
+        zostalo = INTERWAL_POBRANIA_ONCHAIN_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
 
@@ -6087,6 +6381,14 @@ def start(otwieracz=None, oceny: bool = True) -> None:
         )
         swiece.start()
         _threads.append(swiece)
+        onchain = threading.Thread(
+            target=_petla_onchain,
+            args=(otwieracz,),
+            name="stanowisko-onchain",
+            daemon=True,
+        )
+        onchain.start()
+        _threads.append(onchain)
         if oceny and otwieracz is None:
             ocena = threading.Thread(
                 target=_petla_oceny,
@@ -6220,12 +6522,15 @@ def snapshot() -> dict:
     stan_q, tekst_q = stan_agenta(quant)
     badacz = widok_strategy_researcher()
     stan_b, tekst_b = strategy_researcher.stan_agenta(badacz)
+    onchain = widok_onchain_solana()
+    stan_o, tekst_o = onchain_solana.stan_agenta(onchain)
     ranking_scout = scout_ranking(monety)
     with _lock:
         _ustaw_portfel_agenta(portfel)
         _ustaw_scout(ranking_scout)
         _ustaw_agenta("Quant Candle", stan_q, tekst_q)
         _ustaw_agenta("Strategy Researcher", stan_b, tekst_b)
+        _ustaw_agenta("On-chain Solana", stan_o, tekst_o)
         if not _state.get("sniper"):
             _ustaw_sniper(
                 "CZEKA",
@@ -6251,6 +6556,7 @@ def snapshot() -> dict:
         "jupiter_co_ms": int(INTERWAL_JUPITER_S * 1000),
         "coingecko_co_ms": int(interwal_coingecko() * 1000),
         "swiece_co_ms": int(INTERWAL_POBRANIA_SWIEC_S * 1000),
+        "onchain_co_ms": int(INTERWAL_POBRANIA_ONCHAIN_S * 1000),
         "porownania": porownania,
         "pobrania": pobrania,
         "kapital_usd": kapital,
@@ -6279,6 +6585,7 @@ def snapshot() -> dict:
         "scout": ranking_scout,
         "quant_candle": quant,
         "strategy_researcher": badacz,
+        "onchain_solana": onchain,
         "sniper": sniper,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
