@@ -29,7 +29,24 @@ Objęcie spadkowe
     Poprzednia: close > open. Bieżąca: close < open.
     open_bieżąca ≥ close_poprzednia oraz close_bieżąca ≤ open_poprzednia.
 
-Formacje dwuświecowe bez ciągłości czasu nie są oceniane.
+Dodatkowe oznaczenia (mogą współistnieć z formacją główną):
+
+Star
+    body = |close − open|, upper = high − max(open, close),
+    lower = min(open, close) − low.
+    Star, gdy body > 0 oraz upper ≥ 2 · body oraz lower ≤ body.
+    To geometria świecy z długim górnym knotem. Sam kształt nie potwierdza
+    odwrócenia trendu. Wystarczy bieżąca poprawna zamknięta świeca.
+
+Inside
+    h < high poprzedniej oraz l > low poprzedniej.
+    Wymaga poprzedniej poprawnej, zamkniętej świecy oddalonej dokładnie o 5 min.
+
+Outside
+    h > high poprzedniej oraz l < low poprzedniej.
+    Wymaga poprzedniej poprawnej, zamkniętej świecy oddalonej dokładnie o 5 min.
+
+Formacje dwuświecowe i oznaczenia inside/outside bez ciągłości czasu nie są oceniane.
 Rozpoznana formacja nie jest gwarancją ruchu ceny ani zgodą na handel.
 Zero wolumenu zostaje zerem.
 """
@@ -54,6 +71,7 @@ PROG_DOJI = 0.10
 PROG_MLOT_KNOT = 2.0
 PROG_MLOT_GORA = 0.25
 PROG_MLOT_UDZIAL = 0.60
+PROG_STAR_KNOT = 2.0
 # Ostatnia zamknięta jest nieaktualna, gdy minął kolejny pełny interwał 5 min.
 PROG_NIEAKTUALNE_S = INTERWAL_SWIECY_S
 OSTRZEZENIE_FORMACJI = (
@@ -71,6 +89,14 @@ FORMACJA_MLOT = "mlot"
 FORMACJA_OBJECIE_WZROSTOWE = "objecie_wzrostowe"
 FORMACJA_OBJECIE_SPADKOWE = "objecie_spadkowe"
 FORMACJA_BRAK = "brak"
+OZNACZENIE_STAR = "star"
+OZNACZENIE_INSIDE = "inside"
+OZNACZENIE_OUTSIDE = "outside"
+OZNACZENIA = (OZNACZENIE_STAR, OZNACZENIE_INSIDE, OZNACZENIE_OUTSIDE)
+OSTRZEZENIE_STAR = (
+    "Star to geometria świecy z długim górnym knotem. "
+    "Sam kształt nie potwierdza odwrócenia trendu."
+)
 
 
 def _liczba(value) -> float | None:
@@ -373,14 +399,130 @@ def jest_objeciem_spadkowym(poprzednia: dict, biezaca: dict) -> bool:
     return biezaca["open"] >= poprzednia["close"] and biezaca["close"] <= poprzednia["open"]
 
 
-def rozpoznaj_formacje(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) -> dict:
-    """Jedna formacja z ostatniej zamkniętej świecy. Objęcie tylko przy ciągłości."""
+def jest_star(swieca: dict) -> bool:
+    """Geometria z długim górnym knotem. Nie potwierdza odwrócenia trendu."""
+    body = _korpus(swieca)
+    if body <= 0:
+        return False
+    upper = _gorny_knot(swieca)
+    lower = _dolny_knot(swieca)
+    return upper + 1e-12 >= PROG_STAR_KNOT * body and lower <= body + 1e-12
+
+
+def jest_inside(poprzednia: dict, biezaca: dict) -> bool:
+    return biezaca["high"] < poprzednia["high"] and biezaca["low"] > poprzednia["low"]
+
+
+def jest_outside(poprzednia: dict, biezaca: dict) -> bool:
+    return biezaca["high"] > poprzednia["high"] and biezaca["low"] < poprzednia["low"]
+
+
+def _poprzednia_ciagla(
+    swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S
+) -> dict | None:
+    """Poprzednia poprawna zamknięta świeca dokładnie o interwał wstecz, albo brak."""
+    if len(swiece) < 2:
+        return None
+    poprzednia = swiece[-2]
+    biezaca = swiece[-1]
+    if not _ciagle(poprzednia, biezaca, interwal_s):
+        return None
+    return poprzednia
+
+
+def rozpoznaj_oznaczenia(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) -> dict:
+    """Dodatkowe oznaczenia bieżącej zamkniętej świecy. Mogą współistnieć z formacją."""
     if not swiece:
         return {
-            "formacja": None,
-            "uzasadnienie": "Brak zamkniętej świecy do oceny formacji. " + OSTRZEZENIE_FORMACJI,
-            "ciagle": False,
+            "oznaczenia": [],
+            "uzasadnienie": (
+                "Brak zamkniętej świecy do oceny dodatkowych oznaczeń. "
+                + OSTRZEZENIE_STAR
+                + " "
+                + OSTRZEZENIE_FORMACJI
+            ),
         }
+    biezaca = swiece[-1]
+    znalezione: list[str] = []
+    uzasadnienia: list[str] = []
+    if jest_star(biezaca):
+        znalezione.append(OZNACZENIE_STAR)
+        uzasadnienia.append(
+            "Star: geometria świecy z długim górnym knotem "
+            "(korpus dodatni, górny knot co najmniej dwukrotnie dłuższy od korpusu, "
+            "dolny knot nie dłuższy od korpusu). "
+            + OSTRZEZENIE_STAR
+        )
+    poprzednia = _poprzednia_ciagla(swiece, interwal_s)
+    if poprzednia is not None:
+        if jest_inside(poprzednia, biezaca):
+            znalezione.append(OZNACZENIE_INSIDE)
+            uzasadnienia.append(
+                "Inside: high bieżącej jest poniżej high poprzedniej, "
+                "a low bieżącej powyżej low poprzedniej, przy ciągłości 5 min."
+            )
+        if jest_outside(poprzednia, biezaca):
+            znalezione.append(OZNACZENIE_OUTSIDE)
+            uzasadnienia.append(
+                "Outside: high bieżącej jest powyżej high poprzedniej, "
+                "a low bieżącej poniżej low poprzedniej, przy ciągłości 5 min."
+            )
+    elif len(swiece) >= 2:
+        uzasadnienia.append(
+            "Inside i outside wykluczone: poprzednia zamknięta świeca nie jest "
+            "oddalona dokładnie o 5 min (luka czasu)."
+        )
+    else:
+        uzasadnienia.append(
+            "Inside i outside wykluczone: brak poprzedniej poprawnej zamkniętej świecy "
+            "oddalonej dokładnie o 5 min."
+        )
+    if not znalezione:
+        uzasadnienia.insert(
+            0,
+            "Brak dodatkowych oznaczeń star, inside i outside.",
+        )
+    uzasadnienia.append(OSTRZEZENIE_FORMACJI)
+    if OZNACZENIE_STAR not in znalezione:
+        uzasadnienia.append(OSTRZEZENIE_STAR)
+    unikalne: list[str] = []
+    widziane: set[str] = set()
+    for nazwa in znalezione:
+        if nazwa in widziane:
+            continue
+        widziane.add(nazwa)
+        unikalne.append(nazwa)
+    return {
+        "oznaczenia": unikalne,
+        "uzasadnienie": " ".join(uzasadnienia),
+    }
+
+
+def _z_oznaczeniami(
+    wynik: dict, swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S
+) -> dict:
+    extra = rozpoznaj_oznaczenia(swiece, interwal_s)
+    wynik["oznaczenia"] = extra["oznaczenia"]
+    wynik["uzasadnienie_oznaczen"] = extra["uzasadnienie"]
+    return wynik
+
+
+def rozpoznaj_formacje(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) -> dict:
+    """Jedna formacja z ostatniej zamkniętej świecy. Objęcie tylko przy ciągłości.
+
+    Dodatkowe oznaczenia star, inside i outside są osobne i mogą współistnieć.
+    Kolejność rozpoznawania formacji głównej zostaje: objęcie, młot, doji.
+    """
+    if not swiece:
+        return _z_oznaczeniami(
+            {
+                "formacja": None,
+                "uzasadnienie": "Brak zamkniętej świecy do oceny formacji. " + OSTRZEZENIE_FORMACJI,
+                "ciagle": False,
+            },
+            swiece,
+            interwal_s,
+        )
     biezaca = swiece[-1]
     ciagle = False
     if len(swiece) >= 2:
@@ -388,63 +530,87 @@ def rozpoznaj_formacje(swiece: list[dict], interwal_s: int = INTERWAL_SWIECY_S) 
         ciagle = _ciagle(poprzednia, biezaca, interwal_s)
         if ciagle:
             if jest_objeciem_wzrostowym(poprzednia, biezaca):
-                return {
-                    "formacja": FORMACJA_OBJECIE_WZROSTOWE,
-                    "uzasadnienie": (
-                        "Objęcie wzrostowe: poprzednia świeca ma close poniżej open, "
-                        "bieżąca ma close powyżej open, a jej korpus pokrywa korpus poprzedniej. "
-                        + OSTRZEZENIE_FORMACJI
-                    ),
-                    "ciagle": True,
-                }
+                return _z_oznaczeniami(
+                    {
+                        "formacja": FORMACJA_OBJECIE_WZROSTOWE,
+                        "uzasadnienie": (
+                            "Objęcie wzrostowe: poprzednia świeca ma close poniżej open, "
+                            "bieżąca ma close powyżej open, a jej korpus pokrywa korpus poprzedniej. "
+                            + OSTRZEZENIE_FORMACJI
+                        ),
+                        "ciagle": True,
+                    },
+                    swiece,
+                    interwal_s,
+                )
             if jest_objeciem_spadkowym(poprzednia, biezaca):
-                return {
-                    "formacja": FORMACJA_OBJECIE_SPADKOWE,
-                    "uzasadnienie": (
-                        "Objęcie spadkowe: poprzednia świeca ma close powyżej open, "
-                        "bieżąca ma close poniżej open, a jej korpus pokrywa korpus poprzedniej. "
-                        + OSTRZEZENIE_FORMACJI
-                    ),
-                    "ciagle": True,
-                }
+                return _z_oznaczeniami(
+                    {
+                        "formacja": FORMACJA_OBJECIE_SPADKOWE,
+                        "uzasadnienie": (
+                            "Objęcie spadkowe: poprzednia świeca ma close powyżej open, "
+                            "bieżąca ma close poniżej open, a jej korpus pokrywa korpus poprzedniej. "
+                            + OSTRZEZENIE_FORMACJI
+                        ),
+                        "ciagle": True,
+                    },
+                    swiece,
+                    interwal_s,
+                )
     if jest_mlotem(biezaca):
-        return {
-            "formacja": FORMACJA_MLOT,
-            "uzasadnienie": (
-                "Młot: korpus dodatni, dolny knot co najmniej dwukrotnie dłuższy od korpusu "
-                "i stanowi co najmniej 60% zakresu, górny knot najwyżej 25% korpusu. "
-                + OSTRZEZENIE_FORMACJI
-            ),
-            "ciagle": ciagle,
-        }
+        return _z_oznaczeniami(
+            {
+                "formacja": FORMACJA_MLOT,
+                "uzasadnienie": (
+                    "Młot: korpus dodatni, dolny knot co najmniej dwukrotnie dłuższy od korpusu "
+                    "i stanowi co najmniej 60% zakresu, górny knot najwyżej 25% korpusu. "
+                    + OSTRZEZENIE_FORMACJI
+                ),
+                "ciagle": ciagle,
+            },
+            swiece,
+            interwal_s,
+        )
     if jest_doji(biezaca):
-        return {
-            "formacja": FORMACJA_DOJI,
-            "uzasadnienie": (
-                "Doji: |close − open| nie przekracza 10% zakresu high − low "
-                "(albo wszystkie ceny są równe). "
-                + OSTRZEZENIE_FORMACJI
-            ),
-            "ciagle": ciagle,
-        }
+        return _z_oznaczeniami(
+            {
+                "formacja": FORMACJA_DOJI,
+                "uzasadnienie": (
+                    "Doji: |close − open| nie przekracza 10% zakresu high − low "
+                    "(albo wszystkie ceny są równe). "
+                    + OSTRZEZENIE_FORMACJI
+                ),
+                "ciagle": ciagle,
+            },
+            swiece,
+            interwal_s,
+        )
     if len(swiece) >= 2 and not ciagle:
-        return {
+        return _z_oznaczeniami(
+            {
+                "formacja": FORMACJA_BRAK,
+                "uzasadnienie": (
+                    "Między świecami jest luka czasu — formacji dwuświecowej nie oceniam. "
+                    "Ostatnia świeca nie spełnia reguł młota ani doji. "
+                    + OSTRZEZENIE_FORMACJI
+                ),
+                "ciagle": False,
+            },
+            swiece,
+            interwal_s,
+        )
+    return _z_oznaczeniami(
+        {
             "formacja": FORMACJA_BRAK,
             "uzasadnienie": (
-                "Między świecami jest luka czasu — formacji dwuświecowej nie oceniam. "
-                "Ostatnia świeca nie spełnia reguł młota ani doji. "
+                "Brak doji, młota i objęcia według jawnych reguł na zamkniętych świecach. "
                 + OSTRZEZENIE_FORMACJI
             ),
-            "ciagle": False,
-        }
-    return {
-        "formacja": FORMACJA_BRAK,
-        "uzasadnienie": (
-            "Brak doji, młota i objęcia według jawnych reguł na zamkniętych świecach. "
-            + OSTRZEZENIE_FORMACJI
-        ),
-        "ciagle": ciagle,
-    }
+            "ciagle": ciagle,
+        },
+        swiece,
+        interwal_s,
+    )
 
 
 def _ohlcv(swieca: dict | None) -> dict | None:
@@ -477,7 +643,9 @@ def _baza_widoku(czas_pobrania_utc: str | None = None) -> dict:
         "czas_zamkniecia_utc": None,
         "ohlcv": None,
         "formacja": None,
+        "oznaczenia": [],
         "uzasadnienie": "",
+        "uzasadnienie_oznaczen": "",
         "powod": "",
         "ciagle": False,
         "nie_jest_sygnalem": True,
@@ -538,7 +706,9 @@ def analizuj_swiece(payload, teraz=None, czas_pobrania_utc: str | None = None) -
     widok["ohlcv"] = _ohlcv(ostatnia)
     widok["czas_zamkniecia_utc"] = ostatnia["czas_zamkniecia_utc"]
     widok["formacja"] = formacja["formacja"]
+    widok["oznaczenia"] = list(formacja.get("oznaczenia") or [])
     widok["uzasadnienie"] = formacja["uzasadnienie"]
+    widok["uzasadnienie_oznaczen"] = formacja.get("uzasadnienie_oznaczen") or ""
     widok["ciagle"] = formacja["ciagle"]
     widok["odrzucone"] = list(przygotowane["odrzucone"])
     widok["luki"] = przygotowane["luki"]
@@ -574,11 +744,21 @@ def stan_agenta(widok: dict) -> tuple[str, str]:
         FORMACJA_OBJECIE_SPADKOWE: "objęcie spadkowe",
         FORMACJA_BRAK: "brak formacji",
     }.get(formacja, "analiza")
+    dodatkowe = [item for item in (widok.get("oznaczenia") or []) if item in OZNACZENIA]
+    dopisek = ""
+    if dodatkowe:
+        dopisek = " Oznaczenia dodatkowe: " + ", ".join(dodatkowe) + "."
+    else:
+        dopisek = " Brak dodatkowych oznaczeń star, inside i outside."
     return (
         "AKTYWNY",
         "Kraken public OHLC SOL/USD 5 min. "
         + etykieta.capitalize()
-        + ". "
+        + "."
+        + dopisek
+        + " "
+        + OSTRZEZENIE_STAR
+        + " "
         + OSTRZEZENIE_FORMACJI,
     )
 

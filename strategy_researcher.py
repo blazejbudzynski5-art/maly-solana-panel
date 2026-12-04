@@ -9,11 +9,14 @@ zsynchronizowanych kwotowań Jupiter, Binance, OKX i Kraken. Brak tej historii
 jest raportowany wprost, bez uzupełniania.
 
 Pierwsza wersja bada formacje Quant Candle (doji, młot, objęcie wzrostowe
-i spadkowe) na już pobranych zamkniętych świecach, tymi samymi regułami.
-Rozpoznawanie używa wyłącznie danych znanych w chwili zamknięcia badanej
-świecy. Późniejsze ceny służą tylko do oceny brutto zmiany ceny po 1, 3
-i 6 świecach (5, 15 i 30 min). Niekompletny horyzont nie jest zerem ani
-stratą. Konfliktów i luk czasu nie uzupełniamy.
+i spadkowe) oraz dodatkowe oznaczenia (star, inside, outside) na już
+pobranych zamkniętych świecach, tymi samymi regułami. Oznaczenia są
+dodatkowe i mogą współistnieć z formacją główną. Każdą obserwację liczymy
+najwyżej raz w obrębie danego oznaczenia. Rozpoznawanie używa wyłącznie
+danych znanych w chwili zamknięcia badanej świecy. Późniejsze ceny służą
+tylko do oceny brutto zmiany ceny po 1, 3 i 6 świecach (5, 15 i 30 min).
+Niekompletny horyzont nie jest zerem ani stratą. Konfliktów i luk czasu
+nie uzupełniamy.
 
 Wynik to zmiana ceny brutto, nie zysk portfela i nie wynik transakcji.
 Poniżej 20 obserwacji jest mała próba. Moduł nie ogłasza najlepszej strategii.
@@ -35,11 +38,17 @@ FORMACJE = (
     quant_candle.FORMACJA_OBJECIE_WZROSTOWE,
     quant_candle.FORMACJA_OBJECIE_SPADKOWE,
 )
+OZNACZENIA = quant_candle.OZNACZENIA
 ETYKIETY_FORMACJI = {
     quant_candle.FORMACJA_DOJI: "doji",
     quant_candle.FORMACJA_MLOT: "młot",
     quant_candle.FORMACJA_OBJECIE_WZROSTOWE: "objęcie wzrostowe",
     quant_candle.FORMACJA_OBJECIE_SPADKOWE: "objęcie spadkowe",
+}
+ETYKIETY_OZNACZEN = {
+    quant_candle.OZNACZENIE_STAR: "star",
+    quant_candle.OZNACZENIE_INSIDE: "inside",
+    quant_candle.OZNACZENIE_OUTSIDE: "outside",
 }
 ZRODLA_LUKI = ("Jupiter", "Binance", "OKX", "Kraken")
 OSTRZEZENIE_WYNIKU = (
@@ -57,8 +66,23 @@ OGRANICZENIA = (
     "Luk czasu i sprzecznych duplikatów nie uzupełniamy.",
     "Wynik to zmiana ceny brutto, nie zysk portfela.",
     "Poniżej 20 zakończonych obserwacji oznaczam małą próbę.",
+    "Star, inside i outside są oznaczeniami dodatkowymi i mogą współistnieć "
+    "z doji, młotem albo objęciem. Ta sama świeca może więc wejść do więcej "
+    "niż jednego zestawu. W obrębie danego oznaczenia każdą obserwację liczę "
+    "najwyżej raz.",
+    "Star to geometria świecy z długim górnym knotem. Sam kształt nie "
+    "potwierdza odwrócenia trendu.",
+    "Inside i outside wymagają poprzedniej poprawnej zamkniętej świecy "
+    "oddalonej dokładnie o 5 min. Luka czasu albo brak poprzedniej świecy "
+    "wyklucza te oznaczenia.",
     "Nie ogłaszam najlepszej strategii na podstawie tych statystyk.",
     "DRY_RUN. WYSLANO_ON_CHAIN=nie. Bez zleceń i bez sterowania Sniperem.",
+)
+NAKLADANIE = (
+    "Formacja główna (doji, młot, objęcie) i oznaczenia dodatkowe (star, inside, "
+    "outside) mogą się nakładać na tej samej świecy. Wyniki nie są rozłączne: "
+    "świeca liczona jako doji może jednocześnie wejść do star albo inside. "
+    "W obrębie jednego oznaczenia ta sama obserwacja liczy się najwyżej raz."
 )
 BRAK_HISTORII_LUK = (
     "brak historii zsynchronizowanych kwotowań Jupiter, Binance, OKX i Kraken"
@@ -136,6 +160,9 @@ def statystyki_zmian(zmiany: list[float]) -> dict:
     if n == 0:
         return {
             "obserwacje": 0,
+            "wzrosty": 0,
+            "spadki": 0,
+            "brak_zmiany": 0,
             "udzial_wzrostow": None,
             "udzial_spadkow": None,
             "udzial_bez_zmiany": None,
@@ -148,6 +175,9 @@ def statystyki_zmian(zmiany: list[float]) -> dict:
     bez = sum(1 for item in zmiany if item == 0)
     return {
         "obserwacje": n,
+        "wzrosty": wzrosty,
+        "spadki": spadki,
+        "brak_zmiany": bez,
         "udzial_wzrostow": wzrosty / n,
         "udzial_spadkow": spadki / n,
         "udzial_bez_zmiany": bez / n,
@@ -263,6 +293,8 @@ def _baza_widoku(czas_analizy_utc: str | None = None) -> dict:
             for horyzont in HORYZONTY_SWIEC
         ],
         "formacje": {},
+        "oznaczenia": {},
+        "nakladanie": NAKLADANIE,
         "baza": {},
         "inwentaryzacja": {},
         "nie_jest_sygnalem": True,
@@ -344,10 +376,20 @@ def zbadaj_formacje(
     zmiany_formacji: dict[str, dict[int, list[float]]] = {
         nazwa: {horyzont: [] for horyzont in HORYZONTY_SWIEC} for nazwa in FORMACJE
     }
+    zmiany_oznaczen: dict[str, dict[int, list[float]]] = {
+        nazwa: {horyzont: [] for horyzont in HORYZONTY_SWIEC} for nazwa in OZNACZENIA
+    }
 
     for indeks in range(len(zamkniete)):
         rozpoznana = rozpoznaj_w_chwili(zamkniete, indeks, interwal_s)
         formacja = rozpoznana.get("formacja")
+        oznaczenia: list[str] = []
+        widziane_oznaczenia: set[str] = set()
+        for nazwa in rozpoznana.get("oznaczenia") or []:
+            if nazwa not in zmiany_oznaczen or nazwa in widziane_oznaczenia:
+                continue
+            widziane_oznaczenia.add(nazwa)
+            oznaczenia.append(nazwa)
         for horyzont in HORYZONTY_SWIEC:
             if not horyzont_kompletny(zamkniete, indeks, horyzont, interwal_s):
                 continue
@@ -357,9 +399,12 @@ def zbadaj_formacje(
             zmiany_bazy[horyzont].append(zmiana)
             if formacja in zmiany_formacji:
                 zmiany_formacji[formacja][horyzont].append(zmiana)
+            for nazwa in oznaczenia:
+                zmiany_oznaczen[nazwa][horyzont].append(zmiana)
 
     baza = {}
     formacje_widok = {}
+    oznaczenia_widok = {}
     for horyzont in HORYZONTY_SWIEC:
         baza[str(horyzont)] = {
             **statystyki_zmian(zmiany_bazy[horyzont]),
@@ -380,10 +425,26 @@ def zbadaj_formacje(
             "etykieta": ETYKIETY_FORMACJI[nazwa],
             "horyzonty": horyzonty,
         }
+    for nazwa in OZNACZENIA:
+        horyzonty = {}
+        for horyzont in HORYZONTY_SWIEC:
+            stats = statystyki_zmian(zmiany_oznaczen[nazwa][horyzont])
+            horyzonty[str(horyzont)] = {
+                **stats,
+                "horyzont_swiec": horyzont,
+                "horyzont_minuty": minuty_horyzontu(horyzont),
+                "porownanie": _porownanie(stats, baza[str(horyzont)]),
+            }
+        oznaczenia_widok[nazwa] = {
+            "etykieta": ETYKIETY_OZNACZEN[nazwa],
+            "horyzonty": horyzonty,
+        }
 
     widok = _baza_widoku(czas)
     widok["inwentaryzacja"] = inwentarz
     widok["formacje"] = formacje_widok
+    widok["oznaczenia"] = oznaczenia_widok
+    widok["nakladanie"] = NAKLADANIE
     widok["baza"] = baza
     widok["poczatek_utc"] = inwentarz["formacje_swiece"]["poczatek_utc"]
     widok["koniec_utc"] = inwentarz["formacje_swiece"]["koniec_utc"]
@@ -423,7 +484,8 @@ def stan_agenta(widok: dict) -> tuple[str, str]:
         "AKTYWNY",
         "Kraken public OHLC SOL/USD 5 min. "
         + str(widok.get("liczba_swiec") or 0)
-        + " zamkniętych świec. Formacje doji, młot, objęcie. To nie jest test strategii luk."
+        + " zamkniętych świec. Formacje doji, młot, objęcie oraz oznaczenia star, inside, outside. "
+        "Oznaczenia mogą się nakładać z formacją. To nie jest test strategii luk."
         + dopisek_luki
         + " "
         + OSTRZEZENIE_WYNIKU,
