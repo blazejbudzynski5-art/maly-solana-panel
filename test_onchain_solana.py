@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -240,6 +241,11 @@ class TestOnchainSolana(unittest.TestCase):
         self.assertNotEqual(widok["czas_bloku_utc"], widok["czas_pobrania_utc"])
         self.assertIn("null", widok["powod_czasu_bloku"])
         self.assertNotIn("zastęp", widok["powod_czasu_bloku"].lower())
+        self.assertEqual(widok["status"], "ok")
+        self.assertNotEqual(widok["status"], "blad_rpc")
+        etykieta, _tekst = onchain_solana.stan_agenta(widok)
+        self.assertEqual(etykieta, "AKTYWNY")
+        self.assertFalse(onchain_solana.czy_blad_czasu_bloku(_rpc(None)))
 
     def test_rozdzielenie_czasu_bloku_i_pobrania(self):
         widok = onchain_solana.zbuduj_widok(
@@ -325,6 +331,163 @@ class TestOnchainSolana(unittest.TestCase):
         self.assertIsNone(widok["czas_bloku_unix"])
         self.assertIn("limit czasu cyklu", widok["powod_czasu_bloku"])
         self.assertEqual(widok["zadania_rpc"], 1)
+        self.assertEqual(widok["status"], "blad_rpc")
+        etykieta, tekst = onchain_solana.stan_agenta(widok)
+        self.assertEqual(etykieta, "BLAD")
+        self.assertNotEqual(etykieta, "AKTYWNY")
+        self.assertIn(str(SLOT), tekst)
+
+    def test_klient_rpc_onchain_nie_ponawia_po_typeerror(self):
+        wywolania = []
+
+        def klient(url, data=None, timeout=1):
+            wywolania.append({"url": url, "data": data, "timeout": timeout})
+            raise TypeError("wewnętrzny błąd klienta")
+
+        with self.assertRaises(TypeError):
+            stanowisko._klient_rpc_onchain(
+                klient, "https://api.mainnet-beta.solana.com", b"{}", 0.4
+            )
+        self.assertEqual(len(wywolania), 1)
+        self.assertEqual(wywolania[0]["data"], b"{}")
+        self.assertAlmostEqual(wywolania[0]["timeout"], 0.4)
+
+        widziane = []
+
+        def tylko_url(url):
+            widziane.append(url)
+            return {"ok": True}
+
+        self.assertEqual(
+            stanowisko._klient_rpc_onchain(
+                tylko_url, "https://rpc.example", b"{}", 0.4
+            ),
+            {"ok": True},
+        )
+        self.assertEqual(widziane, ["https://rpc.example"])
+
+        wywolania.clear()
+        widok = stanowisko.pobierz_onchain_raz(
+            otwieracz=klient, wymus=True, teraz=T0
+        )
+        self.assertEqual(len(wywolania), 1)
+        self.assertEqual(widok["zadania_rpc"], 1)
+        self.assertEqual(widok["status"], "blad_rpc")
+        self.assertIsNone(widok["slot"])
+
+    def test_wolny_odczyt_body_przerywa_w_deadline(self):
+        cialo = json.dumps({"jsonrpc": "2.0", "id": 1, "result": SLOT}).encode()
+        przerwa = 0.08
+        budzet = 0.12
+        self.assertGreater(przerwa * len(cialo), 0.8)
+        kod = inspect.getsource(stanowisko._pobierz_rpc_onchain)
+        self.assertIn("_odczytaj_odpowiedz", kod)
+        self.assertIn("_otwieracz_rpc_onchain", kod)
+        self.assertNotIn("_pobierz_utrzymane", kod)
+        self.assertNotIn("_pobierz_binance", kod)
+        self.assertNotIn("odpowiedz.read(", kod)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(3)
+        port = srv.getsockname()[1]
+        wyslane = {"n": 0}
+
+        def serwer():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(3)
+                conn.recv(65536)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for bajt in cialo:
+                    time.sleep(przerwa)
+                    conn.sendall(b"1\r\n" + bytes([bajt]) + b"\r\n")
+                    wyslane["n"] += 1
+                conn.sendall(b"0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                srv.close()
+
+        watek = threading.Thread(target=serwer, daemon=True)
+        watek.start()
+        t0 = time.monotonic()
+        with self.assertRaises((stanowisko._KoniecCzasu, TimeoutError, URLError)):
+            stanowisko._pobierz_rpc_onchain(
+                f"http://127.0.0.1:{port}/",
+                data=b'{"jsonrpc":"2.0","id":1,"method":"getSlot"}',
+                timeout=budzet,
+            )
+        elapsed = time.monotonic() - t0
+        watek.join(timeout=3)
+        self.assertLess(elapsed, 0.45)
+        self.assertGreater(elapsed, 0.05)
+        self.assertLess(wyslane["n"], len(cialo))
+        self.assertIsNot(
+            stanowisko._otwieracz_rpc_onchain(),
+            stanowisko._otwieracz_http(),
+        )
+
+    def test_blad_drugiego_rpc_zachowuje_slot_i_nie_jest_ok(self):
+        error = {
+            "code": -32004,
+            "message": "Block not available for slot 341197000",
+        }
+        otwieracz, wywolania = self._klient(czas=_rpc(error=error))
+        widok = stanowisko.pobierz_onchain_raz(
+            otwieracz=otwieracz, wymus=True, teraz=T0
+        )
+        self.assertEqual(len(wywolania), 2)
+        self.assertEqual(wywolania[1]["metoda"], "getBlockTime")
+        self.assertEqual(widok["status"], "blad_rpc")
+        self.assertEqual(widok["slot"], SLOT)
+        self.assertIsNone(widok["czas_bloku_unix"])
+        self.assertIn("-32004", widok["powod_czasu_bloku"])
+        self.assertIn("Block not available", widok["powod"])
+        self.assertIn("Block not available", widok["powod_czasu_bloku"])
+        etykieta, tekst = onchain_solana.stan_agenta(widok)
+        self.assertEqual(etykieta, "BLAD")
+        self.assertNotEqual(etykieta, "AKTYWNY")
+        self.assertIn(str(SLOT), tekst)
+        self.assertIn("Block not available", tekst)
+        self.assertTrue(onchain_solana.czy_blad_czasu_bloku(_rpc(error=error)))
+        self.assertFalse(onchain_solana.czy_blad_czasu_bloku(_rpc(None)))
+
+        stanowisko.reset_onchain_solana()
+        wywolania_exc = []
+
+        def drugi_rzuca(url, data=None, timeout=1):
+            del url, timeout
+            wywolania_exc.append(_metoda(data))
+            if _metoda(data) == "getSlot":
+                return _rpc(SLOT)
+            raise URLError("getBlockTime zerwany")
+
+        widok_exc = stanowisko.pobierz_onchain_raz(
+            otwieracz=drugi_rzuca, wymus=True, teraz=T0
+        )
+        self.assertEqual(wywolania_exc, ["getSlot", "getBlockTime"])
+        self.assertEqual(widok_exc["status"], "blad_rpc")
+        self.assertEqual(widok_exc["slot"], SLOT)
+        self.assertIsNone(widok_exc["czas_bloku_unix"])
+        self.assertIn("getBlockTime", widok_exc["powod_czasu_bloku"])
+        etykieta_exc, tekst_exc = onchain_solana.stan_agenta(widok_exc)
+        self.assertEqual(etykieta_exc, "BLAD")
+        self.assertIn(str(SLOT), tekst_exc)
 
     def test_awaria_albo_wolne_rpc_nie_blokuje_porownania_cen(self):
         bramka = threading.Event()

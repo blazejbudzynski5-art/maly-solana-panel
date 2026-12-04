@@ -738,7 +738,7 @@ function renderOnchainSolana(onchain){
   const wiek = onchain.wiek_s == null ? "brak" : plNum(onchain.wiek_s, 1) + " s";
   const powod = onchain.status === "ok"
    ? (onchain.powod_czasu_bloku || "")
-   : (onchain.powod || "brak szczegółu");
+   : (onchain.powod || onchain.powod_czasu_bloku || "brak szczegółu");
   [
    onchain.zrodlo || "brak",
    onchain.commitment || "brak",

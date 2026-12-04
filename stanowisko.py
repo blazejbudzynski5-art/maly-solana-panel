@@ -67,7 +67,7 @@ from pathlib import Path
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from quant_candle import (
     URL_KRAKEN_OHLC,
@@ -1083,7 +1083,7 @@ def _czytaj_tresc_do_deadline(response, koniec: float, limit: int) -> bytes:
             blok = response.read1(min(65536, limit - razem))
         except TimeoutError:
             raise _KoniecCzasu("koniec czasu pobrania") from None
-        except OSError as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             budzik = _budzik_gniazda_dla(sock)
             if (budzik is not None and budzik.odpalony) or time.monotonic() >= koniec:
                 raise _KoniecCzasu("koniec czasu pobrania") from exc
@@ -2463,24 +2463,70 @@ def _moneta_sol_z_pamieci() -> dict | None:
     return None
 
 
+class _PolaczenieHTTPOnchain(http.client.HTTPConnection):
+    """TCP z wspólnym deadline. Osobne od tickerów i OHLC — bez keep-alive puli."""
+
+    def connect(self):
+        self.sock = _gniazdo_tls(self.host, self.port, self.timeout)
+        koniec = _koniec_gniazda.get(self.sock)
+        if koniec is None:
+            koniec = _koniec_pobrania(self.timeout)
+        fd = self.sock.fileno()
+        budzik = _Budzik(fd, koniec)
+        self._maly_budzik = budzik
+        self._maly_koniec = koniec
+        _budzik_gniazda[self.sock] = budzik
+        _koniec_gniazda[self.sock] = koniec
+
+
+class _ObslugaHTTPOnchain(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PolaczenieHTTPOnchain, req)
+
+
+_otwieracz_rpc_onchain_http = None
+
+
+def _otwieracz_rpc_onchain():
+    """Osobny opener. Nie współdzieli gniazda tickerów ani OHLC Krakena."""
+    global _otwieracz_rpc_onchain_http
+    if _otwieracz_rpc_onchain_http is None:
+        _otwieracz_rpc_onchain_http = build_opener(
+            ProxyHandler({}),
+            _ObslugaHTTPOnchain(),
+            _ObslugaTLS(),
+        )
+    return _otwieracz_rpc_onchain_http
+
+
 def _pobierz_rpc_onchain(url: str, data: bytes | None = None, timeout: float = TIMEOUT_ONCHAIN_S):
-    """Osobne połączenie HTTPS. Nie dzieli gniazda ani zamka z tickerami."""
+    """Osobne połączenie. Jeden deadline: DNS, TCP, TLS, nagłówki i całe body."""
+    koniec = _koniec_pobrania(timeout)
+    poprzedni = _ustaw_deadline(koniec)
+    zostalo = max(0.05, koniec - time.monotonic())
     zadanie = Request(
         url,
         data=data,
-        method="POST",
+        method="POST" if data is not None else "GET",
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "MalyPanel/1.0",
         },
     )
-    opener = build_opener(
-        ProxyHandler({}),
-        HTTPSHandler(context=ssl.create_default_context()),
-    )
-    with opener.open(zadanie, timeout=timeout) as odpowiedz:
-        tresc = odpowiedz.read(1_000_000)
+    try:
+        odpowiedz = _otwieracz_rpc_onchain().open(zadanie, timeout=zostalo)
+    except BaseException:
+        _czysc_deadline(poprzedni)
+        raise
+    try:
+        tresc = _odczytaj_odpowiedz(odpowiedz, koniec, limit=1_000_000)
+    finally:
+        _czysc_deadline(poprzedni)
+        try:
+            odpowiedz.close()
+        except Exception:
+            pass
     return json.loads(tresc.decode("utf-8"))
 
 
@@ -2490,42 +2536,61 @@ def _otwieracz_onchain(otwieracz):
     return otwieracz
 
 
-def _klient_rpc_onchain(klient, url: str, body: bytes, timeout: float):
-    """Jedno wywołanie. timeout i data tylko gdy sygnatura je przyjmuje. Bez ponowienia."""
+def _argumenty_klienta_rpc_onchain(klient, url: str, body: bytes, timeout: float):
+    """Dopasowuje data/timeout do sygnatury. Bez wywołania klienta."""
+    args = [url]
+    kwargs: dict = {}
     try:
-        parametry = inspect.signature(klient).parameters
-        nazwy = set(parametry)
-        przyjmuje_var = any(
-            item.kind is inspect.Parameter.VAR_KEYWORD for item in parametry.values()
-        )
-        przyjmuje_var_pos = any(
-            item.kind is inspect.Parameter.VAR_POSITIONAL for item in parametry.values()
-        )
+        parametry = list(inspect.signature(klient).parameters.values())
     except (TypeError, ValueError):
-        nazwy = set()
-        przyjmuje_var = False
-        przyjmuje_var_pos = False
         kod = getattr(klient, "__code__", None)
-        if kod is not None:
-            nazwy = set(kod.co_varnames[: kod.co_argcount])
-            przyjmuje_var = bool(kod.co_flags & 0x08)
-            przyjmuje_var_pos = bool(kod.co_flags & 0x04)
-    kwargs = {}
+        if kod is None:
+            return [url], {"data": body, "timeout": timeout}
+        nazwy = list(kod.co_varnames[: kod.co_argcount])
+        if nazwy and nazwy[0] in ("self", "cls"):
+            nazwy = nazwy[1:]
+        zbior = set(nazwy)
+        przyjmuje_var = bool(kod.co_flags & 0x08)
+        przyjmuje_var_pos = bool(kod.co_flags & 0x04)
+        if "data" in zbior or przyjmuje_var:
+            kwargs["data"] = body
+        elif przyjmuje_var_pos or (len(nazwy) >= 2 and nazwy[1] != "timeout"):
+            args.append(body)
+        if "timeout" in zbior or przyjmuje_var:
+            kwargs["timeout"] = timeout
+        return args, kwargs
+    nazwy = {parametr.name for parametr in parametry}
+    przyjmuje_var = any(
+        parametr.kind is inspect.Parameter.VAR_KEYWORD for parametr in parametry
+    )
+    przyjmuje_var_pos = any(
+        parametr.kind is inspect.Parameter.VAR_POSITIONAL for parametr in parametry
+    )
+    pozycyjne = [
+        parametr
+        for parametr in parametry
+        if parametr.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
     if "data" in nazwy or przyjmuje_var:
         kwargs["data"] = body
+    else:
+        pozostale = pozycyjne[1:]
+        if pozostale and pozostale[0].name != "timeout":
+            args.append(body)
+        elif przyjmuje_var_pos:
+            args.append(body)
     if "timeout" in nazwy or przyjmuje_var:
         kwargs["timeout"] = timeout
-    if kwargs:
-        try:
-            return klient(url, **kwargs)
-        except TypeError:
-            pass
-    if przyjmuje_var_pos or "data" in nazwy:
-        try:
-            return klient(url, body)
-        except TypeError:
-            pass
-    return klient(url)
+    return args, kwargs
+
+
+def _klient_rpc_onchain(klient, url: str, body: bytes, timeout: float):
+    """Jedno wywołanie. Argumenty dopasowane przed wywołaniem. TypeError kończy próbę."""
+    args, kwargs = _argumenty_klienta_rpc_onchain(klient, url, body, timeout)
+    return klient(*args, **kwargs)
 
 
 def _wynik_rpc_onchain(surowe):
@@ -2565,6 +2630,7 @@ def pobierz_onchain_raz(
     czas_payload = None
     blad_cyklu = ""
     slot = None
+    poprzedni_deadline = _ustaw_deadline(koniec)
     try:
         pozostalo = koniec - time.monotonic()
         if pozostalo <= 0:
@@ -2599,6 +2665,8 @@ def pobierz_onchain_raz(
             _bez_sekretu(_blad_pobrania(error)),
             _sekret_coingecko(),
         )
+    finally:
+        _czysc_deadline(poprzedni_deadline)
     pule = _pule_z_pamieci()
     sol = _moneta_sol_z_pamieci()
     widok = onchain_solana.zbuduj_widok(

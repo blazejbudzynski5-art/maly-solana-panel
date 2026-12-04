@@ -200,6 +200,20 @@ def parsuj_slot(payload) -> tuple[int | None, str]:
     return None, "niepoprawny slot: wartość nie jest nieujemną liczbą całkowitą"
 
 
+def czy_blad_czasu_bloku(payload) -> bool:
+    """Błąd getBlockTime. Poprawne result:null to nie błąd RPC."""
+    if payload is None:
+        return True
+    if blad_jsonrpc(payload):
+        return True
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("result") is None:
+        return False
+    czas, _powod = parsuj_czas_bloku(payload)
+    return czas is None
+
+
 def parsuj_czas_bloku(payload) -> tuple[int | None, str]:
     """Unix timestamp albo jawny brak. Null z RPC to brak, nie błąd zastępowany pobraniem."""
     powod = blad_jsonrpc(payload)
@@ -530,6 +544,7 @@ def zbuduj_widok(
         return odswiez_wiek(widok, teraz_unix)
 
     widok["slot"] = slot
+    blad_czasu = False
     if czas_bloku_payload is None:
         widok["czas_bloku_unix"] = None
         widok["czas_bloku_utc"] = None
@@ -538,13 +553,21 @@ def zbuduj_widok(
             if blad_cyklu
             else "brak odpowiedzi getBlockTime — czas bloku pozostaje pusty"
         )
+        blad_czasu = True
     else:
         czas_bloku, powod_czasu = parsuj_czas_bloku(czas_bloku_payload)
         widok["czas_bloku_unix"] = czas_bloku
         widok["czas_bloku_utc"] = _utc(czas_bloku)
         widok["powod_czasu_bloku"] = powod_czasu or ""
-    widok["status"] = STATUS_OK
-    widok["powod"] = ""
+        blad_czasu = czas_bloku is None and czy_blad_czasu_bloku(czas_bloku_payload)
+    if blad_czasu:
+        widok["status"] = STATUS_BLAD
+        widok["powod"] = ukryj_sekret(
+            widok["powod_czasu_bloku"] or blad_cyklu or "błąd getBlockTime"
+        )
+    else:
+        widok["status"] = STATUS_OK
+        widok["powod"] = ""
     return odswiez_wiek(widok, teraz_unix)
 
 
@@ -553,7 +576,11 @@ def stan_agenta(widok: dict) -> tuple[str, str]:
     powod = (widok or {}).get("powod") or ""
     slot = (widok or {}).get("slot")
     if status == STATUS_BLAD:
-        return "BLAD", "Błąd RPC. " + (powod or "Publiczny odczyt getSlot/getBlockTime nie wrócił.")
+        extra = " Slot " + str(slot) + "." if slot is not None else ""
+        detal = powod or (widok or {}).get("powod_czasu_bloku") or (
+            "Publiczny odczyt getSlot/getBlockTime nie wrócił."
+        )
+        return "BLAD", "Błąd RPC." + extra + " " + detal
     if status == STATUS_BRAK:
         return "CZEKA", "Brak danych. " + (powod or "Jeszcze nie pobrano potwierdzonego slotu.")
     if status == STATUS_NIEAKTUALNE:
