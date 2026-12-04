@@ -1,0 +1,393 @@
+import inspect
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import stanowisko
+from stanowisko import (
+    INTERWAL_S,
+    OCENA_CO_S,
+    WERDYKTY_DO_HANDLU,
+    WYSLANO_ON_CHAIN,
+    execution_trader,
+    ocen_shield,
+    scout_ranking,
+    snapshot,
+)
+
+
+MINT_BONK = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+MINT_WIF = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"
+MINT_POPCAT = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr"
+
+
+def _shield_czysty():
+    return ocen_shield({
+        "bazowy": False,
+        "sprawdzono_emisje": True,
+        "mint_authority": None,
+        "freeze_authority": None,
+        "fee_bps": 0,
+        "holders": [{"udzial": 0.04, "konto": "A", "wlasciciel": "Wallet111"}],
+        "lp_locked_pct": 90,
+        "buys": 80,
+        "sells": 20,
+    })
+
+
+def _shield_blokada():
+    return ocen_shield({
+        "bazowy": False,
+        "sprawdzono_emisje": True,
+        "mint_authority": "MintAuthority111",
+        "freeze_authority": None,
+        "holders": [{"udzial": 0.05}],
+        "lp_locked_pct": 100,
+    })
+
+
+def _kandydat(
+    nazwa,
+    mint,
+    *,
+    plynnosc=80.0,
+    dynamika=50.0,
+    przeplywy=70.0,
+    hype=40.0,
+    plynnosc_usd=100_000,
+    zmiana_h1_pct=2.5,
+    buys=70,
+    sells=30,
+    volume_h1=25_000,
+    txns_h1=200,
+    dex="raydium",
+    czas_utc=None,
+    luka=None,
+    shield=None,
+    bazowy=False,
+):
+    return {
+        "nazwa": nazwa,
+        "mint": mint,
+        "bazowy": bazowy,
+        "luka": luka,
+        "wymiary": {
+            "plynnosc": plynnosc,
+            "dynamika": dynamika,
+            "przeplywy": przeplywy,
+            "hype": hype,
+        },
+        "rynek": {
+            "plynnosc_usd": plynnosc_usd,
+            "zmiana_h1_pct": zmiana_h1_pct,
+            "buys": buys,
+            "sells": sells,
+            "volume_h1": volume_h1,
+            "txns_h1": txns_h1,
+            "dex": dex,
+        },
+        "shield": shield if shield is not None else _shield_czysty(),
+        "czas_utc": czas_utc,
+    }
+
+
+class TestScoutRanking(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved = {}
+        for nazwa in ("PANEL_DZIENNIK", "PANEL_PORTFEL"):
+            self._saved[nazwa] = os.environ.get(nazwa)
+        os.environ["PANEL_DZIENNIK"] = str(Path(self._tmp.name) / "uzasadnienia.csv")
+        os.environ["PANEL_PORTFEL"] = str(Path(self._tmp.name) / "portfel.json")
+        stanowisko._dziennik_gotowy = True
+        stanowisko._dziennik.clear()
+        stanowisko._portfel = None
+        stanowisko._portfel_gotowy = False
+        stanowisko._portfel_blad = ""
+        self._monety = list(stanowisko._state.get("monety") or [])
+
+    def tearDown(self):
+        stanowisko._state["monety"] = self._monety
+        for nazwa, wartosc in self._saved.items():
+            if wartosc is None:
+                os.environ.pop(nazwa, None)
+            else:
+                os.environ[nazwa] = wartosc
+        self._tmp.cleanup()
+
+    def test_ranking_wyzej_lepszy_wynik_i_stabilna_kolejnosc(self):
+        slabszy = _kandydat("WIF", MINT_WIF, plynnosc=40, dynamika=20, przeplywy=30, hype=10)
+        lepszy = _kandydat("BONK", MINT_BONK, plynnosc=80, dynamika=50, przeplywy=70, hype=40)
+        ranking = scout_ranking([slabszy, lepszy])
+        self.assertEqual([wiersz["mint"] for wiersz in ranking], [MINT_BONK, MINT_WIF])
+        self.assertEqual(ranking[0]["pozycja"], 1)
+        self.assertEqual(ranking[1]["pozycja"], 2)
+        self.assertAlmostEqual(ranking[0]["wynik"], 60.0)
+        self.assertAlmostEqual(ranking[1]["wynik"], 25.0)
+        self.assertEqual(ranking[0]["nazwa"], "BONK")
+        self.assertIn("Wynik 60,0", ranking[0]["uzasadnienie"])
+        self.assertIn(MINT_BONK, ranking[0]["uzasadnienie"])
+        self.assertEqual(ranking[0]["plynnosc"], 80.0)
+        self.assertEqual(ranking[0]["dynamika"], 50.0)
+        self.assertEqual(ranking[0]["przeplywy"], 70.0)
+        self.assertEqual(ranking[0]["hype"], 40.0)
+        self.assertEqual(ranking[0]["shield"], "CZYSTO")
+        self.assertEqual(ranking[0]["zrodlo"], "raydium")
+        self.assertIsNone(ranking[0]["czas_utc"])
+        self.assertNotIn("Czas danych", ranking[0]["uzasadnienie"])
+
+        rowne_b = _kandydat("BBB", MINT_WIF, plynnosc=80, dynamika=50, przeplywy=70, hype=40)
+        rowne_a = _kandydat("AAA", MINT_BONK, plynnosc=80, dynamika=50, przeplywy=70, hype=40)
+        pierwszy = scout_ranking([rowne_b, rowne_a])
+        drugi = scout_ranking([rowne_a, rowne_b])
+        self.assertEqual([wiersz["mint"] for wiersz in pierwszy], [MINT_BONK, MINT_WIF])
+        self.assertEqual([wiersz["mint"] for wiersz in drugi], [MINT_BONK, MINT_WIF])
+        self.assertEqual([wiersz["nazwa"] for wiersz in pierwszy], ["AAA", "BBB"])
+
+    def test_brak_zera_i_bledne_dane(self):
+        brak = _kandydat(
+            "BRAK",
+            MINT_BONK,
+            plynnosc=0,
+            dynamika=50,
+            przeplywy=70,
+            hype=40,
+            plynnosc_usd=None,
+            dex="",
+            czas_utc="",
+        )
+        zero = _kandydat(
+            "ZERO",
+            MINT_WIF,
+            plynnosc=0,
+            dynamika=0,
+            przeplywy=50,
+            hype=0,
+            plynnosc_usd=0,
+            zmiana_h1_pct=0,
+            buys=0,
+            sells=0,
+            volume_h1=0,
+            txns_h1=0,
+            czas_utc="2026-12-04T00:00:00",
+        )
+        blad = _kandydat(
+            "BLAD",
+            MINT_POPCAT,
+            plynnosc_usd="abc",
+            zmiana_h1_pct=float("nan"),
+            buys=float("inf"),
+            sells=10,
+            volume_h1="x",
+            txns_h1=1,
+        )
+        ranking = scout_ranking([brak, zero, blad])
+        po_mincie = {wiersz["mint"]: wiersz for wiersz in ranking}
+
+        wiersz_brak = po_mincie[MINT_BONK]
+        self.assertEqual(wiersz_brak["plynnosc_stan"], "brak")
+        self.assertIsNone(wiersz_brak["plynnosc"])
+        self.assertNotEqual(wiersz_brak["plynnosc"], 0)
+        self.assertIn("płynność brak", wiersz_brak["uzasadnienie"])
+        self.assertNotIn("płynność 0,0", wiersz_brak["uzasadnienie"])
+        self.assertIsNone(wiersz_brak["zrodlo"])
+        self.assertIsNone(wiersz_brak["czas_utc"])
+        self.assertNotIn("Czas danych", wiersz_brak["uzasadnienie"])
+        self.assertNotIn("Źródło ", wiersz_brak["uzasadnienie"])
+        self.assertAlmostEqual(wiersz_brak["wynik"], 40.0)
+
+        wiersz_zero = po_mincie[MINT_WIF]
+        self.assertEqual(wiersz_zero["plynnosc_stan"], "zero")
+        self.assertEqual(wiersz_zero["plynnosc"], 0.0)
+        self.assertEqual(wiersz_zero["dynamika_stan"], "zero")
+        self.assertEqual(wiersz_zero["hype_stan"], "zero")
+        self.assertIn("płynność 0,0", wiersz_zero["uzasadnienie"])
+        self.assertEqual(wiersz_zero["czas_utc"], "2026-12-04T00:00:00")
+        self.assertIn("Czas danych 2026-12-04T00:00:00", wiersz_zero["uzasadnienie"])
+
+        wiersz_blad = po_mincie[MINT_POPCAT]
+        self.assertEqual(wiersz_blad["plynnosc_stan"], "blad")
+        self.assertIsNone(wiersz_blad["plynnosc"])
+        self.assertEqual(wiersz_blad["dynamika_stan"], "blad")
+        self.assertEqual(wiersz_blad["przeplywy_stan"], "blad")
+        self.assertEqual(wiersz_blad["hype_stan"], "blad")
+        self.assertEqual(wiersz_blad["wynik_stan"], "blad")
+        self.assertIsNone(wiersz_blad["wynik"])
+        self.assertIn("błąd danych", wiersz_blad["uzasadnienie"])
+        self.assertNotIn("Wynik 0,0", wiersz_blad["uzasadnienie"])
+
+        puste_wymiary = scout_ranking([{
+            "nazwa": "PUSTE",
+            "mint": MINT_BONK,
+            "rynek": {},
+            "wymiary": {},
+            "shield": {},
+        }])
+        self.assertEqual(puste_wymiary[0]["wynik_stan"], "brak")
+        self.assertIsNone(puste_wymiary[0]["wynik"])
+        self.assertIn("Wyniku nie uzupełniono z brakujących wymiarów", puste_wymiary[0]["uzasadnienie"])
+        self.assertFalse(puste_wymiary[0]["dopuszczony"])
+
+        self.assertEqual(scout_ranking(["nie-slownik", None, 3]), [])
+        self.assertEqual(scout_ranking(None), [])
+
+    def test_blokada_shield_nie_jest_dopuszczona(self):
+        czysty = _kandydat(
+            "BONK",
+            MINT_BONK,
+            plynnosc=90,
+            dynamika=80,
+            przeplywy=80,
+            hype=70,
+            plynnosc_usd=500_000,
+            zmiana_h1_pct=4,
+            buys=80,
+            sells=20,
+            volume_h1=200_000,
+            luka=0.02,
+        )
+        blokada = _kandydat(
+            "GROZNY",
+            MINT_WIF,
+            plynnosc=99,
+            dynamika=99,
+            przeplywy=99,
+            hype=99,
+            plynnosc_usd=2_000_000,
+            zmiana_h1_pct=8,
+            buys=90,
+            sells=10,
+            volume_h1=800_000,
+            luka=0.03,
+            shield=_shield_blokada(),
+        )
+        ranking = scout_ranking([blokada, czysty])
+        grozny = next(wiersz for wiersz in ranking if wiersz["mint"] == MINT_WIF)
+        bonk = next(wiersz for wiersz in ranking if wiersz["mint"] == MINT_BONK)
+        self.assertEqual(grozny["shield"], "BLOKADA")
+        self.assertFalse(grozny["dopuszczony"])
+        self.assertIn("Nie dopuszczony do handlu", grozny["uzasadnienie"])
+        self.assertNotIn("Dopuszczony do handlu", grozny["uzasadnienie"])
+        self.assertIn("BLOKADA", grozny["uzasadnienie"])
+        self.assertTrue(bonk["dopuszczony"])
+        self.assertIn("Dopuszczony do handlu", bonk["uzasadnienie"])
+        self.assertIn("CZYSTO", WERDYKTY_DO_HANDLU)
+        self.assertNotIn("BLOKADA", WERDYKTY_DO_HANDLU)
+
+        nieznany = _kandydat("NIEZNANY", MINT_POPCAT, shield=ocen_shield({
+            "bazowy": False,
+            "sprawdzono_emisje": False,
+        }))
+        ranking_nieznany = scout_ranking([nieznany])
+        self.assertEqual(ranking_nieznany[0]["shield"], "NIEZNANY")
+        self.assertFalse(ranking_nieznany[0]["dopuszczony"])
+        self.assertIn("Nie dopuszczony do handlu", ranking_nieznany[0]["uzasadnienie"])
+
+    def test_duplikaty_wedlug_mintu(self):
+        pierwszy = _kandydat("PIERWSZY", MINT_BONK, plynnosc=10, dynamika=10, przeplywy=10, hype=10)
+        drugi = _kandydat("DRUGI", MINT_BONK, plynnosc=99, dynamika=99, przeplywy=99, hype=99)
+        inny = _kandydat("WIF", MINT_WIF, plynnosc=20, dynamika=20, przeplywy=20, hype=20)
+        bez_mintu_a = _kandydat("A", "", plynnosc=30, dynamika=30, przeplywy=30, hype=30)
+        bez_mintu_b = _kandydat("B", "", plynnosc=15, dynamika=15, przeplywy=15, hype=15)
+        ranking = scout_ranking([pierwszy, drugi, inny, bez_mintu_a, bez_mintu_b])
+        mints = [wiersz["mint"] for wiersz in ranking]
+        self.assertEqual(mints.count(MINT_BONK), 1)
+        bonk = next(wiersz for wiersz in ranking if wiersz["mint"] == MINT_BONK)
+        self.assertEqual(bonk["nazwa"], "PIERWSZY")
+        self.assertAlmostEqual(bonk["wynik"], 10.0)
+        self.assertEqual(len(ranking), 4)
+        nazwy_bez_mintu = [wiersz["nazwa"] for wiersz in ranking if not wiersz["mint"]]
+        self.assertEqual(sorted(nazwy_bez_mintu), ["A", "B"])
+        self.assertEqual([wiersz["pozycja"] for wiersz in ranking], [1, 2, 3, 4])
+
+    def test_scout_nie_woła_http_i_nie_sklada_zlecen(self):
+        kod = inspect.getsource(scout_ranking)
+        self.assertNotIn("pobierz_json", kod)
+        self.assertNotIn("pobierz_z_naglowkami", kod)
+        self.assertNotIn("urllib", kod)
+        self.assertNotIn("http.client", kod)
+        self.assertNotIn("execution_trader", kod)
+        self.assertNotIn("zapisz_decyzje", kod)
+        self.assertNotIn("otwieracz", kod)
+        self.assertNotIn("decyzja_monety", kod)
+        kod_pliku = Path(stanowisko.__file__).read_text(encoding="utf-8")
+        self.assertIn('str(wiersz.get("moneta") or "") != "SOL"', kod_pliku)
+        self.assertIn("ExecutionTrader obsługuje wyłącznie SOL", kod_pliku)
+        self.assertIn("def scout_ranking(", kod_pliku)
+        self.assertIn("def validator(", kod_pliku)
+        self.assertIn("def risk_engine(", kod_pliku)
+        self.assertEqual(INTERWAL_S, 0.4)
+        self.assertEqual(OCENA_CO_S, 15.0)
+        self.assertEqual(WYSLANO_ON_CHAIN, "nie")
+        self.assertNotIn("send_transaction", kod_pliku)
+        self.assertNotIn('wyslano_on_chain = "tak"', kod_pliku)
+
+        przed = stanowisko._liczniki["pobrania"]
+        przed_jup = stanowisko._liczniki["jupiter_zapytania"]
+        przed_cg = stanowisko._liczniki["coingecko_zapytania"]
+        przed_dziennik = list(stanowisko._dziennik)
+        moneta = _kandydat("BONK", MINT_BONK, luka=0.02, plynnosc_usd=500_000, zmiana_h1_pct=4)
+        ranking = scout_ranking([moneta])
+        self.assertEqual(len(ranking), 1)
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        self.assertEqual(stanowisko._liczniki["jupiter_zapytania"], przed_jup)
+        self.assertEqual(stanowisko._liczniki["coingecko_zapytania"], przed_cg)
+        self.assertEqual(stanowisko._dziennik, przed_dziennik)
+
+    def test_snapshot_ma_scout_i_zostawia_role(self):
+        stanowisko._state["monety"] = [
+            _kandydat("BONK", MINT_BONK, plynnosc_usd=500_000, zmiana_h1_pct=4, luka=0.02),
+            _kandydat("GROZNY", MINT_WIF, shield=_shield_blokada(), plynnosc_usd=500_000, luka=0.02),
+        ]
+        przed = stanowisko._liczniki["pobrania"]
+        widok = snapshot()
+        self.assertEqual(stanowisko._liczniki["pobrania"], przed)
+        nazwy = [agent["nazwa"] for agent in widok["agenci"]]
+        self.assertIn("Scout", nazwy)
+        self.assertIn("Validator", nazwy)
+        self.assertIn("Risk Engine", nazwy)
+        self.assertIn("ExecutionTrader", nazwy)
+        self.assertIn("Portfolio Manager", nazwy)
+        self.assertEqual(nazwy.count("Scout"), 1)
+        scout = next(agent for agent in widok["agenci"] if agent["nazwa"] == "Scout")
+        self.assertEqual(scout["stan"], "AKTYWNY")
+        self.assertIn("Bez zleceń", scout["tekst"])
+        self.assertEqual(len(widok["scout"]), 2)
+        grozny = next(wiersz for wiersz in widok["scout"] if wiersz["mint"] == MINT_WIF)
+        self.assertFalse(grozny["dopuszczony"])
+        self.assertEqual(widok["execution"]["wyslano_on_chain"], "nie")
+        self.assertEqual(widok["portfel"]["wyplaty"], "ZAKAZANE")
+        self.assertEqual(widok["risk"]["udzial_max"], 0.35)
+        self.assertIn("radar", widok)
+        self.assertIn("risk", widok)
+        self.assertIn("dziennik", widok)
+
+        html = Path(stanowisko.__file__).with_name("app.py").read_text(encoding="utf-8")
+        self.assertIn('id="scout"', html)
+        self.assertIn('id="scout-karta"', html)
+        self.assertIn("Scout", html)
+        self.assertIn("DRY_RUN", html)
+        self.assertIn("ExecutionTrader:", html)
+        self.assertIn("Validator:", html)
+        self.assertIn("Risk Engine:", html)
+        self.assertIn("renderScout", html)
+        self.assertIn("plWymiar", html)
+
+        wynik = execution_trader(
+            {
+                "moneta": "BONK",
+                "akcja": "KUP",
+                "status": "ZATWIERDZONA_NIEWYSLANA",
+                "wyslano_on_chain": "nie",
+                "udzial_kapitalu": "0.05",
+                "kwota_usd": "50.00",
+            },
+            czytaj_stan=False,
+        )
+        self.assertFalse(wynik["wykonano"])
+        self.assertIn("wyłącznie SOL", wynik["powod"])
+
+
+if __name__ == "__main__":
+    unittest.main()

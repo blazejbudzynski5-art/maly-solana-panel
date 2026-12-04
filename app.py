@@ -197,13 +197,14 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
 <div class="card" id="risk-karta">Risk Engine: ładowanie limitów.</div>
 <div class="card" id="execution-karta">ExecutionTrader: ładowanie wykonania symulacyjnego.</div>
 <div class="card" id="portfel-karta">Portfolio Manager: ładowanie portfela symulacyjnego.</div>
+<div class="card" id="scout-karta">Scout: ładowanie rankingu kandydatów.</div>
 </div>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -230,6 +231,13 @@ footer{margin:30px 0;color:#94a3b8}
 <thead><tr><th>Moneta</th><th>Luki</th><th>Płynność</th><th>Dynamika</th><th>Przepływy</th><th>Hype</th>
 <th>Emisja</th><th>LP zablok.</th><th>Największy posiadacz</th><th>Honeypot</th><th>Shield</th></tr></thead>
 <tbody id="monety"></tbody></table></div>
+<h2>Scout — ranking kandydatów</h2>
+<p class="muted" id="scout-opis">Ranking z ocen panelu. Zero zostaje zerem. Brak danych zostaje brakiem. Scout nie składa zleceń i nie zmienia strategii. ExecutionTrader nadal obsługuje wyłącznie SOL.</p>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Nazwa</th><th>Mint</th><th>Wynik</th><th>Uzasadnienie</th>
+<th>Płynność</th><th>Dynamika</th><th>Przepływy</th><th>Hype</th>
+<th>Shield</th><th>Źródło</th><th>Czas</th></tr></thead>
+<tbody id="scout"></tbody></table></div>
 <h2>Dziennik uzasadnień</h2>
 <p class="muted">Każda zatwierdzona albo odrzucona decyzja ma uzasadnienie. Zlecenie próbne zostaje w dzienniku ze statusem niewysłanym. Wypłata środków jest zablokowana.</p>
 <div class="scroll"><table>
@@ -384,6 +392,12 @@ function krotko(adres){
  if(text.length < 12) return text;
  return text.slice(0, 4) + "…" + text.slice(-4);
 }
+function plWymiar(item, pole){
+ const stan = item[pole + "_stan"];
+ if(stan === "blad") return "błąd";
+ if(stan === "brak" || (item[pole] == null && stan !== "zero")) return "brak";
+ return plNum(item[pole], 1);
+}
 function renderKontrole(data){
  const radar = data.radar || {};
  const kontrolaDanych = radar.validator || {};
@@ -438,6 +452,11 @@ function renderKontrole(data){
       + ". WYSLANO_ON_CHAIN=" + (portfel.wyslano_on_chain || "nie") + ".");
  }
  renderPortfelTabela(portfel);
+ const scoutKarta = document.getElementById("scout-karta");
+ const scout = data.scout || [];
+ if(scoutKarta){
+  scoutKarta.textContent = "Scout: ranking " + scout.length + " pozycji z danych panelu. Bez zleceń, bez nowych zapytań HTTP. ExecutionTrader nadal obsługuje wyłącznie SOL.";
+ }
 }
 function renderPortfelTabela(portfel){
  const body = document.getElementById("portfel-tabela");
@@ -713,6 +732,39 @@ function renderMonety(rows){
   body.appendChild(tr);
  }
 }
+function renderScout(rows){
+ const body = document.getElementById("scout");
+ if(!body) return;
+ body.replaceChildren();
+ if(!rows || !rows.length){
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 12;
+  td.textContent = "Scout nie ma jeszcze ocenionych monet w panelu. Nie woła HTTP i nie składa zleceń.";
+  tr.appendChild(td);
+  body.appendChild(tr);
+  return;
+ }
+ for(const item of rows){
+  const tr = document.createElement("tr");
+  cell(tr, item.pozycja);
+  cell(tr, item.nazwa || "brak");
+  cell(tr, item.mint || "brak");
+  cell(tr, plWymiar(item, "wynik"));
+  const td = document.createElement("td");
+  td.className = "wrap";
+  td.textContent = item.uzasadnienie || "";
+  tr.appendChild(td);
+  cell(tr, plWymiar(item, "plynnosc"));
+  cell(tr, plWymiar(item, "dynamika"));
+  cell(tr, plWymiar(item, "przeplywy"));
+  cell(tr, plWymiar(item, "hype"));
+  cell(tr, item.shield || "brak");
+  cell(tr, item.zrodlo || "brak");
+  cell(tr, item.czas_utc || "brak");
+  body.appendChild(tr);
+ }
+}
 function renderDziennik(rows){
  const body = document.getElementById("dziennik");
  body.replaceChildren();
@@ -756,6 +808,7 @@ async function refreshDesk(){
   renderPomiar(data.pomiar_swiezosci);
   renderDiagnostyka(data.diagnostyka_pobrania);
   renderMonety(data.monety);
+  renderScout(data.scout);
   renderDziennik(data.dziennik);
   const limity = data.limity || {};
   const box = document.getElementById("werdykt");
