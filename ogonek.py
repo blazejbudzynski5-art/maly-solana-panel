@@ -293,6 +293,22 @@ def _token_ogona(base_id, quote_id, tokeny: dict) -> dict | None:
     return kandydaci[0]
 
 
+def _adres_relacji(ident, tokeny: dict) -> str | None:
+    attributes = tokeny.get(ident) or {}
+    adres = attributes.get("address")
+    return adres if isinstance(adres, str) and adres else None
+
+
+def _cena_ogona(attributes: dict, ogon: dict, base_id, quote_id, tokeny: dict):
+    """Cena strony tokena ogona: base albo quote, nie zawsze base_token_price_usd."""
+    mint = ogon.get("address")
+    if mint == _adres_relacji(quote_id, tokeny):
+        return _liczba_nieujemna(attributes.get("quote_token_price_usd"))
+    if mint == _adres_relacji(base_id, tokeny):
+        return _liczba_nieujemna(attributes.get("base_token_price_usd"))
+    return None
+
+
 def parsuj_trending(payload: dict, minty_skanera: set[str]) -> list[dict]:
     if not isinstance(payload, dict):
         raise ValueError("nie_trending")
@@ -330,7 +346,7 @@ def parsuj_trending(payload: dict, minty_skanera: set[str]) -> list[dict]:
             "mint": mint,
             "nazwa": ogon.get("name") or mint,
             "symbol": ogon.get("symbol") or "",
-            "cena_usd": _liczba_nieujemna(attributes.get("base_token_price_usd")),
+            "cena_usd": _cena_ogona(attributes, ogon, base_id, quote_id, tokeny),
             "plynnosc_usd": _liczba_nieujemna(attributes.get("reserve_in_usd")),
             "wolumen_24h_usd": _liczba_nieujemna(
                 (attributes.get("volume_usd") or {}).get("h24")
@@ -384,15 +400,28 @@ def werdykt(info: dict, *, bazowy: bool) -> dict:
         powody.append(f"top 10 posiadaczy {top10:.1f}%")
     if powody:
         return {"werdykt": "UWAGA", "powody": powody, "zrodlo_werdyktu": "panel"}
-    if info.get("mint_aktywny") is None and info.get("freeze_aktywny") is None and gt is None:
+    braki = []
+    if info.get("mint_aktywny") is None:
+        braki.append("brak mint")
+    if info.get("freeze_aktywny") is None:
+        braki.append("brak freeze")
+    if info.get("honeypot") is None:
+        braki.append("brak honeypot")
+    if info.get("posiadacze") is None:
+        braki.append("brak liczby posiadaczy")
+    if top10 is None:
+        braki.append("brak udziału top 10")
+    if gt is None:
+        braki.append("brak GT Score")
+    if braki:
         return {
             "werdykt": "NIEZNANY",
-            "powody": ["brak mint/freeze i GT Score"],
+            "powody": braki,
             "zrodlo_werdyktu": "panel",
         }
     return {
         "werdykt": "CZYSTO",
-        "powody": ["mint i freeze nieaktywne albo brak ostrzeżeń GT Score i koncentracji"],
+        "powody": ["mint i freeze nieaktywne, honeypot nie, GT Score i koncentracja bez ostrzeżeń"],
         "zrodlo_werdyktu": "panel",
     }
 
@@ -477,9 +506,23 @@ def _szkielet_tokena(spec: dict, czas: datetime, blad: str) -> dict:
     }
 
 
-def _lista_skanera(monety) -> list[dict]:
+def _monety_skanera(monety) -> list:
     if monety is None:
-        monety = monety_ze_skanera()
+        return list(monety_ze_skanera() or [])
+    return list(monety)
+
+
+def _minty_skanera(monety) -> set[str]:
+    """Pełna lista mintów skanera, bez limitu pobieranych tokenów."""
+    widziane = {SOL_MINT}
+    for item in _monety_skanera(monety):
+        mint = (item.get("mint") or "").strip()
+        if mint:
+            widziane.add(mint)
+    return widziane
+
+
+def _lista_skanera(monety) -> list[dict]:
     wynik = [{
         "rola": "odniesienie",
         "nazwa": "SOL",
@@ -490,7 +533,7 @@ def _lista_skanera(monety) -> list[dict]:
         "plynnosc_usd": None,
     }]
     widziane = {SOL_MINT}
-    for item in monety or []:
+    for item in _monety_skanera(monety):
         mint = (item.get("mint") or "").strip()
         if not mint or mint in widziane:
             continue
@@ -587,7 +630,7 @@ def _pobierz(czas: datetime, otwieracz, monety, shield_mapa) -> dict:
     trending = []
     try:
         payload_tr = _pobierz_json(url_trending(), TIMEOUT_S, naglowki, otwieracz)
-        trending = parsuj_trending(payload_tr, {spec["mint"] for spec in specy})
+        trending = parsuj_trending(payload_tr, _minty_skanera(monety))
     except Exception:
         trending = []
     return _opakuj(tokeny, trending, czas)

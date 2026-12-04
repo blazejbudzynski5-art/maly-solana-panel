@@ -85,7 +85,9 @@ def _ceny(mapa):
     }
 
 
-def _trending(mint=BB84, w_skanerze_mint=None):
+def _trending(mint=BB84, w_skanerze_mint=None, base_mint=None, quote_mint=None, name=None):
+    base = base_mint or mint
+    quote = quote_mint or SOL_MINT
     return {
         "data": [
             {
@@ -93,31 +95,36 @@ def _trending(mint=BB84, w_skanerze_mint=None):
                 "type": "pool",
                 "attributes": {
                     "address": PULA_BB84,
-                    "name": "BB84 / SOL",
+                    "name": name or "BB84 / SOL",
                     "base_token_price_usd": "0.00016",
+                    "quote_token_price_usd": "67.99",
                     "reserve_in_usd": "34158.5",
                     "volume_usd": {"h24": "104329.6"},
                 },
                 "relationships": {
-                    "base_token": {"data": {"id": "solana_" + mint, "type": "token"}},
-                    "quote_token": {"data": {"id": "solana_" + SOL_MINT, "type": "token"}},
+                    "base_token": {"data": {"id": "solana_" + base, "type": "token"}},
+                    "quote_token": {"data": {"id": "solana_" + quote, "type": "token"}},
                     "dex": {"data": {"id": "raydium", "type": "dex"}},
                 },
             }
         ],
         "included": [
             {
-                "id": "solana_" + mint,
-                "type": "token",
-                "attributes": {"address": mint, "name": "BB84", "symbol": "BB84"},
-            },
-            {
-                "id": "solana_" + SOL_MINT,
+                "id": "solana_" + base,
                 "type": "token",
                 "attributes": {
-                    "address": SOL_MINT,
-                    "name": "Wrapped SOL",
-                    "symbol": "SOL",
+                    "address": base,
+                    "name": "Wrapped SOL" if base == SOL_MINT else "BB84",
+                    "symbol": "SOL" if base == SOL_MINT else "BB84",
+                },
+            },
+            {
+                "id": "solana_" + quote,
+                "type": "token",
+                "attributes": {
+                    "address": quote,
+                    "name": "Wrapped SOL" if quote == SOL_MINT else "BB84",
+                    "symbol": "SOL" if quote == SOL_MINT else "BB84",
                 },
             },
             {"id": "raydium", "type": "dex", "attributes": {"name": "Raydium"}},
@@ -236,12 +243,74 @@ class OgonekTest(unittest.TestCase):
                 "mint_aktywny": False,
                 "freeze_aktywny": False,
                 "gt_score": 80,
+                "posiadacze": 1200,
                 "top10_pct": 12,
                 "honeypot": False,
             },
             bazowy=False,
         )
         self.assertEqual(czysto["werdykt"], "CZYSTO")
+
+    def test_werdykt_gt80_bez_kontroli_nie_jest_czysto(self):
+        ocena = werdykt(
+            {
+                "gt_score": 80,
+                "mint_aktywny": None,
+                "freeze_aktywny": None,
+                "posiadacze": None,
+                "top10_pct": None,
+                "honeypot": None,
+            },
+            bazowy=False,
+        )
+        self.assertEqual(ocena["werdykt"], "NIEZNANY")
+        self.assertIn("brak mint", ocena["powody"])
+        self.assertIn("brak freeze", ocena["powody"])
+        self.assertIn("brak honeypot", ocena["powody"])
+        self.assertIn("brak liczby posiadaczy", ocena["powody"])
+        self.assertIn("brak udziału top 10", ocena["powody"])
+        self.assertNotEqual(ocena["werdykt"], "CZYSTO")
+
+    def test_trending_cena_quote_dla_sol_bb84(self):
+        payload = _trending(
+            mint=BB84,
+            base_mint=SOL_MINT,
+            quote_mint=BB84,
+            name="SOL / BB84",
+        )
+        payload["data"][0]["attributes"]["base_token_price_usd"] = "67.99"
+        payload["data"][0]["attributes"]["quote_token_price_usd"] = "0.00016"
+        sparsowane = parsuj_trending(payload, set())
+        self.assertEqual(sparsowane[0]["mint"], BB84)
+        self.assertAlmostEqual(sparsowane[0]["cena_usd"], 0.00016)
+        self.assertNotAlmostEqual(sparsowane[0]["cena_usd"], 67.99)
+
+    def test_w_skanerze_pelna_lista_mimo_limitu_pobierania(self):
+        piaty = "FifthMint11111111111111111111111111111111111"
+        monety = [
+            {"nazwa": f"T{i}", "mint": f"Mint{i}11111111111111111111111111111111111"}
+            for i in range(4)
+        ]
+        monety.append({"nazwa": "Fifth", "mint": piaty})
+        self.assertEqual(len(ogonek._lista_skanera(monety)) - 1, ogonek.LIMIT_SKANERA)
+        self.assertIn(piaty, ogonek._minty_skanera(monety))
+        payload = _trending(mint=piaty)
+        payload["included"][0]["attributes"] = {
+            "address": piaty,
+            "name": "Fifth",
+            "symbol": "FIFTH",
+        }
+        sparsowane = parsuj_trending(payload, ogonek._minty_skanera(monety))
+        self.assertTrue(sparsowane[0]["w_skanerze"])
+        self.assertEqual(sparsowane[0]["mint"], piaty)
+        wynik = odczyt(
+            teraz=50,
+            czas=CZAS,
+            otwieracz=self._otwieracz(trending=payload)[0],
+            monety=monety,
+        )
+        self.assertTrue(wynik["trending"][0]["w_skanerze"])
+        self.assertEqual(len(wynik["tokeny"]) - 1, ogonek.LIMIT_SKANERA)
 
     def test_odczyt_skanera_i_trending_poza_skanerem(self):
         qi = "8TiMkgvsrat9tM2esko8zVTt99LZLpefUM4SnZaziXaQ"
@@ -274,6 +343,7 @@ class OgonekTest(unittest.TestCase):
         sparsowane = parsuj_trending(_trending(), {BB84})
         self.assertTrue(sparsowane[0]["w_skanerze"])
         self.assertEqual(sparsowane[0]["mint"], BB84)
+        self.assertAlmostEqual(sparsowane[0]["cena_usd"], 0.00016)
 
     def test_pula_sol_usdc_nie_jest_ogonem(self):
         payload = _trending(mint=USDC_MINT)
