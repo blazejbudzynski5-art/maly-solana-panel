@@ -1,5 +1,5 @@
 {
   "name": "maly-solana-panel",
-  "install": "[ ! -d '/agent/repos/maly-solana-panel' ] || cd '/agent/repos/maly-solana-panel' || exit $?\npython3 -m py_compile app.py network_alert.py network_history.py network_status.py stanowisko.py telegram_status.py zaufanie_ceny.py",
+  "install": "[ ! -d '/agent/repos/maly-solana-panel' ] || cd '/agent/repos/maly-solana-panel' || exit $?\npython3 -m py_compile app.py network_alert.py network_history.py network_status.py stanowisko.py telegram_status.py zaufanie_ceny.py quant_candle.py strategy_researcher.py",
   "start": "[ ! -d '/agent/repos/maly-solana-panel' ] || cd '/agent/repos/maly-solana-panel' || exit $?\nexec python3 app.py"
 }

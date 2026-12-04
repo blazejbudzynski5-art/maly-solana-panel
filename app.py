@@ -197,7 +197,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
@@ -207,6 +207,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="card" id="portfel-karta">Portfolio Manager: ładowanie portfela symulacyjnego.</div>
 <div class="card" id="scout-karta">Scout: ładowanie rankingu kandydatów.</div>
 <div class="card" id="quant-candle-karta">Quant Candle: ładowanie analizy świec Krakena.</div>
+<div class="card" id="strategy-researcher-karta">Strategy Researcher: ładowanie badania historii.</div>
 </div>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -225,6 +226,9 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Quant Candle — świece Kraken SOL/USD</h2>
 <p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
 <div class="card" id="quant-candle-sekcja">Ładowanie analizy świec...</div>
+<h2>Strategy Researcher — badanie historii</h2>
+<p class="muted">Pierwsza wersja bada formacje Quant Candle na zamkniętych świecach Kraken SOL/USD 5 min. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
+<div class="card" id="strategy-researcher-sekcja">Ładowanie badania historii...</div>
 <p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
@@ -458,6 +462,7 @@ function renderKontrole(data){
  }
  renderPortfelTabela(portfel);
  renderQuantCandleKarta(data.quant_candle);
+ renderStrategyResearcherKarta(data.strategy_researcher);
  renderSniper(data.sniper);
  const scoutKarta = document.getElementById("scout-karta");
  const scout = data.scout || [];
@@ -551,6 +556,102 @@ function renderQuantCandle(quant){
   linie.push("Powód niewystarczających danych: " + (quant.powod || "brak szczegółu") + ".");
  }
  linie.push("DRY_RUN. WYSLANO_ON_CHAIN=" + (quant.wyslano_on_chain || "nie") + ". Bez zleceń.");
+ box.textContent = linie.join(" ");
+}
+function etykietaStatusuBadacza(status){
+ if(status === "ok") return "ok";
+ if(status === "brak_danych") return "brak danych";
+ if(status === "blad_pobrania") return "błąd";
+ if(status === "nieaktualne") return "nieaktualne";
+ if(status === "bledne_dane") return "błąd";
+ return status || "brak danych";
+}
+function liniaHoryzontu(stats){
+ stats = stats || {};
+ const n = stats.obserwacje == null ? 0 : stats.obserwacje;
+ const mala = stats.mala_proba ? " mała próba." : "";
+ if(!n){
+  return "zakończone obserwacje: 0 (brak, nie zero)." + mala;
+ }
+ return "zakończone obserwacje: " + n
+  + ". wzrosty " + plPct(stats.udzial_wzrostow)
+  + ", spadki " + plPct(stats.udzial_spadkow)
+  + ", bez zmiany " + plPct(stats.udzial_bez_zmiany)
+  + ". średnia " + plPct(stats.srednia)
+  + ", mediana " + plPct(stats.mediana)
+  + "." + mala;
+}
+function renderStrategyResearcherKarta(badacz){
+ const karta = document.getElementById("strategy-researcher-karta");
+ if(!karta) return;
+ badacz = badacz || {};
+ const status = etykietaStatusuBadacza(badacz.status);
+ const luka = (badacz.inwentaryzacja || {}).strategia_luk || {};
+ karta.textContent = "Strategy Researcher: " + status + ". "
+  + (badacz.powod ? badacz.powod + " " : "")
+  + "Źródło " + (badacz.zrodlo || "Kraken public REST OHLC")
+  + ", para " + (badacz.para || "SOL/USD")
+  + ", interwał " + (badacz.interwal || "5 min")
+  + ", świece " + (badacz.liczba_swiec == null ? "brak" : badacz.liczba_swiec)
+  + ". To nie jest test strategii luk. "
+  + (luka.powod ? "Luka: " + luka.powod + ". " : "")
+  + "Zmiana ceny brutto, nie zysk portfela. Bez zleceń, bez sterowania Sniperem. "
+  + "WYSLANO_ON_CHAIN=" + (badacz.wyslano_on_chain || "nie") + ".";
+}
+function renderStrategyResearcher(badacz){
+ const box = document.getElementById("strategy-researcher-sekcja");
+ if(!box) return;
+ badacz = badacz || {};
+ const status = etykietaStatusuBadacza(badacz.status);
+ const inw = badacz.inwentaryzacja || {};
+ const swiece = inw.formacje_swiece || {};
+ const luka = inw.strategia_luk || {};
+ const linie = [
+  "Źródło: " + (badacz.zrodlo || swiece.zrodlo || "brak") + ". " + (badacz.zrodlo_opis || "To nie są świece puli DEX."),
+  "Para: " + (badacz.para || "SOL/USD") + ", interwał " + (badacz.interwal || "5 min") + ".",
+  "Początek próby: " + (badacz.poczatek_utc || "brak") + ".",
+  "Koniec próby: " + (badacz.koniec_utc || "brak") + ".",
+  "Liczba świec: " + (badacz.liczba_swiec == null ? "brak" : badacz.liczba_swiec) + ".",
+  "Czas analizy: " + (badacz.czas_analizy_utc || "brak") + ".",
+  "Status: " + status + "."
+ ];
+ if(badacz.status === "brak_danych"){
+  linie.push("Brak danych: " + (badacz.powod || "brak zamkniętych świec do badania") + ".");
+ }else if(badacz.status === "blad_pobrania" || badacz.status === "bledne_dane"){
+  linie.push("Błąd: " + (badacz.powod || "błąd danych świec") + ".");
+ }else if(badacz.status === "nieaktualne"){
+  linie.push("Nieaktualne dane: " + (badacz.powod || "ostatnia świeca jest za stara") + ".");
+ }
+ linie.push("Badanie formacji: " + (swiece.uwaga || "zamknięte świece Kraken SOL/USD 5 min.") + ".");
+ linie.push("Strategia luk: " + (luka.powod || "brak historii zsynchronizowanych kwotowań") + ".");
+ const braki = luka.braki || [];
+ if(braki.length){
+  linie.push("Konkretny brak: " + braki.join("; ") + ".");
+ }
+ const formacje = badacz.formacje || {};
+ const baza = badacz.baza || {};
+ const kolejnosc = ["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe"];
+ for(const klucz of kolejnosc){
+  const pozycja = formacje[klucz] || {};
+  const horyzonty = pozycja.horyzonty || {};
+  linie.push("Formacja " + (pozycja.etykieta || etykietaFormacji(klucz) || klucz) + ":");
+  for(const h of ["1", "3", "6"]){
+   const stats = horyzonty[h] || {};
+   const por = stats.porownanie || {};
+   const minuty = stats.horyzont_minuty == null ? (Number(h) * 5) : stats.horyzont_minuty;
+   linie.push(" " + h + " świec (" + minuty + " min): " + liniaHoryzontu(stats)
+    + " Baza wszystkich kwalifikujących się świec: obserwacje "
+    + (por.obserwacje_bazy == null ? (baza[h] && baza[h].obserwacje != null ? baza[h].obserwacje : "brak") : por.obserwacje_bazy)
+    + ", średnia " + plPct(por.srednia_bazy)
+    + ", mediana " + plPct(por.mediana_bazy)
+    + ", różnica średnich " + plPct(por.roznica_srednich) + ".");
+  }
+ }
+ const ograniczenia = badacz.ograniczenia || [];
+ if(ograniczenia.length){
+  linie.push("Ograniczenia: " + ograniczenia.join(" ") + ".");
+ }
+ linie.push("DRY_RUN. WYSLANO_ON_CHAIN=" + (badacz.wyslano_on_chain || "nie") + ". Bez zleceń. Nie steruje Sniperem.");
  box.textContent = linie.join(" ");
 }
 function renderPortfelTabela(portfel){
@@ -900,6 +1001,7 @@ async function refreshDesk(){
   renderAgenci(data.agenci);
   renderKontrole(data);
   renderQuantCandle(data.quant_candle);
+  renderStrategyResearcher(data.strategy_researcher);
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
   renderDiagnostyka(data.diagnostyka_pobrania);
