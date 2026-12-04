@@ -6,12 +6,16 @@ from network_history import zapisz_stan, pobierz_historie
 from network_alert import obsluz_alert_sieci
 from stanowisko import snapshot, start, zablokuj_wyplate, zlecenie_probne
 from zaufanie_ceny import odczyt as odczyt_zaufania
+from zdrowie import widok_zdrowia
+from raport import odpowiedz_http
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 
 def _from_env(name, default):
@@ -35,6 +39,12 @@ def _port_from_env(name, default):
 BASE = Path(_from_env("PANEL_BASE_DIR", "/home/maly/trading-bots/solana-scanner"))
 HOST = _from_env("PANEL_HOST", "127.0.0.1")
 PORT = _port_from_env("PANEL_PORT", 8766)
+_START_MONO = time.monotonic()
+
+
+def widok_health():
+    """Wiek cen i czas działania. Bez kluczy, tokenów i wartości ze środowiska."""
+    return widok_zdrowia(time.monotonic() - _START_MONO)
 
 SERVICES = {
     "Scanner V2": "solana-v2.service",
@@ -1379,9 +1389,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        czesci = urlsplit(self.path)
+        path = czesci.path
         if path == "/":
             self._write(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/health":
+            body = json.dumps(widok_health(), ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+        elif path == "/raport":
+            kod, typ, tresc = odpowiedz_http(czesci.query)
+            self._write(kod, tresc.encode("utf-8"), typ)
         elif path == "/api/data":
             body = json.dumps(get_data(), ensure_ascii=False).encode("utf-8")
             self._write(200, body, "application/json; charset=utf-8")

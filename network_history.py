@@ -1,12 +1,16 @@
-
 import csv
 from datetime import datetime, timezone
-from pathlib import Path
 
-PLIK = Path.home() / "maly-solana-panel/historia/awarie_sieci.csv"
+from sciezki import katalog_historia
+
+
+def plik_awarii():
+    return katalog_historia() / "awarie_sieci.csv"
+
 
 def zapisz_stan(dane):
-    PLIK.parent.mkdir(parents=True, exist_ok=True)
+    plik = plik_awarii()
+    plik.parent.mkdir(parents=True, exist_ok=True)
 
     teraz = datetime.now(timezone.utc).isoformat(timespec="seconds")
     dziala = (
@@ -18,17 +22,17 @@ def zapisz_stan(dane):
     stan = "OK" if dziala else "AWARIA"
     poprzedni = None
 
-    if PLIK.exists():
-        with PLIK.open("r", encoding="utf-8", newline="") as f:
+    if plik.exists():
+        with plik.open("r", encoding="utf-8", newline="") as f:
             for wiersz in csv.DictReader(f):
                 poprzedni = wiersz.get("stan")
 
     if stan == poprzedni:
         return
 
-    nowy = not PLIK.exists() or PLIK.stat().st_size == 0
+    nowy = not plik.exists() or plik.stat().st_size == 0
 
-    with PLIK.open("a", encoding="utf-8", newline="") as f:
+    with plik.open("a", encoding="utf-8", newline="") as f:
         pola = ["czas_utc", "stan", "dns", "api", "http", "blad"]
         writer = csv.DictWriter(f, fieldnames=pola)
 
@@ -45,8 +49,9 @@ def zapisz_stan(dane):
         })
 
 def pobierz_historie(limit=30):
-    if not PLIK.exists():
+    plik = plik_awarii()
+    if not plik.exists():
         return []
 
-    with PLIK.open("r", encoding="utf-8", newline="") as f:
+    with plik.open("r", encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))[-limit:]

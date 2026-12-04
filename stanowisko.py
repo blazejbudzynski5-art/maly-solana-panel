@@ -2812,16 +2812,27 @@ def pobierz_ceny_raz(otwieracz=None, timeout: float = 0.8) -> dict[str, dict]:
     return {item["zrodlo"]: item for item in wyniki}
 
 
-def _do_sygnalu(zrodlo: dict, teraz: float) -> tuple[bool, float | None]:
+def _do_sygnalu(zrodlo: dict, teraz: float, prog_s: float | None = None) -> tuple[bool, float | None]:
+    """Świeża cena: dodatnia, bez błędu, nie starsza niż próg.
+
+    Domyślny próg to SWIEZOSC_S (2,5 s). CoinGecko w /health podaje własny interwał.
+    """
+    prog = SWIEZOSC_S if prog_s is None else prog_s
     cena = zrodlo.get("cena")
     if not _cena_ok(cena):
         cena = None
     pobrano = zrodlo.get("pobrano")
     wiek = None if pobrano is None or cena is None else teraz - pobrano
+    prog_ok = (
+        isinstance(prog, (int, float))
+        and not isinstance(prog, bool)
+        and math.isfinite(prog)
+    )
     nadaje = (
         cena is not None
         and wiek is not None
-        and wiek <= SWIEZOSC_S
+        and prog_ok
+        and wiek <= prog
         and not zrodlo.get("nieudane")
         and not zrodlo.get("blad")
     )
@@ -6313,6 +6324,15 @@ def _obsluz_decyzje_sol(decyzja: dict | None) -> dict | None:
     return wynik
 
 
+def _sprawdz_rozjazd() -> None:
+    """Alert rozjazdu po porównaniu. Awaria Telegrama nie wchodzi w te 400 ms."""
+    try:
+        import rozjazd
+        rozjazd.po_porownaniu()
+    except Exception:
+        return
+
+
 def _petla_cen() -> None:
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -6324,6 +6344,7 @@ def _petla_cen() -> None:
                 _ustaw_agenta("Radar", "BLAD", _blad_pobrania(error))
         # Jedyna ścieżka fillu: zapisz_decyzje, potem execution_trader. Bez równoległego zlecenia.
         _obsluz_decyzje_sol(decyzja)
+        _sprawdz_rozjazd()
         zostalo = INTERWAL_S - (time.monotonic() - t0)
         if zostalo > 0 and _stop.wait(zostalo):
             return
