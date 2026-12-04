@@ -406,6 +406,15 @@ def odczyt(*, teraz: float | None = None, czas: datetime | None = None, otwierac
         return _odczyt(teraz=teraz, czas=czas, otwieracz=otwieracz)
 
 
+def odczyt_pamieci() -> dict | None:
+    """Kopia pamięci podręcznej pul. Bez HTTP, także gdy wpis jest stary."""
+    with _lock:
+        zapis = _pamiec.get("wynik")
+        if not isinstance(zapis, dict):
+            return None
+        return _kopia_odczytu(zapis, True)
+
+
 def _pobierz_siec(url: str, timeout: float, naglowki: dict) -> tuple[int, bytes]:
     zadanie = Request(
         url,

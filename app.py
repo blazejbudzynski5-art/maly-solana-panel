@@ -197,7 +197,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
@@ -208,6 +208,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="card" id="scout-karta">Scout: ładowanie rankingu kandydatów.</div>
 <div class="card" id="quant-candle-karta">Quant Candle: ładowanie analizy świec Krakena.</div>
 <div class="card" id="strategy-researcher-karta">Strategy Researcher: ładowanie badania historii.</div>
+<div class="card" id="onchain-solana-karta">On-chain Solana: ładowanie odczytu sieci.</div>
 </div>
 <div class="cards" id="agenci"></div>
 <div class="card" id="werdykt">Ładowanie stanowiska...</div>
@@ -229,6 +230,24 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Strategy Researcher — badanie historii</h2>
 <p class="muted">Pierwsza wersja bada formacje Quant Candle na zamkniętych świecach Kraken SOL/USD 5 min. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
 <div class="card" id="strategy-researcher-sekcja">Ładowanie badania historii...</div>
+<h2>On-chain Solana — sieć i pule</h2>
+<p class="muted">Publiczny JSON-RPC mainnet-beta: getSlot (commitment confirmed) i getBlockTime. Bez portfela, podpisu i klucza API. Najwyżej dwa żądania na cykl, nie częściej niż co 60 s, z limitem czasu. Brak czasu bloku zostaje brakiem — nie zastępuje go czas pobrania. Wiek liczy się od czasu pobrania. Natywne SOL, mint WSOL i adres puli są osobnymi bytami. Kontekst pul pochodzi z pamięci podręcznej; ten agent nie pobiera zakładki ani CoinGecko. To kontekst analityczny, nie zgoda na handel. DRY_RUN, WYSLANO_ON_CHAIN=nie.</p>
+<div class="card" id="onchain-solana-opis">Ładowanie odczytu sieci...</div>
+<div class="scroll"><table>
+<thead><tr>
+<th>Źródło</th><th>Potwierdzenie</th><th>Slot</th><th>Czas bloku</th>
+<th>Czas pobrania</th><th>Wiek</th><th>Status</th><th>Powód</th>
+</tr></thead>
+<tbody id="onchain-siec"></tbody>
+</table></div>
+<div class="scroll"><table>
+<thead><tr>
+<th>Rodzaj</th><th>Adres</th><th>Para</th><th>Źródło</th>
+<th>Płynność</th><th>Czas danych</th><th>Powód</th>
+</tr></thead>
+<tbody id="onchain-pule"></tbody>
+</table></div>
+<p class="muted" id="onchain-regula"></p>
 <p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
@@ -463,6 +482,7 @@ function renderKontrole(data){
  renderPortfelTabela(portfel);
  renderQuantCandleKarta(data.quant_candle);
  renderStrategyResearcherKarta(data.strategy_researcher);
+ renderOnchainSolanaKarta(data.onchain_solana);
  renderSniper(data.sniper);
  const scoutKarta = document.getElementById("scout-karta");
  const scout = data.scout || [];
@@ -653,6 +673,118 @@ function renderStrategyResearcher(badacz){
  }
  linie.push("DRY_RUN. WYSLANO_ON_CHAIN=" + (badacz.wyslano_on_chain || "nie") + ". Bez zleceń. Nie steruje Sniperem.");
  box.textContent = linie.join(" ");
+}
+function etykietaStatusuOnchain(status){
+ if(status === "ok") return "ok";
+ if(status === "brak_danych") return "brak danych";
+ if(status === "blad_rpc") return "błąd RPC";
+ if(status === "nieaktualne") return "nieaktualne";
+ return status || "brak danych";
+}
+function etykietaRodzajuOnchain(rodzaj){
+ if(rodzaj === "natywny_sol") return "natywne SOL";
+ if(rodzaj === "mint_wsol") return "mint WSOL";
+ if(rodzaj === "adres_puli") return "adres puli";
+ return rodzaj || "brak";
+}
+function renderOnchainSolanaKarta(onchain){
+ const karta = document.getElementById("onchain-solana-karta");
+ if(!karta) return;
+ onchain = onchain || {};
+ const status = etykietaStatusuOnchain(onchain.status);
+ karta.textContent = "On-chain Solana: " + status + ". "
+  + (onchain.powod ? onchain.powod + " " : "")
+  + "Źródło " + (onchain.zrodlo || "Solana RPC publiczny odczyt")
+  + ", potwierdzenie " + (onchain.commitment || "confirmed")
+  + ", slot " + (onchain.slot == null ? "brak" : onchain.slot)
+  + ", czas bloku " + (onchain.czas_bloku_utc || "brak")
+  + ". Kontekst analityczny, bez zgody na handel. "
+  + "WYSLANO_ON_CHAIN=" + (onchain.wyslano_on_chain || "nie") + ".";
+}
+function renderOnchainSolana(onchain){
+ const opis = document.getElementById("onchain-solana-opis");
+ const siec = document.getElementById("onchain-siec");
+ const pule = document.getElementById("onchain-pule");
+ const regula = document.getElementById("onchain-regula");
+ onchain = onchain || {};
+ const status = etykietaStatusuOnchain(onchain.status);
+ if(opis){
+  const linie = [
+   "Źródło: " + (onchain.zrodlo || "brak") + " (" + (onchain.zrodlo_adres || "brak hosta") + ").",
+   (onchain.zrodlo_opis || "Publiczny odczyt JSON-RPC."),
+   "Potwierdzenie: " + (onchain.commitment || "confirmed") + ".",
+   onchain.commitment_uwaga || "",
+   "Żądania w cyklu: " + (onchain.zadania_rpc == null ? "brak" : onchain.zadania_rpc)
+    + " / " + (onchain.max_zadan_rpc == null ? 2 : onchain.max_zadan_rpc)
+    + " (metody: " + ((onchain.metody || []).join(", ") || "brak") + ").",
+   "Limit czasu cyklu: " + (onchain.timeout_cyklu_s == null ? "2,2" : onchain.timeout_cyklu_s) + " s, bez ponowień."
+  ];
+  if(onchain.status === "brak_danych"){
+   linie.push("Brak danych: " + (onchain.powod || "jeszcze nie pobrano potwierdzonego slotu") + ".");
+  }else if(onchain.status === "blad_rpc"){
+   linie.push("Błąd RPC: " + (onchain.powod || "publiczny odczyt nie wrócił") + ".");
+  }else if(onchain.status === "nieaktualne"){
+   linie.push("Nieaktualne dane: " + (onchain.powod || "wiek od czasu pobrania przekroczył próg") + ".");
+  }
+  if(!onchain.czas_bloku_utc){
+   linie.push("Czas bloku: brak. " + (onchain.powod_czasu_bloku || "nie zastępuję go czasem pobrania") + ".");
+  }
+  linie.push("DRY_RUN. WYSLANO_ON_CHAIN=" + (onchain.wyslano_on_chain || "nie") + ". Bez zgody na handel i bez nowej blokady.");
+  opis.textContent = linie.filter(Boolean).join(" ");
+ }
+ if(siec){
+  siec.replaceChildren();
+  const tr = document.createElement("tr");
+  const wiek = onchain.wiek_s == null ? "brak" : plNum(onchain.wiek_s, 1) + " s";
+  const powod = onchain.status === "ok"
+   ? (onchain.powod_czasu_bloku || "")
+   : (onchain.powod || "brak szczegółu");
+  [
+   onchain.zrodlo || "brak",
+   onchain.commitment || "brak",
+   onchain.slot == null ? "brak" : String(onchain.slot),
+   onchain.czas_bloku_utc || "brak",
+   onchain.czas_pobrania_utc || "brak",
+   wiek,
+   status,
+   powod || (onchain.status === "ok" ? "dane w progu aktualności" : "brak szczegółu")
+  ].forEach(function(wartosc){ cell(tr, wartosc); });
+  siec.appendChild(tr);
+ }
+ if(pule){
+  pule.replaceChildren();
+  const wiersze = ((onchain.kontekst_pul || {}).wiersze) || [];
+  if(!wiersze.length){
+   const tr = document.createElement("tr");
+   const td = document.createElement("td");
+   td.colSpan = 7;
+   td.textContent = ((onchain.kontekst_pul || {}).braki || []).join("; ")
+    || "brak kontekstu pul w pamięci podręcznej — ten agent nie pobiera pul";
+   tr.appendChild(td);
+   pule.appendChild(tr);
+  }else{
+   for(const wiersz of wiersze){
+    const tr = document.createElement("tr");
+    [
+     etykietaRodzajuOnchain(wiersz.rodzaj) + (wiersz.etykieta ? " · " + wiersz.etykieta : ""),
+     wiersz.adres || "brak",
+     wiersz.para || "brak",
+     wiersz.zrodlo || "brak",
+     wiersz.plynnosc_usd == null ? "brak" : plNum(wiersz.plynnosc_usd, 2),
+     wiersz.czas_danych_utc || "brak",
+     wiersz.powod || "brak"
+    ].forEach(function(wartosc){ cell(tr, wartosc); });
+    pule.appendChild(tr);
+   }
+  }
+ }
+ if(regula){
+  const braki = ((onchain.kontekst_pul || {}).braki) || [];
+  regula.textContent = (onchain.regula_aktualnosci || "")
+   + (braki.length ? " Braki pul: " + braki.join("; ") + "." : "")
+   + " Natywne SOL, mint WSOL i adres puli są rozdzielone. "
+   + "Agent nie ogłasza honeypotu, kontroli holderów ani uprawnień, których te dane nie potwierdzają.";
+ }
 }
 function renderPortfelTabela(portfel){
  const body = document.getElementById("portfel-tabela");
@@ -1002,6 +1134,7 @@ async function refreshDesk(){
   renderKontrole(data);
   renderQuantCandle(data.quant_candle);
   renderStrategyResearcher(data.strategy_researcher);
+  renderOnchainSolana(data.onchain_solana);
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
   renderDiagnostyka(data.diagnostyka_pobrania);
@@ -1018,6 +1151,7 @@ async function refreshDesk(){
    " | Jupiter " + (data.jupiter_co_ms ?? "brak") + " ms" +
    " | CoinGecko " + (data.coingecko_co_ms ?? "brak") + " ms" +
    " | świece " + (data.swiece_co_ms ?? "brak") + " ms" +
+   " | on-chain " + (data.onchain_co_ms ?? "brak") + " ms" +
    " | takt " + (data.cykl_ms ?? "brak") + " ms" +
    " | kapitał " + plNum(data.kapital_usd, 2) + " USD" +
    " | wypłaty " + (limity.wyplaty || "ZAKAZANE") +
