@@ -60,6 +60,22 @@ def _normalna(t, close):
     return _wiersz(t, close - 0.4, close + 0.6, close - 0.5, close)
 
 
+def _star(t, close=100.0):
+    return _wiersz(t, close, close + 3, close - 0.5, close + 1)
+
+
+def _doji_star(t, close=100.0):
+    return _wiersz(t, close, close + 0.5, close - 0.005, close + 0.01)
+
+
+def _inside_para(t):
+    return _wiersz(t, 10, 12, 8, 11), _wiersz(t + DT, 10.2, 11.5, 8.5, 10.8)
+
+
+def _outside_para(t):
+    return _wiersz(t, 10, 12, 8, 11), _wiersz(t + DT, 9, 13, 7, 12)
+
+
 def _zamkniete(wiersze, teraz=None):
     teraz = T0 + 40 * DT if teraz is None else teraz
     return quant_candle.przygotuj_zamkniete(wiersze, teraz=teraz, usun_ostatnia=False)["swiece"]
@@ -501,6 +517,10 @@ class TestStrategyResearcher(unittest.TestCase):
         self.assertIn('id="scout-karta"', html)
         self.assertIn('id="sniper-karta"', html)
         self.assertIn('id="quant-candle-karta"', html)
+        self.assertIn('["star", "inside", "outside"]', html)
+        self.assertIn("Oznaczenie", html)
+        self.assertIn("nakładać", html)
+        self.assertIn("Horyzont", html)
         kod = Path(stanowisko.__file__).read_text(encoding="utf-8") + html
         self.assertNotIn("send_transaction", kod)
         self.assertNotIn("sign_transaction", kod)
@@ -535,7 +555,181 @@ class TestStrategyResearcher(unittest.TestCase):
         badacz = stanowisko.widok_strategy_researcher()
         self.assertEqual(badacz["status"], "blad_pobrania")
         self.assertEqual(badacz["formacje"], {})
+        self.assertEqual(badacz["oznaczenia"], {})
         self.assertIsNone(badacz["baza"].get("1", {}).get("srednia") if badacz["baza"] else None)
+
+    def test_oznaczenia_star_inside_outside_po_1_3_6_z_kontrola_ciaglosci(self):
+        wiersze = [_star(T0, 100)] + [_normalna(T0 + i * DT, 101 + i) for i in range(1, 8)]
+        swiece = _zamkniete(wiersze)
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece, 0)["formacja"], "brak")
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(swiece, 0)["oznaczenia"], ["star"])
+        widok = strategy_researcher.zbadaj_formacje(swiece)
+        star = widok["oznaczenia"]["star"]["horyzonty"]
+        start = swiece[0]["close"]
+        self.assertEqual(star["1"]["horyzont_minuty"], 5)
+        self.assertEqual(star["3"]["horyzont_minuty"], 15)
+        self.assertEqual(star["6"]["horyzont_minuty"], 30)
+        self.assertEqual(star["1"]["obserwacje"], 1)
+        self.assertEqual(star["3"]["obserwacje"], 1)
+        self.assertEqual(star["6"]["obserwacje"], 1)
+        self.assertEqual(star["1"]["wzrosty"], 1)
+        self.assertEqual(star["1"]["spadki"], 0)
+        self.assertEqual(star["1"]["brak_zmiany"], 0)
+        self.assertAlmostEqual(star["1"]["srednia"], (swiece[1]["close"] - start) / start)
+        self.assertAlmostEqual(star["3"]["srednia"], (swiece[3]["close"] - start) / start)
+        self.assertAlmostEqual(star["6"]["srednia"], (swiece[6]["close"] - start) / start)
+        self.assertEqual(star["1"]["porownanie"]["obserwacje_bazy"], widok["baza"]["1"]["obserwacje"])
+        self.assertTrue(star["1"]["mala_proba"])
+
+        inside_a, inside_b = _inside_para(T0)
+        inside_wiersze = [inside_a, inside_b] + [
+            _normalna(T0 + i * DT, 12 + i) for i in range(2, 9)
+        ]
+        inside_swiece = _zamkniete(inside_wiersze)
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(inside_swiece, 1)["oznaczenia"], ["inside"]
+        )
+        inside_widok = strategy_researcher.zbadaj_formacje(inside_swiece)
+        inside_h = inside_widok["oznaczenia"]["inside"]["horyzonty"]
+        self.assertEqual(inside_h["1"]["obserwacje"], 1)
+        self.assertEqual(inside_h["3"]["obserwacje"], 1)
+        self.assertEqual(inside_h["6"]["obserwacje"], 1)
+
+        outside_a, outside_b = _outside_para(T0)
+        outside_wiersze = [outside_a, outside_b] + [
+            _normalna(T0 + i * DT, 14 + i) for i in range(2, 9)
+        ]
+        outside_swiece = _zamkniete(outside_wiersze)
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(outside_swiece, 1)["oznaczenia"], ["outside"]
+        )
+        outside_widok = strategy_researcher.zbadaj_formacje(outside_swiece)
+        outside_h = outside_widok["oznaczenia"]["outside"]["horyzonty"]
+        self.assertEqual(outside_h["1"]["obserwacje"], 1)
+        self.assertEqual(outside_h["3"]["obserwacje"], 1)
+        self.assertEqual(outside_h["6"]["obserwacje"], 1)
+
+        niepelne = _zamkniete([_star(T0 + i * DT, 100) for i in range(3)])
+        niepelny = strategy_researcher.zbadaj_formacje(niepelne)
+        self.assertEqual(niepelny["oznaczenia"]["star"]["horyzonty"]["1"]["obserwacje"], 2)
+        self.assertIsNotNone(niepelny["oznaczenia"]["star"]["horyzonty"]["1"]["srednia"])
+        self.assertEqual(niepelny["oznaczenia"]["star"]["horyzonty"]["6"]["obserwacje"], 0)
+        self.assertIsNone(niepelny["oznaczenia"]["star"]["horyzonty"]["6"]["srednia"])
+        self.assertNotEqual(niepelny["oznaczenia"]["star"]["horyzonty"]["6"]["srednia"], 0)
+
+    def test_oznaczenia_luka_brak_poprzedniej_i_jedna_obserwacja(self):
+        luka = _zamkniete([
+            _wiersz(T0, 10, 12, 8, 11),
+            _wiersz(T0 + 2 * DT, 10.2, 11.5, 8.5, 10.8),
+            _normalna(T0 + 3 * DT, 11),
+        ])
+        self.assertFalse(strategy_researcher.horyzont_kompletny(luka, 0, 1))
+        rozpoznana = strategy_researcher.rozpoznaj_w_chwili(luka, 1)
+        self.assertNotIn("inside", rozpoznana["oznaczenia"])
+        widok_luki = strategy_researcher.zbadaj_formacje(luka)
+        self.assertEqual(widok_luki["oznaczenia"]["inside"]["horyzonty"]["1"]["obserwacje"], 0)
+        self.assertIsNone(widok_luki["oznaczenia"]["inside"]["horyzonty"]["1"]["srednia"])
+
+        star_przy_luce = _zamkniete([
+            _wiersz(T0, 10, 12, 8, 11),
+            _star(T0 + 2 * DT, 100),
+            _normalna(T0 + 3 * DT, 101),
+        ])
+        star_luka = strategy_researcher.rozpoznaj_w_chwili(star_przy_luce, 1)
+        self.assertEqual(star_luka["oznaczenia"], ["star"])
+        self.assertNotIn("inside", star_luka["oznaczenia"])
+        self.assertNotIn("outside", star_luka["oznaczenia"])
+        widok_star_luka = strategy_researcher.zbadaj_formacje(star_przy_luce)
+        self.assertEqual(widok_star_luka["oznaczenia"]["star"]["horyzonty"]["1"]["obserwacje"], 1)
+
+        pierwsza = _zamkniete([_star(T0, 100), _normalna(T0 + DT, 101)])
+        self.assertEqual(strategy_researcher.rozpoznaj_w_chwili(pierwsza, 0)["oznaczenia"], ["star"])
+        self.assertNotIn("inside", strategy_researcher.rozpoznaj_w_chwili(pierwsza, 0)["oznaczenia"])
+
+        dwa_star = _zamkniete([
+            _star(T0, 100),
+            _star(T0 + DT, 102),
+            _normalna(T0 + 2 * DT, 103),
+        ])
+        dwa = strategy_researcher.zbadaj_formacje(dwa_star)
+        self.assertEqual(dwa["oznaczenia"]["star"]["horyzonty"]["1"]["obserwacje"], 2)
+        self.assertEqual(
+            dwa["oznaczenia"]["star"]["horyzonty"]["1"]["wzrosty"]
+            + dwa["oznaczenia"]["star"]["horyzonty"]["1"]["spadki"]
+            + dwa["oznaczenia"]["star"]["horyzonty"]["1"]["brak_zmiany"],
+            2,
+        )
+
+    def test_nakladanie_nie_zmienia_wynikow_dotychczasowych_formacji(self):
+        wzrost_a, wzrost_b = _objecie_wzrost(T0)
+        spad_a, spad_b = _objecie_spadek(T0 + 8 * DT)
+        wiersze = [
+            wzrost_a,
+            wzrost_b,
+            _normalna(T0 + 2 * DT, 13.0),
+            _normalna(T0 + 3 * DT, 13.3),
+            _normalna(T0 + 4 * DT, 13.6),
+            _normalna(T0 + 5 * DT, 13.9),
+            _normalna(T0 + 6 * DT, 14.2),
+            _normalna(T0 + 7 * DT, 14.5),
+            spad_a,
+            spad_b,
+            _mlot(T0 + 10 * DT, 9.5),
+            _doji(T0 + 11 * DT, 9.6),
+            _normalna(T0 + 12 * DT, 9.7),
+            _normalna(T0 + 13 * DT, 9.8),
+            _normalna(T0 + 14 * DT, 9.9),
+            _normalna(T0 + 15 * DT, 10.0),
+            _normalna(T0 + 16 * DT, 10.1),
+        ]
+        bazowe = strategy_researcher.zbadaj_formacje(_zamkniete(wiersze))
+        nakladane_wiersze = list(wiersze)
+        nakladane_wiersze[11] = _doji_star(T0 + 11 * DT, 9.6)
+        nakladane_wiersze[1] = _wiersz(T0 + DT, 10.4, 13.0, 9.5, 12.6)
+        nakladane = strategy_researcher.zbadaj_formacje(_zamkniete(nakladane_wiersze))
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(_zamkniete(nakladane_wiersze), 11)["formacja"],
+            "doji",
+        )
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(_zamkniete(nakladane_wiersze), 11)["oznaczenia"],
+            ["star"],
+        )
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(_zamkniete(nakladane_wiersze), 1)["formacja"],
+            "objecie_wzrostowe",
+        )
+        self.assertEqual(
+            strategy_researcher.rozpoznaj_w_chwili(_zamkniete(nakladane_wiersze), 1)["oznaczenia"],
+            ["outside"],
+        )
+        for nazwa in ("doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe"):
+            for horyzont in ("1", "3", "6"):
+                self.assertEqual(
+                    nakladane["formacje"][nazwa]["horyzonty"][horyzont]["obserwacje"],
+                    bazowe["formacje"][nazwa]["horyzonty"][horyzont]["obserwacje"],
+                    f"{nazwa} {horyzont}",
+                )
+        self.assertGreaterEqual(nakladane["oznaczenia"]["star"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertGreaterEqual(nakladane["oznaczenia"]["outside"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertIn("nakładać", nakladane["nakladanie"])
+        self.assertIn("star", nakladane["nakladanie"])
+
+        seria = _zamkniete([
+            _wiersz(T0, 10, 12, 8, 11),
+            _wiersz(T0 + DT, 10.2, 11.8, 9.7, 10.7),
+            _normalna(T0 + 2 * DT, 11),
+        ])
+        nakladka = strategy_researcher.rozpoznaj_w_chwili(seria, 1)
+        self.assertEqual(nakladka["formacja"], "brak")
+        self.assertEqual(nakladka["oznaczenia"], ["star", "inside"])
+        widok_nakladki = strategy_researcher.zbadaj_formacje(seria)
+        self.assertEqual(widok_nakladki["oznaczenia"]["star"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertEqual(widok_nakladki["oznaczenia"]["inside"]["horyzonty"]["1"]["obserwacje"], 1)
+        self.assertEqual(
+            widok_nakladki["oznaczenia"]["star"]["horyzonty"]["1"]["srednia"],
+            widok_nakladki["oznaczenia"]["inside"]["horyzonty"]["1"]["srednia"],
+        )
 
 
 if __name__ == "__main__":

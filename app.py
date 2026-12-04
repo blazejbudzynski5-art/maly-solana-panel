@@ -197,7 +197,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja (doji, młot, objęcie) nie jest gwarancją ruchu ceny ani zgodą na handel. Star, inside i outside są oznaczeniami dodatkowymi i mogą współistnieć z formacją. Star to geometria z długim górnym knotem i sam kształt nie potwierdza odwrócenia trendu. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie oraz star, inside, outside) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
@@ -225,10 +225,10 @@ footer{margin:30px 0;color:#94a3b8}
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
 <h2>Quant Candle — świece Kraken SOL/USD</h2>
-<p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
+<p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja (doji, młot, objęcie) nie jest gwarancją ruchu ceny ani zgodą na handel. Star, inside i outside są oznaczeniami dodatkowymi i mogą się z nią nakładać. Star to geometria z długim górnym knotem — sam kształt nie potwierdza odwrócenia trendu. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
 <div class="card" id="quant-candle-sekcja">Ładowanie analizy świec...</div>
 <h2>Strategy Researcher — badanie historii</h2>
-<p class="muted">Pierwsza wersja bada formacje Quant Candle na zamkniętych świecach Kraken SOL/USD 5 min. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
+<p class="muted">Bada formacje Quant Candle (doji, młot, objęcie) oraz dodatkowe oznaczenia (star, inside, outside) na zamkniętych świecach Kraken SOL/USD 5 min. Oznaczenia mogą współistnieć z formacją; każda obserwacja liczy się najwyżej raz w obrębie danego oznaczenia. To nie jest test strategii luk między Jupiterem a giełdami. Wynik to zmiana ceny brutto po 5, 15 i 30 minutach, nie zysk portfela. Poniżej 20 obserwacji jest mała próba. Odświeżenie strony czyta gotowy wynik. DRY_RUN, bez zleceń, bez sterowania Sniperem.</p>
 <div class="card" id="strategy-researcher-sekcja">Ładowanie badania historii...</div>
 <h2>On-chain Solana — sieć i pule</h2>
 <p class="muted">Publiczny JSON-RPC mainnet-beta: getSlot (commitment confirmed) i getBlockTime. Bez portfela, podpisu i klucza API. Najwyżej dwa żądania na cykl, nie częściej niż co 60 s, z limitem czasu. Brak czasu bloku zostaje brakiem — nie zastępuje go czas pobrania. Wiek liczy się od czasu pobrania. Natywne SOL, mint WSOL i adres puli są osobnymi bytami. Kontekst pul pochodzi z pamięci podręcznej; ten agent nie pobiera zakładki ani CoinGecko. To kontekst analityczny, nie zgoda na handel. DRY_RUN, WYSLANO_ON_CHAIN=nie.</p>
@@ -495,8 +495,15 @@ function etykietaFormacji(formacja){
  if(formacja === "mlot") return "młot";
  if(formacja === "objecie_wzrostowe") return "objęcie wzrostowe";
  if(formacja === "objecie_spadkowe") return "objęcie spadkowe";
+ if(formacja === "star") return "star";
+ if(formacja === "inside") return "inside";
+ if(formacja === "outside") return "outside";
  if(formacja === "brak") return "brak formacji";
  return "brak";
+}
+function etykietaOznaczen(lista){
+ if(!lista || !lista.length) return "brak dodatkowych oznaczeń";
+ return lista.map(etykietaFormacji).join(", ");
 }
 function etykietaStatusuSwiec(status){
  if(status === "ok") return "ok";
@@ -518,7 +525,10 @@ function renderQuantCandleKarta(quant){
   + ", para " + (quant.para || "SOL/USD")
   + ", interwał " + (quant.interwal || "5 min")
   + ". Formacja: " + formacja + ". "
+  + "Oznaczenia dodatkowe: " + etykietaOznaczen(quant.oznaczenia) + ". "
   + "To nie są świece puli DEX. "
+  + "Formacja i oznaczenia mogą się nakładać. "
+  + "Star to geometria z długim górnym knotem i sam kształt nie potwierdza odwrócenia trendu. "
   + "Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. "
   + "WYSLANO_ON_CHAIN=" + (quant.wyslano_on_chain || "nie") + ".";
 }
@@ -570,7 +580,9 @@ function renderQuantCandle(quant){
    + " · C " + plNum(ohlcv.close, 4)
    + " · V " + wolumen + ".",
   "Formacja: " + etykietaFormacji(quant.formacja) + ".",
-  "Uzasadnienie: " + (quant.uzasadnienie || "brak")
+  "Oznaczenia dodatkowe: " + etykietaOznaczen(quant.oznaczenia) + ".",
+  "Uzasadnienie: " + (quant.uzasadnienie || "brak"),
+  "Uzasadnienie oznaczeń: " + (quant.uzasadnienie_oznaczen || "brak")
  ];
  if(zaMalo){
   linie.push("Powód niewystarczających danych: " + (quant.powod || "brak szczegółu") + ".");
@@ -591,13 +603,16 @@ function liniaHoryzontu(stats){
  const n = stats.obserwacje == null ? 0 : stats.obserwacje;
  const mala = stats.mala_proba ? " mała próba." : "";
  if(!n){
-  return "zakończone obserwacje: 0 (brak, nie zero)." + mala;
+  return "obserwacje: 0 (brak, nie zero)." + mala;
  }
- return "zakończone obserwacje: " + n
-  + ". wzrosty " + plPct(stats.udzial_wzrostow)
-  + ", spadki " + plPct(stats.udzial_spadkow)
-  + ", bez zmiany " + plPct(stats.udzial_bez_zmiany)
-  + ". średnia " + plPct(stats.srednia)
+ const wzrosty = stats.wzrosty == null ? "brak" : stats.wzrosty;
+ const spadki = stats.spadki == null ? "brak" : stats.spadki;
+ const bez = stats.brak_zmiany == null ? "brak" : stats.brak_zmiany;
+ return "obserwacje: " + n
+  + ", wzrosty " + wzrosty + " (" + plPct(stats.udzial_wzrostow) + ")"
+  + ", spadki " + spadki + " (" + plPct(stats.udzial_spadkow) + ")"
+  + ", brak zmiany " + bez + " (" + plPct(stats.udzial_bez_zmiany) + ")"
+  + ", średnia " + plPct(stats.srednia)
   + ", mediana " + plPct(stats.mediana)
   + "." + mala;
 }
@@ -649,24 +664,30 @@ function renderStrategyResearcher(badacz){
   linie.push("Konkretny brak: " + braki.join("; ") + ".");
  }
  const formacje = badacz.formacje || {};
+ const oznaczenia = badacz.oznaczenia || {};
  const baza = badacz.baza || {};
- const kolejnosc = ["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe"];
- for(const klucz of kolejnosc){
-  const pozycja = formacje[klucz] || {};
-  const horyzonty = pozycja.horyzonty || {};
-  linie.push("Formacja " + (pozycja.etykieta || etykietaFormacji(klucz) || klucz) + ":");
-  for(const h of ["1", "3", "6"]){
-   const stats = horyzonty[h] || {};
-   const por = stats.porownanie || {};
-   const minuty = stats.horyzont_minuty == null ? (Number(h) * 5) : stats.horyzont_minuty;
-   linie.push(" " + h + " świec (" + minuty + " min): " + liniaHoryzontu(stats)
-    + " Baza wszystkich kwalifikujących się świec: obserwacje "
-    + (por.obserwacje_bazy == null ? (baza[h] && baza[h].obserwacje != null ? baza[h].obserwacje : "brak") : por.obserwacje_bazy)
-    + ", średnia " + plPct(por.srednia_bazy)
-    + ", mediana " + plPct(por.mediana_bazy)
-    + ", różnica średnich " + plPct(por.roznica_srednich) + ".");
+ function linieWynikow(prefiks, zbior, kolejnosc){
+  for(const klucz of kolejnosc){
+   const pozycja = zbior[klucz] || {};
+   const horyzonty = pozycja.horyzonty || {};
+   linie.push(prefiks + " " + (pozycja.etykieta || etykietaFormacji(klucz) || klucz) + ":");
+   for(const h of ["1", "3", "6"]){
+    const stats = horyzonty[h] || {};
+    const por = stats.porownanie || {};
+    const minuty = stats.horyzont_minuty == null ? (Number(h) * 5) : stats.horyzont_minuty;
+    linie.push("Horyzont " + h + " świec (" + minuty + " min): " + liniaHoryzontu(stats)
+     + " Porównanie z bazą wszystkich kwalifikujących się świec: obserwacje "
+     + (por.obserwacje_bazy == null ? (baza[h] && baza[h].obserwacje != null ? baza[h].obserwacje : "brak") : por.obserwacje_bazy)
+     + ", średnia " + plPct(por.srednia_bazy)
+     + ", mediana " + plPct(por.mediana_bazy)
+     + ", różnica średnich " + plPct(por.roznica_srednich)
+     + ", różnica median " + plPct(por.roznica_median) + ".");
+   }
   }
  }
+ linieWynikow("Formacja", formacje, ["doji", "mlot", "objecie_wzrostowe", "objecie_spadkowe"]);
+ linieWynikow("Oznaczenie", oznaczenia, ["star", "inside", "outside"]);
+ linie.push(badacz.nakladanie || "Formacja i oznaczenia dodatkowe mogą się nakładać. W obrębie danego oznaczenia każdą obserwację liczę najwyżej raz.");
  const ograniczenia = badacz.ograniczenia || [];
  if(ograniczenia.length){
   linie.push("Ograniczenia: " + ograniczenia.join(" ") + ".");
