@@ -43,6 +43,7 @@ import math
 import os
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import uuid
@@ -3418,46 +3419,81 @@ def _uzupelnij_pola_dziennika(pola: list[str]) -> list[str]:
     return wynik
 
 
-def _przygotuj_naglowek_dziennika(handle) -> list[str]:
-    """Istniejące wiersze zostają. Brakujące kolumny, w tym id_decyzji, dopisuje do nagłówka."""
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(_linia_csv(None, list(POLA_DZIENNIKA)))
-        return list(POLA_DZIENNIKA)
-    handle.seek(0)
-    pierwsza = handle.readline()
-    pola = _pola_csv_z_linii(pierwsza) if pierwsza.strip() else []
-    if not pola:
-        reszta = handle.read()
-        handle.seek(0)
-        handle.truncate()
-        handle.write(_linia_csv(None, list(POLA_DZIENNIKA)))
-        handle.write(reszta)
-        handle.seek(0, os.SEEK_END)
-        return list(POLA_DZIENNIKA)
-    uzupelnione = _uzupelnij_pola_dziennika(pola)
-    if uzupelnione != pola:
-        reszta = handle.read()
-        handle.seek(0)
-        handle.truncate()
-        handle.write(_linia_csv(None, uzupelnione))
-        handle.write(reszta)
-    handle.seek(0, os.SEEK_END)
-    return uzupelnione
+def _tresc_migracji_dziennika(pola: list[str], reszta: str, wiersz: dict) -> str:
+    if reszta and not reszta.endswith(("\n", "\r")):
+        reszta += "\n"
+    return _linia_csv(None, pola) + reszta + _linia_csv(wiersz, pola)
+
+
+def _zapisz_migracje_dziennika(handle, tresc: str) -> None:
+    handle.write(tresc)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _zastap_dziennik_atomowo(sciezka: Path, tresc: str) -> None:
+    """Pełna zmigrowana treść idzie do pliku tymczasowego. Oryginał zastępuje dopiero po fsync."""
+    katalog = sciezka.parent
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="." + sciezka.name + ".",
+        suffix=".tmp",
+        dir=str(katalog),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tmp:
+            fd = -1
+            _zapisz_migracje_dziennika(tmp, tresc)
+        os.replace(tmp_name, sciezka)
+        tmp_name = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def dopisz_dziennik(wiersz: dict, sciezka: Path) -> None:
     """Jeden nagłówek i całe wiersze, także gdy zapis idzie z kilku wątków.
 
     Stary plik bez id_decyzji nie jest resetowany: nagłówek dostaje brakującą
-    kolumnę, dotychczasowe wiersze zostają bez zmian.
+    kolumnę w atomowej migracji. Zwykłe dopisanie nie przepisuje historii.
     """
     sciezka.parent.mkdir(parents=True, exist_ok=True)
     with _zapis_lock:
         with sciezka.open("a+", encoding="utf-8", newline="") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
-                pola = _przygotuj_naglowek_dziennika(handle)
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    pola = list(POLA_DZIENNIKA)
+                    handle.write(_linia_csv(None, pola))
+                    handle.write(_linia_csv(wiersz, pola))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    return
+                handle.seek(0)
+                pierwsza = handle.readline()
+                pola = _pola_csv_z_linii(pierwsza) if pierwsza.strip() else []
+                if not pola:
+                    reszta = handle.read()
+                    pola = list(POLA_DZIENNIKA)
+                    _zastap_dziennik_atomowo(
+                        sciezka,
+                        _tresc_migracji_dziennika(pola, reszta, wiersz),
+                    )
+                    return
+                uzupelnione = _uzupelnij_pola_dziennika(pola)
+                if uzupelnione != pola:
+                    reszta = handle.read()
+                    _zastap_dziennik_atomowo(
+                        sciezka,
+                        _tresc_migracji_dziennika(uzupelnione, reszta, wiersz),
+                    )
+                    return
+                handle.seek(0, os.SEEK_END)
                 handle.write(_linia_csv(wiersz, pola))
                 handle.flush()
                 os.fsync(handle.fileno())

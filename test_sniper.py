@@ -1,4 +1,5 @@
 import csv
+import errno
 import inspect
 import json
 import os
@@ -8,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 import stanowisko
 from stanowisko import (
     PROG_LUKI,
@@ -676,6 +678,174 @@ class TestSniperSol(unittest.TestCase):
             self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"], portfel["ilosc_sol"])
         finally:
             stanowisko.execution_trader = oryginal
+
+    def _stare_pola_dziennika(self):
+        return [pole for pole in stanowisko.POLA_DZIENNIKA if pole != "id_decyzji"]
+
+    def _stary_wiersz_dziennika(self, uzasadnienie, **nadpisania):
+        wiersz = {
+            "czas_utc": "2026-11-01T00:00:00+00:00",
+            "moneta": "SOL",
+            "akcja": "KUP",
+            "udzial_kapitalu": "0.0500",
+            "kwota_usd": "50.00",
+            "poslizg_max": "0.0150",
+            "stop_loss": "-0.0500",
+            "status": "ZATWIERDZONA_NIEWYSLANA",
+            "wyslano_on_chain": "nie",
+            "uzasadnienie": uzasadnienie,
+        }
+        wiersz.update(nadpisania)
+        return wiersz
+
+    def _zapisz_stary_dziennik(self, sciezka, wiersze):
+        pola = self._stare_pola_dziennika()
+        with sciezka.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=pola, lineterminator="\n")
+            writer.writeheader()
+            for wiersz in wiersze:
+                writer.writerow(wiersz)
+
+    def _tmp_migracji(self, sciezka):
+        return list(sciezka.parent.glob("." + sciezka.name + ".*.tmp"))
+
+    def test_blad_zapisu_migracji_zostawia_oryginal_bajt_po_bajcie(self):
+        stare = [
+            self._stary_wiersz_dziennika("pierwszy stary wpis"),
+            self._stary_wiersz_dziennika(
+                "drugi stary wpis",
+                czas_utc="2026-11-01T00:01:00+00:00",
+            ),
+        ]
+        self._zapisz_stary_dziennik(self._dziennik, stare)
+        oryginal = self._dziennik.read_bytes()
+        self.assertNotIn(b"id_decyzji", oryginal.splitlines()[0])
+        nowa = stanowisko._wiersz_decyzji(
+            "SOL", "KUP", 0.05, 50.0, "ZATWIERDZONA", "nie powinno wejść",
+        )
+
+        def boom(_handle, _tresc):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(stanowisko, "_zapisz_migracje_dziennika", boom):
+            with mock.patch.object(os, "replace") as zastep:
+                with self.assertRaises(OSError) as ctx:
+                    stanowisko.dopisz_dziennik(nowa, self._dziennik)
+                zastep.assert_not_called()
+        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        self.assertEqual(self._dziennik.read_bytes(), oryginal)
+        self.assertEqual(self._tmp_migracji(self._dziennik), [])
+
+    def test_poprawna_migracja_zachowuje_wpisy_i_dodaje_id_decyzji(self):
+        stare = [
+            self._stary_wiersz_dziennika("pierwszy stary wpis"),
+            self._stary_wiersz_dziennika(
+                "drugi stary wpis",
+                czas_utc="2026-11-01T00:01:00+00:00",
+                kwota_usd="25.00",
+                udzial_kapitalu="0.0250",
+            ),
+        ]
+        self._zapisz_stary_dziennik(self._dziennik, stare)
+        stare_linie = self._dziennik.read_text(encoding="utf-8").splitlines()
+        nowa = stanowisko._wiersz_decyzji(
+            "SOL", "KUP", 0.05, 50.0, "ZATWIERDZONA", "nowy wpis po migracji",
+        )
+        zastepienia = []
+        oryg_zastep = stanowisko._zastap_dziennik_atomowo
+
+        def szpieg_zastep(sciezka, tresc):
+            zastepienia.append(1)
+            return oryg_zastep(sciezka, tresc)
+
+        with mock.patch.object(
+            stanowisko, "_zastap_dziennik_atomowo", side_effect=szpieg_zastep,
+        ):
+            stanowisko.dopisz_dziennik(nowa, self._dziennik)
+            self.assertEqual(len(zastepienia), 1)
+            druga = stanowisko._wiersz_decyzji(
+                "SOL", "SPRZEDAJ", 0.05, 50.0, "ZATWIERDZONA", "dopisanie bez przepisania",
+            )
+            stanowisko.dopisz_dziennik(druga, self._dziennik)
+            self.assertEqual(len(zastepienia), 1)
+
+        linie = self._dziennik.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(linie[0], ",".join(stanowisko.POLA_DZIENNIKA))
+        self.assertIn("id_decyzji", linie[0])
+        self.assertEqual(linie[1:3], stare_linie[1:3])
+        wiersze = self._wiersze_dziennika()
+        self.assertEqual(len(wiersze), 4)
+        self.assertEqual(
+            [wiersz["uzasadnienie"] for wiersz in wiersze[:3]],
+            ["pierwszy stary wpis", "drugi stary wpis", "nowy wpis po migracji"],
+        )
+        self.assertEqual(wiersze[2]["id_decyzji"], nowa["id_decyzji"])
+        self.assertEqual(wiersze[3]["uzasadnienie"], "dopisanie bez przepisania")
+        self.assertEqual(self._tmp_migracji(self._dziennik), [])
+
+    def test_po_migracji_restart_deduplikuje_i_blokuje_sprzeczna_tresc(self):
+        stare = [
+            self._stary_wiersz_dziennika("historia sprzed id"),
+            self._stary_wiersz_dziennika(
+                "druga historia sprzed id",
+                czas_utc="2026-11-01T00:02:00+00:00",
+            ),
+        ]
+        self._zapisz_stary_dziennik(self._dziennik, stare)
+        nowa = stanowisko._wiersz_decyzji(
+            "SOL", "KUP", 0.05, 50.0, "ZATWIERDZONA", "zapisana po migracji",
+        )
+        stanowisko.zapisz_decyzje(nowa, self._dziennik)
+        wiersze = self._wiersze_dziennika()
+        self.assertEqual(len(wiersze), 3)
+        self.assertEqual(wiersze[0]["uzasadnienie"], "historia sprzed id")
+        self.assertEqual(wiersze[2]["id_decyzji"], nowa["id_decyzji"])
+        self.assertEqual(wiersze[2]["kwota_usd"], "50.00")
+
+        stanowisko.reset_sniper()
+        pominiety = stanowisko.zapisz_decyzje(dict(nowa), self._dziennik)
+        self.assertTrue(pominiety.get("_zapis_pominiety"))
+        self.assertFalse(pominiety.get("_zapis_sprzeczny"))
+        self.assertEqual(pominiety.get("kwota_usd"), "50.00")
+        self.assertEqual(len(self._wiersze_dziennika()), 3)
+
+        stanowisko.reset_sniper()
+        self._wstaw_ceny(99.6, (100.0, 100.0, 100.0))
+        stanowisko._ustaw_sniper(
+            "SYGNAŁ",
+            "Ponowienie z inną kwotą.",
+            decyzja=stanowisko._widok_decyzji_sniper(nowa),
+        )
+        wywolania = []
+        oryginal = stanowisko.execution_trader
+
+        def szpieg(wiersz, *args, **kwargs):
+            wywolania.append(wiersz.get("kwota_usd"))
+            return oryginal(wiersz, *args, **kwargs)
+
+        stanowisko.execution_trader = szpieg
+        try:
+            sprzeczna = {**nowa, "udzial_kapitalu": "0.1000", "kwota_usd": "100.00"}
+            wynik = stanowisko._obsluz_decyzje_sol(sprzeczna)
+            self.assertFalse(wynik["wykonano"])
+            self.assertEqual(wynik["kontrola"], "BLOKADA")
+            self.assertIn("Sprzeczna treść", wynik["powod"])
+            self.assertIn("50.00 USD", wynik["powod"])
+            self.assertIn("100.00 USD", wynik["powod"])
+            self.assertEqual(wywolania, [])
+        finally:
+            stanowisko.execution_trader = oryginal
+
+        wiersze = self._wiersze_dziennika()
+        self.assertEqual(len(wiersze), 3)
+        self.assertEqual(wiersze[0]["uzasadnienie"], "historia sprzed id")
+        self.assertEqual(wiersze[1]["uzasadnienie"], "druga historia sprzed id")
+        self.assertEqual(wiersze[2]["kwota_usd"], "50.00")
+        self.assertEqual(wiersze[2]["id_decyzji"], nowa["id_decyzji"])
+        self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"] or 0.0, 0.0)
+        karta = self._karta()
+        self.assertEqual(karta["stan"], "BLOKADA")
+        self.assertEqual(karta["zapis"]["stan"], "BLOKADA")
 
 
 if __name__ == "__main__":
