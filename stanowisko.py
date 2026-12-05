@@ -24,6 +24,11 @@ kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza
 pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje
 Sniperem.
 
+RSI + EMA200 jest osobnym badaniem tych samych zamkniętych świec.
+Nie pobiera ich drugi raz. Sygnał jest na zamknięciu, wejście na
+następnym otwarciu, a SL/TP od ceny wykonania. Nie steruje Sniperem,
+strategią luk ani portfelem ExecutionTrader.
+
 On-chain Solana czyta publiczny JSON-RPC: potwierdzony slot i czas
 jego bloku. Najwyżej dwa żądania na cykl, nie częściej niż co 60 s,
 z limitem czasu i bez ponowień. Poza porównaniem cen i poza świecami.
@@ -79,6 +84,7 @@ from quant_candle import (
     zamkniete_z_payload,
 )
 import strategy_researcher
+import rsi_ema
 import onchain_solana
 
 
@@ -228,6 +234,7 @@ AGENCI = (
     "Scout",
     "Quant Candle",
     "Strategy Researcher",
+    "RSI + EMA200",
     "On-chain Solana",
     "Conductor",
 )
@@ -271,6 +278,7 @@ _cache: dict[str, dict] = {}
 _cache_swiec: dict = {}
 _historia_swiec: list[dict] = []
 _cache_badacza: dict = {}
+_cache_rsi: dict = {}
 _cache_onchain: dict = {}
 _ostatnie_pobranie_swiec: float | None = None
 _ostatnie_pobranie_onchain: float | None = None
@@ -2299,10 +2307,11 @@ def reset_quant_candle() -> None:
 
 def reset_strategy_researcher() -> None:
     """Czyści wewnętrzną historię świec i gotowy wynik badania. Testy."""
-    global _historia_swiec, _cache_badacza
+    global _historia_swiec, _cache_badacza, _cache_rsi
     with _lock:
         _historia_swiec = []
         _cache_badacza = {}
+        _cache_rsi = {}
 
 
 def widok_quant_candle() -> dict:
@@ -2319,6 +2328,17 @@ def widok_strategy_researcher() -> dict:
         if not _cache_badacza:
             return strategy_researcher.pusty_widok()
         widok = dict(_cache_badacza)
+    widok.pop("swiece", None)
+    widok.pop("_historia", None)
+    return widok
+
+
+def widok_rsi_ema() -> dict:
+    """Gotowy wynik RSI + EMA200. Odświeżenie strony nie woła HTTP i nie liczy od nowa."""
+    with _lock:
+        if not _cache_rsi:
+            return rsi_ema.pusty_widok()
+        widok = dict(_cache_rsi)
     widok.pop("swiece", None)
     widok.pop("_historia", None)
     return widok
@@ -2360,7 +2380,7 @@ def _wywolaj_klienta_ohlc(klient, url: str, timeout: float):
 
 def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None, wymus: bool = False) -> dict:
     """Jedno pobranie OHLC. Poza porównaniem cen i poza gniazdem tickera Krakena."""
-    global _cache_swiec, _ostatnie_pobranie_swiec, _historia_swiec, _cache_badacza
+    global _cache_swiec, _ostatnie_pobranie_swiec, _historia_swiec, _cache_badacza, _cache_rsi
     klient = otwieracz or _pobierz_kraken_ohlc
     budzet = TIMEOUT_OHLC_S if timeout is None else float(timeout)
     with _lock:
@@ -2397,14 +2417,18 @@ def pobierz_swiece_raz(otwieracz=None, timeout: float | None = None, teraz=None,
         diagnostyka_prob=diagnostyka,
         czas_analizy_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
+    badanie_rsi = rsi_ema.zbadaj(historia)
     stan, tekst = stan_agenta(widok)
     stan_b, tekst_b = strategy_researcher.stan_agenta(badanie)
+    stan_r, tekst_r = rsi_ema.stan_agenta(badanie_rsi)
     with _lock:
         _historia_swiec = historia
         _cache_swiec = dict(widok)
         _cache_badacza = dict(badanie)
+        _cache_rsi = dict(badanie_rsi)
         _ustaw_agenta("Quant Candle", stan, tekst)
         _ustaw_agenta("Strategy Researcher", stan_b, tekst_b)
+        _ustaw_agenta("RSI + EMA200", stan_r, tekst_r)
         return dict(_cache_swiec)
 
 
@@ -6545,6 +6569,8 @@ def snapshot() -> dict:
     stan_q, tekst_q = stan_agenta(quant)
     badacz = widok_strategy_researcher()
     stan_b, tekst_b = strategy_researcher.stan_agenta(badacz)
+    badanie_rsi = widok_rsi_ema()
+    stan_r, tekst_r = rsi_ema.stan_agenta(badanie_rsi)
     onchain = widok_onchain_solana()
     stan_o, tekst_o = onchain_solana.stan_agenta(onchain)
     ranking_scout = scout_ranking(monety)
@@ -6553,6 +6579,7 @@ def snapshot() -> dict:
         _ustaw_scout(ranking_scout)
         _ustaw_agenta("Quant Candle", stan_q, tekst_q)
         _ustaw_agenta("Strategy Researcher", stan_b, tekst_b)
+        _ustaw_agenta("RSI + EMA200", stan_r, tekst_r)
         _ustaw_agenta("On-chain Solana", stan_o, tekst_o)
         if not _state.get("sniper"):
             _ustaw_sniper(
@@ -6608,6 +6635,7 @@ def snapshot() -> dict:
         "scout": ranking_scout,
         "quant_candle": quant,
         "strategy_researcher": badacz,
+        "rsi_ema": badanie_rsi,
         "onchain_solana": onchain,
         "sniper": sniper,
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),

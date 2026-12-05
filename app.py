@@ -133,7 +133,7 @@ small,.muted{color:#94a3b8}
 .cards{display:grid;grid-template-columns:
 repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:24px 0}
 .card{background:#172337;border:1px solid #304158;
-border-radius:12px;padding:18px}
+border-radius:12px;padding:18px;overflow-wrap:anywhere}
 .status{font-size:22px;font-weight:bold;margin-top:12px}
 .active{color:#4ade80}.inactive{color:#fb7185}
 table{width:100%;border-collapse:collapse;min-width:680px}
@@ -141,6 +141,7 @@ th,td{text-align:left;padding:10px;border-bottom:1px solid #304158}
 th{color:#93c5fd}td{font-size:13px}
 .scroll{overflow-x:auto;background:#172337;border-radius:12px}
 #strategy-researcher-tabela{min-width:1080px}
+#rsi-ema-tabela{min-width:1280px}
 #strategy-researcher-tabela-wrap{margin-top:12px;max-width:100%}
 #strategy-researcher-komunikat{margin-top:12px}
 #strategy-researcher-nakladanie{margin-top:12px}
@@ -213,7 +214,7 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
-<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+<p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. RSI + EMA200 jest osobnym badaniem tych samych świec: sygnał na zamknięciu, wejście na następnym otwarciu, bez nowego HTTP i bez zmiany Snipera, strategii luk oraz portfela. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
@@ -224,6 +225,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="card" id="scout-karta">Scout: ładowanie rankingu kandydatów.</div>
 <div class="card" id="quant-candle-karta">Quant Candle: ładowanie analizy świec Krakena.</div>
 <div class="card" id="strategy-researcher-karta">Strategy Researcher: ładowanie badania historii.</div>
+<div class="card" id="rsi-ema-karta">RSI + EMA200: ładowanie badania.</div>
 <div class="card" id="onchain-solana-karta">On-chain Solana: ładowanie odczytu sieci.</div>
 </div>
 <div class="cards" id="agenci"></div>
@@ -264,6 +266,21 @@ footer{margin:30px 0;color:#94a3b8}
 </table>
 </div>
 <p class="muted" id="strategy-researcher-nakladanie"></p>
+</div>
+<h2>RSI + EMA200 — osobne badanie</h2>
+<p class="muted">Osobne badanie na już pobranych, zamkniętych świecach Kraken SOL/USD 5 min. Bez nowego HTTP. RSI 14, progi 30/70, cena powyżej EMA200 i EMA wyższa niż 10 świec wcześniej. Wejście po przecięciu RSI ponad 30. Sygnał na zamknięciu, wejście na następnym otwarciu. SL/TP są liczone od ceny wykonania, nie od close sygnału jak w oryginalnym Pine. Dwa ticki poślizgu przy jawnym ticku 0,01 USD. Luka przez SL albo TP rozlicza się po otwarciu. Świeca, która sięga obu poziomów, wychodzi na SL. Kapitał badawczy 10 000 USD, pozycja 10%, jedna pozycja long, prowizja 0,1% od strony. To nie zmienia Snipera, strategii luk ani portfela ExecutionTrader. DRY_RUN, WYSLANO_ON_CHAIN=nie. Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności. Dostępne świece, także 720, nie są testem od 2023 roku.</p>
+<div id="rsi-ema-sekcja">
+<div class="card" id="rsi-ema-opis">Ładowanie badania RSI + EMA200...</div>
+<p class="card" id="rsi-ema-komunikat" hidden></p>
+<div class="scroll" id="rsi-ema-tabela-wrap">
+<table id="rsi-ema-tabela">
+<thead><tr>
+<th>Wariant</th><th>Sygnał</th><th>Wejście</th><th>SL</th><th>TP</th>
+<th>Wyjście</th><th>Powód</th><th>Koszty</th><th>Wynik netto</th>
+</tr></thead>
+<tbody></tbody>
+</table>
+</div>
 </div>
 <h2>On-chain Solana — sieć i pule</h2>
 <p class="muted">Publiczny JSON-RPC mainnet-beta: getSlot (commitment confirmed) i getBlockTime. Bez portfela, podpisu i klucza API. Najwyżej dwa żądania na cykl, nie częściej niż co 60 s, z limitem czasu. Brak czasu bloku zostaje brakiem — nie zastępuje go czas pobrania. Wiek liczy się od czasu pobrania. Natywne SOL, mint WSOL i adres puli są osobnymi bytami. Kontekst pul pochodzi z pamięci podręcznej; ten agent nie pobiera zakładki ani CoinGecko. To kontekst analityczny, nie zgoda na handel. DRY_RUN, WYSLANO_ON_CHAIN=nie.</p>
@@ -701,6 +718,96 @@ function renderStrategyResearcherKarta(badacz){
   + (luka.powod ? "Luka: " + luka.powod + ". " : "")
   + "Zmiana ceny brutto, nie zysk portfela. Bez zleceń, bez sterowania Sniperem. "
   + "WYSLANO_ON_CHAIN=" + (badacz.wyslano_on_chain || "nie") + ".";
+}
+function renderRsiEma(badanie){
+ const karta = document.getElementById("rsi-ema-karta");
+ const opis = document.getElementById("rsi-ema-opis");
+ const komunikat = document.getElementById("rsi-ema-komunikat");
+ const tabela = document.getElementById("rsi-ema-tabela");
+ if(!opis || !tabela) return;
+ badanie = badanie || {};
+ const historia = badanie.historia || {};
+ const parametry = badanie.parametry || {};
+ const linie = [
+  "Badanie: RSI + EMA200. Osobne od Snipera, strategii luk i portfela ExecutionTrader.",
+  "Zakres: " + (historia.poczatek_utc || badanie.poczatek_utc || "brak")
+   + " — " + (historia.koniec_utc || badanie.koniec_utc || "brak")
+   + ", świece " + (historia.liczba_swiec == null ? "brak" : historia.liczba_swiec) + ".",
+  historia.uwaga_zakresu || "Dostępne świece nie są testem od 2023 roku.",
+  historia.rozgrzewka_opis || "Rozgrzewka wskaźników nie jest jeszcze opisana.",
+  badanie.zmiana_wobec_pine || "",
+  badanie.obsluga_luk || "",
+  "Parametry: RSI " + (parametry.rsi_okres || 14)
+   + ", progi " + (parametry.rsi_dol || 30) + "/" + (parametry.rsi_gora || 70)
+   + ", EMA " + (parametry.ema_okres || 200)
+   + (parametry.ema_rosnaca ? ", EMA rosnąca względem 10 świec." : ", bez warunku rosnącej EMA.")
+   + " Wyjście: " + (parametry.opis_wyjscia || parametry.tryb_wyjscia || "brak") + ".",
+  "Kapitał " + plNum(parametry.kapital_usd == null ? 10000 : parametry.kapital_usd, 2)
+   + " USD, pozycja " + plPct(parametry.udzial_pozycji == null ? 0.1 : parametry.udzial_pozycji)
+   + ", prowizja " + plPct(parametry.prowizja_strona == null ? 0.001 : parametry.prowizja_strona)
+   + " od strony. Tick " + (parametry.tick_usd == null ? "brak, poślizg nienaliczony" : plNum(parametry.tick_usd, 2) + " USD")
+   + ", poślizg " + (parametry["poślizg_ticki"] == null ? 2 : parametry["poślizg_ticki"]) + " ticki.",
+  badanie.uwaga_skutecznosci || "Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności.",
+  "DRY_RUN. WYSLANO_ON_CHAIN=" + (badanie.wyslano_on_chain || "nie") + "."
+ ];
+ opis.textContent = linie.filter(Boolean).join(" ");
+ const warianty = badanie.warianty || [];
+ const podsumowanie = warianty.map(function(wariant){
+  const otwarta = wariant.pozycja_otwarta;
+  return (wariant.tryb_sl || "wariant")
+   + ": transakcje " + (wariant.liczba_transakcji == null ? "brak" : wariant.liczba_transakcji)
+   + ", koszty " + plNum(wariant.koszty_usd, 2)
+   + ", wynik netto " + plNum(wariant.wynik_netto_usd, 2)
+   + ", obsunięcie " + plNum(wariant.obsuniecie_max_usd, 2)
+   + " (" + plPct(wariant.obsuniecie_max_pct) + ")"
+   + ", pozycja " + (otwarta ? "otwarta od " + (otwarta.czas_wejscia_utc || "brak czasu") + " po " + plNum(otwarta.cena_wejscia, 4) : "brak");
+ });
+ if(karta){
+  karta.textContent = "RSI + EMA200: " + (badanie.status || "brak danych") + ". "
+   + (podsumowanie.join(" | ") || (badanie.powod || "Brak policzonego badania."))
+   + " DRY_RUN. WYSLANO_ON_CHAIN=" + (badanie.wyslano_on_chain || "nie") + ".";
+ }
+ if(komunikat){
+  const brak = badanie.status === "brak_danych" || badanie.status === "za_krotka_historia" || badanie.status === "bledne_dane";
+  if(brak){
+   komunikat.hidden = false;
+   komunikat.className = "card " + (badanie.status === "bledne_dane" ? "net-error" : "wait");
+   komunikat.textContent = (badanie.powod || "Brak danych badania RSI + EMA200.")
+    + " Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności.";
+  }else{
+   komunikat.hidden = true;
+   komunikat.textContent = "";
+  }
+ }
+ const body = tabela.querySelector("tbody");
+ if(!body) return;
+ body.replaceChildren();
+ for(const wariant of warianty){
+  const pozycje = (wariant.transakcje || []).slice();
+  if(wariant.pozycja_otwarta) pozycje.push(wariant.pozycja_otwarta);
+  if(!pozycje.length){
+   const tr = document.createElement("tr");
+   const td = document.createElement("td");
+   td.colSpan = 9;
+   td.textContent = (wariant.tryb_sl || "wariant") + ": brak transakcji. To nie jest potwierdzona skuteczność.";
+   tr.appendChild(td);
+   body.appendChild(tr);
+   continue;
+  }
+  for(const pozycja of pozycje){
+   const tr = document.createElement("tr");
+   cell(tr, pozycja.wariant || wariant.tryb_sl || "");
+   cell(tr, (pozycja.czas_sygnalu_utc || "brak") + " @ " + plNum(pozycja.cena_sygnalu, 4));
+   cell(tr, (pozycja.czas_wejscia_utc || "brak") + " @ " + plNum(pozycja.cena_wejscia, 4));
+   cell(tr, plNum(pozycja.sl, 4));
+   cell(tr, plNum(pozycja.tp, 4));
+   cell(tr, pozycja.otwarta ? "otwarta, wycena " + plNum(pozycja.wycena_close_usd, 4) : (pozycja.czas_wyjscia_utc || "brak") + " @ " + plNum(pozycja.cena_wyjscia, 4));
+   cell(tr, pozycja.otwarta ? "pozycja otwarta" : (pozycja.powod_wyjscia || "brak"));
+   cell(tr, plNum(pozycja.koszty_usd, 2));
+   cell(tr, pozycja.otwarta ? "niezrealizowany " + plNum(pozycja.niezrealizowany_po_koszcie_wejscia_usd, 2) : plNum(pozycja.wynik_netto_usd, 2));
+   body.appendChild(tr);
+  }
+ }
 }
 function renderStrategyResearcher(badacz){
  const opis = document.getElementById("strategy-researcher-opis");
@@ -1256,6 +1363,7 @@ async function refreshDesk(){
   renderKontrole(data);
   renderQuantCandle(data.quant_candle);
   renderStrategyResearcher(data.strategy_researcher);
+  renderRsiEma(data.rsi_ema);
   renderOnchainSolana(data.onchain_solana);
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
