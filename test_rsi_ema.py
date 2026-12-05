@@ -299,6 +299,9 @@ class TestRsiEmaBadanie(unittest.TestCase):
         self.assertEqual(widok["historia"]["poczatek_utc"], swiece[0]["czas_utc"])
         self.assertEqual(widok["historia"]["koniec_utc"], swiece[-1]["czas_utc"])
         self.assertIn("indeksie 209", widok["historia"]["rozgrzewka_opis"])
+        self.assertIsNotNone(widok["odczyt"]["rsi"])
+        self.assertIsNotNone(widok["odczyt"]["ema"])
+        self.assertFalse(widok["modele_identyczne"])
         self.assertIn("nie jest test od 2023 roku", widok["powod"])
         self.assertFalse(widok["skutecznosc_potwierdzona"])
         self.assertIn("od tej ceny wykonania", widok["zmiana_wobec_pine"])
@@ -316,6 +319,11 @@ class TestRsiEmaBadanie(unittest.TestCase):
         self.assertEqual(widok["warianty"][0]["liczba_transakcji"], 0)
         self.assertFalse(widok["skutecznosc_potwierdzona"])
         self.assertIn("nie ma transakcji", widok["powod"])
+        self.assertFalse(widok["modele_identyczne"])
+        self.assertIsNotNone(widok["odczyt"]["rsi"])
+        self.assertIsNotNone(widok["odczyt"]["ema"])
+        self.assertIsNotNone(widok["odczyt"]["atr"])
+        self.assertEqual(widok["warianty"][0]["wskaznik"]["stan"], "brak")
 
     def test_sciezka_wchodzi_na_open_i_nie_czyta_przyszlosci(self):
         swiece = _sciezka_z_wejsciem()
@@ -349,6 +357,16 @@ class TestRsiEmaBadanie(unittest.TestCase):
             transakcja["wynik_netto_usd"],
         )
         self.assertLess(powtornie["warianty"][0]["transakcje"][0]["indeks_wyjscia"], len(swiece) - 1)
+        wskaznik = procent["wskaznik"]
+        self.assertEqual(wskaznik["model"], "wskaznik")
+        self.assertFalse(widok["modele_identyczne"])
+        self.assertIn("nie są identyczne", widok["rozdzielenie_modeli"])
+        self.assertIsNotNone(widok["odczyt"]["rsi"])
+        self.assertIsNotNone(widok["odczyt"]["ema"])
+        self.assertIsNotNone(widok["odczyt"]["atr"])
+        wejscie_wskaznika = next(item for item in wskaznik["zdarzenia"] if item["rodzaj"] == "wejscie")
+        self.assertEqual(wejscie_wskaznika["cena"], transakcja["cena_sygnalu"])
+        self.assertNotEqual(wejscie_wskaznika["cena"], transakcja["cena_wejscia"])
 
     def test_panel_liczy_badanie_z_gotowych_swiec_bez_drugiego_http(self):
         kod = Path(rsi_ema.__file__).read_text(encoding="utf-8")
@@ -367,10 +385,83 @@ class TestRsiEmaBadanie(unittest.TestCase):
         self.assertIn('id="rsi-ema-sekcja"', html)
         self.assertIn("function renderRsiEma", html)
         self.assertIn("nie są testem od 2023 roku", html)
-        self.assertIn("SL/TP są liczone od ceny wykonania", html)
+        self.assertIn("SL/TP tego badania są liczone od ceny wykonania", html)
         self.assertIn("jawnym ticku 0,01 USD", html)
         self.assertIn("DRY_RUN, WYSLANO_ON_CHAIN=nie", html)
         self.assertIn("nie zmienia Snipera", html)
+        self.assertIn('id="rsi-ema-wskaznik"', html)
+        self.assertIn("od następnej świecy", html)
+        self.assertIn("Wskaźnik i badanie wykonania nie są identyczne.", html)
+
+
+class TestWskaznik(unittest.TestCase):
+    def test_wejscie_po_close_i_sl_od_nastepnej_swiecy(self):
+        swiece = [
+            _bar(100, 101, 90, 100, "2026-06-01T00:00:00+00:00"),
+            _bar(100, 100.4, 99.5, 100.1, "2026-06-01T00:05:00+00:00"),
+        ]
+        wskaznik = rsi_ema.prowadz_wskaznik(swiece, [0], [], tryb_sl="procent", atr=[1, 1])
+        self.assertEqual(wskaznik["stan"], "long")
+        self.assertEqual(wskaznik["zdarzenia"][0]["rodzaj"], "wejscie")
+        self.assertEqual(wskaznik["sygnal"], "brak")
+        self.assertEqual(wskaznik["liczba_wyjsc"], 0)
+        self.assertEqual(wskaznik["cena_wejscia"], 100)
+        self.assertAlmostEqual(wskaznik["sl"], 98)
+        self.assertAlmostEqual(wskaznik["tp"], 104)
+        samo = rsi_ema.prowadz_wskaznik(swiece[:1], [0], [], tryb_sl="procent", atr=[1])
+        self.assertEqual(samo["stan"], "long")
+        self.assertEqual(samo["sygnal"], "wejscie")
+        self.assertEqual(samo["liczba_wyjsc"], 0)
+        wykonanie = rsi_ema.egzekwuj(swiece[:1], [0], [], tryb_sl="procent", atr=[1])
+        self.assertEqual(wykonanie["liczba_transakcji"], 0)
+        self.assertIsNone(wykonanie["pozycja_otwarta"])
+        self.assertNotEqual(samo["stan"], "brak")
+
+    def test_kolejnosc_sl_tp_rsi_i_brak_wejscia_na_swiecy_wyjscia(self):
+        wejscie = _bar(100, 100, 100, 100, "2026-06-01T00:00:00+00:00")
+        oba = _bar(100, 110, 90, 100, "2026-06-01T00:05:00+00:00")
+        tylko_tp = _bar(100, 110, 99, 100, "2026-06-01T00:10:00+00:00")
+        tylko_rsi = _bar(100, 103, 99, 101, "2026-06-01T00:15:00+00:00")
+        sl = rsi_ema.prowadz_wskaznik([wejscie, oba], [0, 1], [1], tryb_sl="procent")
+        self.assertEqual(sl["sygnal"], "wyjscie_sl")
+        self.assertEqual(sl["stan"], "brak")
+        self.assertEqual([item["rodzaj"] for item in sl["zdarzenia"]], ["wejscie", "wyjscie_sl"])
+        self.assertEqual(sl["zdarzenia"][1]["cena"], sl["zdarzenia"][0]["sl"])
+        po_wyjsciu = rsi_ema.prowadz_wskaznik(
+            [wejscie, oba, _bar(100, 101, 99, 100, "2026-06-01T00:10:00+00:00")],
+            [0, 1],
+            [1],
+            tryb_sl="procent",
+        )
+        self.assertEqual(po_wyjsciu["sygnal"], "brak")
+        self.assertEqual(po_wyjsciu["stan"], "brak")
+        self.assertEqual([item["rodzaj"] for item in po_wyjsciu["zdarzenia"]], ["wejscie", "wyjscie_sl"])
+        tp = rsi_ema.prowadz_wskaznik([wejscie, tylko_tp], [0, 1], [1], tryb_sl="procent")
+        self.assertEqual(tp["sygnal"], "wyjscie_tp")
+        self.assertEqual([item["rodzaj"] for item in tp["zdarzenia"]], ["wejscie", "wyjscie_tp"])
+        rsi = rsi_ema.prowadz_wskaznik([wejscie, tylko_rsi], [0], [1], tryb_sl="procent")
+        self.assertEqual(rsi["sygnal"], "wyjscie_rsi")
+        self.assertEqual(rsi["zdarzenia"][1]["cena"], 101)
+        self.assertEqual([item["rodzaj"] for item in rsi["zdarzenia"]], ["wejscie", "wyjscie_rsi"])
+
+    def test_atr_wskaznika_liczy_sie_od_close(self):
+        swiece = [_bar(110, 112, 108, 110), _bar(110, 111, 109, 110)]
+        wskaznik = rsi_ema.prowadz_wskaznik(swiece, [0], [], tryb_sl="atr", atr=[1.5, 9])
+        self.assertAlmostEqual(wskaznik["sl"], 110 - 3)
+        self.assertAlmostEqual(wskaznik["tp"], 110 + 6)
+        wykonanie = rsi_ema.egzekwuj(swiece, [0], [], tryb_sl="atr", atr=[1.5, 9])
+        self.assertNotEqual(wskaznik["cena_wejscia"], wykonanie["pozycja_otwarta"]["cena_wejscia"])
+        self.assertNotEqual(wskaznik["sl"], wykonanie["pozycja_otwarta"]["sl"])
+
+    def test_sygnal_ostatniej_swiecy_nie_jest_wykonaniem(self):
+        swiece = [_bar(100, 120, 100, 120)]
+        wskaznik = rsi_ema.prowadz_wskaznik(swiece, [0], [], tryb_sl="procent", atr=[1.0])
+        wykonanie = rsi_ema.egzekwuj(swiece, [0], [], tryb_sl="procent", atr=[1.0])
+        self.assertEqual(wskaznik["stan"], "long")
+        self.assertEqual(wskaznik["sygnal"], "wejscie")
+        self.assertEqual(wskaznik["cena_wejscia"], 120)
+        self.assertIsNone(wykonanie["pozycja_otwarta"])
+        self.assertEqual(wykonanie["liczba_transakcji"], 0)
 
 
 class TestRsiEmaWPanelu(unittest.TestCase):

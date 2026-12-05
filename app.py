@@ -268,9 +268,11 @@ footer{margin:30px 0;color:#94a3b8}
 <p class="muted" id="strategy-researcher-nakladanie"></p>
 </div>
 <h2>RSI + EMA200 — osobne badanie</h2>
-<p class="muted">Osobne badanie na już pobranych, zamkniętych świecach Kraken SOL/USD 5 min. Bez nowego HTTP. RSI 14, progi 30/70, cena powyżej EMA200 i EMA wyższa niż 10 świec wcześniej. Wejście po przecięciu RSI ponad 30. Sygnał na zamknięciu, wejście na następnym otwarciu. SL/TP są liczone od ceny wykonania, nie od close sygnału jak w oryginalnym Pine. Dwa ticki poślizgu przy jawnym ticku 0,01 USD. Luka przez SL albo TP rozlicza się po otwarciu. Świeca, która sięga obu poziomów, wychodzi na SL. Kapitał badawczy 10 000 USD, pozycja 10%, jedna pozycja long, prowizja 0,1% od strony. To nie zmienia Snipera, strategii luk ani portfela ExecutionTrader. DRY_RUN, WYSLANO_ON_CHAIN=nie. Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności. Dostępne świece, także 720, nie są testem od 2023 roku.</p>
+<p class="muted">Osobne badanie na już pobranych, zamkniętych świecach Kraken SOL/USD 5 min. Bez nowego HTTP. RSI 14, progi 30/70, cena powyżej EMA200 i EMA wyższa niż 10 świec wcześniej. Wejście po przecięciu RSI ponad 30. Wskaźnik oznacza pozycję po close, a SL/TP sprawdza od następnej świecy w kolejności SL, potem TP, potem RSI. Na świecy wyjścia nie wchodzi ponownie. Badanie wykonania zostawia sygnał na zamknięciu i modeluje zlecenie na następnym otwarciu. SL/TP tego badania są liczone od ceny wykonania. Wskaźnik i badanie wykonania nie są identyczne. Dwa ticki poślizgu przy jawnym ticku 0,01 USD. Luka przez SL albo TP w badaniu wykonania rozlicza się po otwarciu. Świeca, która sięga obu poziomów, wychodzi na SL. Kapitał badawczy 10 000 USD, pozycja 10%, jedna pozycja long, prowizja 0,1% od strony. To nie zmienia Snipera, strategii luk ani portfela ExecutionTrader. DRY_RUN, WYSLANO_ON_CHAIN=nie. Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności. Dostępne świece, także 720, nie są testem od 2023 roku.</p>
 <div id="rsi-ema-sekcja">
 <div class="card" id="rsi-ema-opis">Ładowanie badania RSI + EMA200...</div>
+<div class="card" id="rsi-ema-wskaznik">Ładowanie stanu wskaźnika...</div>
+<p class="muted" id="rsi-ema-rozdzielenie"></p>
 <p class="card" id="rsi-ema-komunikat" hidden></p>
 <div class="scroll" id="rsi-ema-tabela-wrap">
 <table id="rsi-ema-tabela">
@@ -747,10 +749,40 @@ function renderRsiEma(badanie){
    + ", prowizja " + plPct(parametry.prowizja_strona == null ? 0.001 : parametry.prowizja_strona)
    + " od strony. Tick " + (parametry.tick_usd == null ? "brak, poślizg nienaliczony" : plNum(parametry.tick_usd, 2) + " USD")
    + ", poślizg " + (parametry["poślizg_ticki"] == null ? 2 : parametry["poślizg_ticki"]) + " ticki.",
+  badanie.rozdzielenie_modeli || "Wskaźnik i badanie wykonania nie są identyczne.",
   badanie.uwaga_skutecznosci || "Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności.",
   "DRY_RUN. WYSLANO_ON_CHAIN=" + (badanie.wyslano_on_chain || "nie") + "."
  ];
  opis.textContent = linie.filter(Boolean).join(" ");
+ const odczyt = badanie.odczyt || {};
+ const boxWskaznika = document.getElementById("rsi-ema-wskaznik");
+ const linieWskaznika = [
+  "Odczyt ostatniej zamkniętej świecy: RSI " + plNum(odczyt.rsi, 2)
+   + ", EMA " + plNum(odczyt.ema, 2)
+   + ", ATR " + plNum(odczyt.atr, 4)
+   + ", close " + plNum(odczyt.close, 4) + "."
+ ];
+ for(const wariant of (badanie.warianty || [])){
+  const wskaznik = wariant.wskaznik || {};
+  const pozycja = wskaznik.pozycja || {};
+  linieWskaznika.push(
+   "Wskaźnik " + (wariant.tryb_sl || "")
+   + ": stan " + (wskaznik.stan || "brak")
+   + ", sygnał ostatniej świecy " + (wskaznik.sygnal || "brak")
+   + ", wejście " + plNum(pozycja.cena_wejscia, 4)
+   + ", SL " + plNum(wskaznik.sl, 4)
+   + ", TP " + plNum(wskaznik.tp, 4) + "."
+  );
+ }
+ if(!((badanie.warianty || []).length)){
+  linieWskaznika.push("Wskaźnik: brak umownej pozycji. Sygnał niedostępny przed końcem rozgrzewki.");
+ }
+ if(boxWskaznika) boxWskaznika.textContent = linieWskaznika.join(" ");
+ const rozdzielenie = document.getElementById("rsi-ema-rozdzielenie");
+ if(rozdzielenie){
+  rozdzielenie.textContent = (badanie.rozdzielenie_modeli || "Wskaźnik i badanie wykonania nie są identyczne.")
+   + " Tabela poniżej jest badaniem wykonania, z sygnałem na zamknięciu i zleceniem na następnym otwarciu.";
+ }
  const warianty = badanie.warianty || [];
  const podsumowanie = warianty.map(function(wariant){
   const otwarta = wariant.pozycja_otwarta;
@@ -763,8 +795,13 @@ function renderRsiEma(badanie){
    + ", pozycja " + (otwarta ? "otwarta od " + (otwarta.czas_wejscia_utc || "brak czasu") + " po " + plNum(otwarta.cena_wejscia, 4) : "brak");
  });
  if(karta){
+  const odczytKarty = badanie.odczyt || {};
   karta.textContent = "RSI + EMA200: " + (badanie.status || "brak danych") + ". "
+   + "Wskaźnik RSI " + plNum(odczytKarty.rsi, 2)
+   + ", EMA " + plNum(odczytKarty.ema, 2)
+   + ", ATR " + plNum(odczytKarty.atr, 4) + ". "
    + (podsumowanie.join(" | ") || (badanie.powod || "Brak policzonego badania."))
+   + " Wskaźnik i wykonanie nie są identyczne."
    + " DRY_RUN. WYSLANO_ON_CHAIN=" + (badanie.wyslano_on_chain || "nie") + ".";
  }
  if(komunikat){

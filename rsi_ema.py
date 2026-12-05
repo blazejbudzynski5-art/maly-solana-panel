@@ -3,11 +3,12 @@
 To osobna symulacja badawcza. Nie składa zleceń, nie woła HTTP i nie
 zmienia Snipera, strategii luk ani portfela ExecutionTrader.
 
-Sygnał jest liczony na zamknięciu świecy. Wejście jest modelowane na
-otwarciu następnej świecy. SL i TP są liczone od ceny tego wykonania,
-a nie od zamknięcia świecy sygnału. To jest świadoma różnica wobec
-oryginalnego Pine, który ustawia poziomy od close sygnału w tej samej
-instrukcji co wejście, podczas gdy samo wejście pada na kolejne open.
+Są dwa rozdzielone modele. Wskaźnik, według reguł indicator(), oznacza
+pozycję na zamknięciu sygnału. SL i TP sprawdza od następnej świecy,
+w kolejności SL, potem TP, potem RSI, i nie wchodzi ponownie na świecy
+wyjścia. Badanie wykonania zostawia sygnał na zamknięciu, a zlecenie
+modeluje na następnym otwarciu. SL i TP tego badania są liczone od ceny
+wykonania. Wyników obu modeli nie wolno czytać jako identycznych.
 """
 
 from __future__ import annotations
@@ -74,6 +75,17 @@ UWAGA_ZAKRESU = (
 )
 UWAGA_SKUTECZNOSCI = (
     "Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności."
+)
+OPIS_WSKAZNIKA = (
+    "Umowny stan wskaźnika. Wejście po zamknięciu. SL i TP są sprawdzane "
+    "od następnej świecy, w kolejności SL, potem TP, potem RSI. "
+    "Na świecy wyjścia nie ma ponownego wejścia."
+)
+OPIS_ROZDZIELENIA = (
+    "Wskaźnik i badanie wykonania nie są identyczne. Wskaźnik oznacza pozycję "
+    "na close sygnału i liczy SL/TP od tego close. Badanie z kosztami zostawia "
+    "sygnał na zamknięciu, a wykonanie modeluje na następnym otwarciu, z poślizgiem "
+    "i prowizją, a SL/TP liczy od ceny wykonania."
 )
 
 
@@ -312,6 +324,126 @@ def _czas(swieca: dict, pole: str) -> str | None:
     return str(wartosc)
 
 
+def _odczyt_ostatni(swiece: list[dict], wskazniki: dict) -> dict:
+    if not swiece:
+        return {"indeks": None, "czas_utc": None, "close": None, "rsi": None, "ema": None, "atr": None}
+    i = len(swiece) - 1
+
+    def wartosc(nazwa: str):
+        seria = wskazniki.get(nazwa) or []
+        if i >= len(seria) or seria[i] is None:
+            return None
+        return _r(seria[i])
+
+    return {
+        "indeks": i,
+        "czas_utc": _czas(swiece[i], "czas_utc"),
+        "close": _r(float(swiece[i]["close"])),
+        "rsi": wartosc("rsi"),
+        "ema": wartosc("ema"),
+        "atr": wartosc("atr"),
+    }
+
+
+def prowadz_wskaznik(
+    swiece: list[dict],
+    wejscia: list[int],
+    wyjscia_rsi: list[int],
+    *,
+    tryb_sl: str,
+    atr: list[float | None] | None = None,
+    tryb_wyjscia: str = TRYB_PRZECIECIE_70,
+) -> dict:
+    """Umowna pozycja wskaźnika. Bez prowizji, bez poślizgu i bez fillu na open."""
+    wejscia_set = {i for i in wejscia if isinstance(i, int)}
+    wyjscia_set = {i for i in wyjscia_rsi if isinstance(i, int)}
+    atr = atr if atr is not None else [None] * len(swiece)
+    pozycja = None
+    zdarzenia = []
+    sygnal = "brak"
+    for i, swieca in enumerate(swiece):
+        wyszedl = False
+        sygnal = "brak"
+        if pozycja is not None and i > pozycja["indeks_wejscia"]:
+            low = float(swieca["low"])
+            high = float(swieca["high"])
+            if low <= pozycja["sl"]:
+                zdarzenia.append(_zdarzenie_wskaznika(pozycja, i, swieca, pozycja["sl"], "wyjscie_sl"))
+                pozycja = None
+                wyszedl = True
+                sygnal = "wyjscie_sl"
+            elif high >= pozycja["tp"]:
+                zdarzenia.append(_zdarzenie_wskaznika(pozycja, i, swieca, pozycja["tp"], "wyjscie_tp"))
+                pozycja = None
+                wyszedl = True
+                sygnal = "wyjscie_tp"
+            elif i in wyjscia_set:
+                cena = float(swieca["close"])
+                zdarzenia.append(_zdarzenie_wskaznika(pozycja, i, swieca, cena, "wyjscie_rsi"))
+                pozycja = None
+                wyszedl = True
+                sygnal = "wyjscie_rsi"
+            else:
+                sygnal = "brak"
+        elif pozycja is not None:
+            sygnal = "brak"
+        if pozycja is None and not wyszedl and i in wejscia_set:
+            cena = float(swieca["close"])
+            atr_wejscia = atr[i] if 0 <= i < len(atr) else None
+            poziomy = _poziomy(cena, tryb_sl, atr_wejscia)
+            if poziomy is None or cena <= 0:
+                continue
+            sl, tp = poziomy
+            pozycja = {
+                "indeks_wejscia": i,
+                "swieca_wejscia": swieca,
+                "cena_wejscia": cena,
+                "sl": sl,
+                "tp": tp,
+                "atr_wejscia": atr_wejscia,
+            }
+            zdarzenia.append(_zdarzenie_wskaznika(pozycja, i, swieca, cena, "wejscie"))
+            sygnal = "wejscie"
+    otwarta = None
+    if pozycja is not None:
+        otwarta = {
+            "stan": "long",
+            "indeks_wejscia": pozycja["indeks_wejscia"],
+            "czas_wejscia_utc": _czas(pozycja["swieca_wejscia"], "czas_utc"),
+            "cena_wejscia": _r(pozycja["cena_wejscia"]),
+            "sl": _r(pozycja["sl"]),
+            "tp": _r(pozycja["tp"]),
+            "atr_wejscia": None if pozycja["atr_wejscia"] is None else _r(pozycja["atr_wejscia"]),
+        }
+    return {
+        "model": "wskaznik",
+        "tryb_sl": tryb_sl,
+        "tryb_wyjscia": tryb_wyjscia,
+        "stan": "long" if otwarta else "brak",
+        "sygnal": sygnal,
+        "pozycja": otwarta,
+        "sl": None if otwarta is None else otwarta["sl"],
+        "tp": None if otwarta is None else otwarta["tp"],
+        "cena_wejscia": None if otwarta is None else otwarta["cena_wejscia"],
+        "liczba_wejsc": sum(1 for item in zdarzenia if item["rodzaj"] == "wejscie"),
+        "liczba_wyjsc": sum(1 for item in zdarzenia if item["rodzaj"] != "wejscie"),
+        "zdarzenia": zdarzenia,
+        "opis": OPIS_WSKAZNIKA,
+    }
+
+
+def _zdarzenie_wskaznika(pozycja: dict, i: int, swieca: dict, cena: float, rodzaj: str) -> dict:
+    return {
+        "rodzaj": rodzaj,
+        "indeks": i,
+        "czas_utc": _czas(swieca, "czas_utc"),
+        "cena": _r(cena),
+        "cena_wejscia": _r(pozycja["cena_wejscia"]),
+        "sl": _r(pozycja["sl"]),
+        "tp": _r(pozycja["tp"]),
+    }
+
+
 def egzekwuj(
     swiece: list[dict],
     wejscia: list[int],
@@ -539,7 +671,8 @@ def _meta_historii(swiece: list[dict], wymagaj_ema_rosnaca: bool) -> dict:
             + str(pierwszy)
             + ", bo potrzebne jest porównanie z EMA sprzed "
             + str(EMA_WZROST_SWIEC)
-            + " świec. Wejście wymaga jeszcze następnego otwarcia."
+            + " świec. Wskaźnik oznacza pozycję na tym zamknięciu. "
+            "Badanie wykonania potrzebuje jeszcze następnego otwarcia."
         ),
         "to_nie_jest_test_od_2023": True,
         "uwaga_zakresu": UWAGA_ZAKRESU,
@@ -563,6 +696,9 @@ def _widok_pusty(powod: str, status: str, swiece: list[dict] | None, tryb_wyjsci
         "obsluga_luk": OBSLUGA_LUK,
         "parametry": _parametry(tryb_wyjscia, ema_rosnaca, TICK_USD),
         "historia": historia,
+        "odczyt": None,
+        "rozdzielenie_modeli": OPIS_ROZDZIELENIA,
+        "modele_identyczne": False,
         "warianty": [],
         "liczba_swiec": historia["liczba_swiec"],
         "poczatek_utc": historia["poczatek_utc"],
@@ -630,61 +766,84 @@ def zbadaj(
         )
     wskazniki = oblicz_wskazniki(swiece)
     pierwszy = pierwszy_indeks_sygnalu(wymagaj_ema_rosnaca)
-    potrzebne = pierwszy + 2
     historia = _meta_historii(swiece, wymagaj_ema_rosnaca)
-    if len(swiece) < potrzebne:
+    odczyt = _odczyt_ostatni(swiece, wskazniki)
+    if len(swiece) <= pierwszy:
         widok = _widok_pusty(
             "Za mało zamkniętych świec po rozgrzewce wskaźników. "
-            "Potrzeba co najmniej "
-            + str(potrzebne)
-            + " świec, jest "
+            "Pierwszy sygnał jest możliwy na indeksie "
+            + str(pierwszy)
+            + ", jest "
             + str(len(swiece))
-            + ". To nie jest test od 2023 roku.",
+            + " świec. To nie jest test od 2023 roku.",
             "za_krotka_historia",
             swiece,
             tryb_wyjscia,
             wymagaj_ema_rosnaca,
         )
         widok["historia"] = historia
+        widok["odczyt"] = odczyt
         widok["liczba_swiec"] = len(swiece)
         widok["poczatek_utc"] = historia["poczatek_utc"]
         widok["koniec_utc"] = historia["koniec_utc"]
         return widok
 
-    wejscia = [
+    wejscia_wskaznika = [
         i
-        for i in range(pierwszy, len(swiece) - 1)
+        for i in range(pierwszy, len(swiece))
         if sygnal_wejscia(swiece, i, wymagaj_ema_rosnaca=wymagaj_ema_rosnaca, wskazniki=wskazniki)
     ]
+    wejscia_wykonania = [i for i in wejscia_wskaznika if i + 1 < len(swiece)]
     wyjscia = [
         i
         for i in range(pierwszy, len(swiece))
         if sygnal_wyjscia_rsi(swiece, i, tryb_wyjscia, wskazniki=wskazniki)
     ]
-    warianty = [
-        egzekwuj(
+    warianty = []
+    for tryb_sl in TRYBY_SL:
+        wykonanie = egzekwuj(
             swiece,
-            wejscia,
+            wejscia_wykonania,
             wyjscia,
             tryb_sl=tryb_sl,
             atr=wskazniki["atr"],
             tick_usd=tick_usd,
             tryb_wyjscia=tryb_wyjscia,
         )
-        for tryb_sl in TRYBY_SL
-    ]
+        wykonanie["wskaznik"] = prowadz_wskaznik(
+            swiece,
+            wejscia_wskaznika,
+            wyjscia,
+            tryb_sl=tryb_sl,
+            atr=wskazniki["atr"],
+            tryb_wyjscia=tryb_wyjscia,
+        )
+        wykonanie["model"] = "wykonanie"
+        warianty.append(wykonanie)
     liczba = sum(item["liczba_transakcji"] for item in warianty)
     otwarte = sum(1 for item in warianty if item["pozycja_otwarta"])
+    stany = ", ".join(
+        item["tryb_sl"] + " " + item["wskaznik"]["stan"] + "/" + item["wskaznik"]["sygnal"]
+        for item in warianty
+    )
     if liczba == 0 and otwarte == 0:
         powod = (
-            "W tym zakresie nie ma transakcji. "
+            "Badanie wykonania nie ma transakcji. Wskaźnik: "
+            + stany
+            + ". "
+            + OPIS_ROZDZIELENIA
+            + " "
             + UWAGA_SKUTECZNOSCI
         )
     else:
         powod = (
-            "Policzono "
+            "Badanie wykonania: "
             + str(liczba)
-            + " zamkniętych transakcji w dwóch wariantach SL/TP. "
+            + " zamkniętych transakcji. Wskaźnik: "
+            + stany
+            + ". "
+            + OPIS_ROZDZIELENIA
+            + " "
             + UWAGA_SKUTECZNOSCI
         )
     return {
@@ -700,13 +859,17 @@ def zbadaj(
         "uwaga_skutecznosci": UWAGA_SKUTECZNOSCI,
         "zmiana_wobec_pine": ZMIANA_WOBEC_PINE,
         "obsluga_luk": OBSLUGA_LUK,
+        "rozdzielenie_modeli": OPIS_ROZDZIELENIA,
+        "modele_identyczne": False,
         "parametry": _parametry(tryb_wyjscia, wymagaj_ema_rosnaca, tick_usd),
         "historia": historia,
+        "odczyt": odczyt,
         "warianty": warianty,
         "liczba_swiec": len(swiece),
         "poczatek_utc": historia["poczatek_utc"],
         "koniec_utc": historia["koniec_utc"],
-        "liczba_sygnalow_wejscia": len(wejscia),
+        "liczba_sygnalow_wejscia": len(wejscia_wykonania),
+        "liczba_sygnalow_wskaznika": len(wejscia_wskaznika),
     }
 
 
