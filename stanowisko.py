@@ -80,6 +80,7 @@ from quant_candle import (
 )
 import strategy_researcher
 import onchain_solana
+from widok_zrodel import pola_widoku
 
 
 INTERWAL_S = 0.4
@@ -2852,6 +2853,39 @@ def _opis_wstrzymania(nazwa: str, zrodlo: dict, wiek: float | None, nadaje: bool
     return f"{nazwa}: nieświeża, wiek {round(wiek * 1000)} ms"
 
 
+def _prog_widoku_coingecko() -> float | None:
+    """Próg etykiety na ekranie. Osobno od progu 2,5 s używanego do sygnału."""
+    try:
+        prog = float(interwal_coingecko())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(prog) or prog <= 0:
+        return None
+    return prog
+
+
+def _dopisz_widok_zrodla(
+    cel: dict,
+    zrodlo: dict,
+    *,
+    cena,
+    wiek: float | None,
+    aktualne: bool,
+    referencyjna: bool,
+    coingecko: bool,
+) -> None:
+    pola = pola_widoku(
+        cena_ok=_cena_ok(cena),
+        blad=zrodlo.get("blad") or "",
+        aktualne=aktualne,
+        referencyjna=referencyjna,
+        coingecko=coingecko,
+        wiek_s=wiek,
+        pobrano_utc=zrodlo.get("czas_pobrania_utc") or zrodlo.get("czas_utc"),
+    )
+    cel.update(pola)
+
+
 def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
     teraz = time.monotonic() if teraz is None else teraz
     wiersze = []
@@ -2876,6 +2910,11 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
             powod = _opis_wstrzymania(nazwa, zrodlo, wiek, swieza)
             if powod:
                 powody.append(powod)
+        if nazwa == "CoinGecko":
+            prog = _prog_widoku_coingecko()
+            aktualne = _do_sygnalu(zrodlo, teraz, prog)[0] if prog is not None else False
+        else:
+            aktualne = swieza
         wiersz = {
             "zrodlo": nazwa,
             "cena": cena,
@@ -2890,11 +2929,30 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
             wiersz["czas_pobrania_utc"] = zrodlo.get("czas_pobrania_utc")
             wiersz["czas_aktualizacji_utc"] = zrodlo.get("czas_aktualizacji_utc")
             wiersz["czas_ostatniego_handlu_utc"] = zrodlo.get("czas_ostatniego_handlu_utc")
+        _dopisz_widok_zrodla(
+            wiersz,
+            zrodlo,
+            cena=cena,
+            wiek=wiek,
+            aktualne=aktualne,
+            referencyjna=referencyjna,
+            coingecko=nazwa == "CoinGecko",
+        )
         wiersze.append(wiersz)
 
     jupiter = ceny.get("Jupiter") or {}
     jup_cena = jupiter.get("cena")
     jup_swieza, jup_wiek = _do_sygnalu(jupiter, teraz)
+    widok_jup: dict = {}
+    _dopisz_widok_zrodla(
+        widok_jup,
+        jupiter,
+        cena=jup_cena,
+        wiek=jup_wiek,
+        aktualne=jup_swieza,
+        referencyjna=False,
+        coingecko=False,
+    )
     powod_jup = _opis_wstrzymania("Jupiter", jupiter, jup_wiek, jup_swieza)
     if powod_jup:
         powody.insert(0, powod_jup)
@@ -2915,6 +2973,11 @@ def ocen_radar(ceny: dict, teraz: float | None = None) -> dict:
         "jupiter": jup_cena,
         "jupiter_swieza": jup_swieza,
         "jupiter_wiek_ms": None if jup_wiek is None else round(jup_wiek * 1000),
+        "jupiter_wiek_tekst": widok_jup["wiek_tekst"],
+        "jupiter_stan_kod": widok_jup["stan_kod"],
+        "jupiter_stan_opis": widok_jup["stan_opis"],
+        "jupiter_stan_szczegol": widok_jup["stan_szczegol"],
+        "jupiter_pobrano_utc": widok_jup["pobrano_utc"],
         "jupiter_blad": jupiter.get("blad") or "",
         "jupiter_host": jupiter.get("host") or "",
         "mediana_cex": mediana,

@@ -31,6 +31,8 @@ Zakładka „Długi ogon” woła na żądanie trzy endpointy on-chain, z pamię
 
 Lista tokenów pochodzi z lokalnego CSV skanera, nie z Megafilter. Werdykt CZYSTO / UWAGA / BLOKADA / BAZOWY liczy panel i jest podpisany jako werdykt panelu, nie pole CoinGecko. Porównanie Shield zestawia mint/freeze z RPC z Token Info. Napis „Data by Coingecko API” stoi przy tej zakładce.
 
+Pasek „Rynek SOL” i wykres pod nim biorą świece z `GET /onchain/networks/solana/pools/Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE/ohlcv/minute?aggregate=5&limit=48&currency=usd&token=base`. To pula Orca SOL/USDC, ta sama co odniesienie w zakładce zaufania. Base to mint SOL. Pamięć trwa co najmniej 600 s i nie wchodzi w takt ceny ani w prognozę żądań tego taktu. Awaria zostawia ostatnie świece. Ostatnia świeca 5 min może być jeszcze otwarta i nie jest sygnałem.
+
 Napis „Data by Coingecko API” stoi tylko przy danych CoinGecko. Ceny Jupitera, Binance, OKX i Krakena nie są przypisywane do CoinGecko.
 
 ## How Solana is used
@@ -48,13 +50,21 @@ python3 app.py
 
 W przeglądarce na tym samym komputerze: http://127.0.0.1:8766
 
-Plik `.env` zostaje lokalnie. W `.env.example` jest tylko puste miejsce na klucz. Bez uzupełnionego `COINGECKO_API_KEY` panel wstaje, a wiersz CoinGecko pokazuje stan niedostępny. Przy `COINGECKO_DEMO=1` i braku klucza widać tryb demo oraz ten sam stan niedostępny.
+Na górze zakładki Panel jest pasek „Rynek SOL”: cena, luka, wiek po polsku i kolorowy stan każdego źródła (świeże, nieświeże, odniesienie, nieaktualne, błąd, niedostępne). Pod spodem wykres 5-minutowych świec SOL z puli Orca na Solanie. Zakładki „Czy tej cenie można ufać?” i „Długi ogon” zostają. Panel jest DRY_RUN: bez portfela, bez podpisu i bez wysyłki na sieć.
+
+Plik `.env` zostaje lokalnie. W `.env.example` jest tylko puste miejsce na klucz. Bez uzupełnionego `COINGECKO_API_KEY` panel wstaje, a wiersz CoinGecko pokazuje stan niedostępny. Przy `COINGECKO_DEMO=1` i braku klucza widać tryb demo oraz ten sam stan niedostępny. Wykres używa tego samego klucza i nie dokłada zmiennej. Pamięć wykresu trwa co najmniej 600 s, także gdy takt ceny jest krótszy. To jedno żądanie OHLCV poza cyklem ceny (cykl zostaje: cena z pul i `simple/price`).
+
+English: open http://127.0.0.1:8766, read the SOL strip and the Orca pool chart at the top, then the trust and long-tail tabs. Paper only.
 
 ## What's new since Dec 1, 2026
 
 Od 1 grudnia 2026 panel ma źródło CoinGecko: cena SOL z pul DEX na Solanie, odniesienie `simple/price`, osobny takt 1,5 s i atrybucja „Data by Coingecko API”. Doszedł plik `.env.example`. Limity Jupitera, Binance, OKX i Krakena są te same. Wypłaty i wysyłka on-chain pozostają wyłączone.
 
 Nowa, osobna funkcja hackathonu Long Tail: zakładka „Długi ogon”. Skaner zostaje źródłem listy tokenów. CoinGecko Onchain API dociąga cenę DEX, Token Info i trending pule Solany. Panel liczy własny werdykt i oznacza pule, których skaner jeszcze nie widzi. To nie jest przepis `trading-screener` ani `consumer-wallet` z Builder Kit.
+
+5 grudnia 2026 doszedł pasek „Rynek SOL” i wykres OHLCV z puli Orca SOL/USDC (`minute`, `aggregate=5`, 48 świec, `currency=usd`, `token=base`). Wiek źródeł jest po polsku, a stan ma kolor: świeże, nieświeże, odniesienie, nieaktualne, błąd albo niedostępne. Świeżość CoinGecko na ekranie liczy się jego interwałem, próg 2,5 s czterech źródeł do decyzji zostaje. Błędne pobranie nie kasuje ostatniej ceny ani ostatnich świec. Wykres jest poza taktem ceny i poza licznikiem żądań tego taktu. Napis „Data by Coingecko API” stoi przy pasku, przy tabeli cen i przy wykresie.
+
+English: the SOL strip shows a human age and a colored status per source, and a 5-minute Orca SOL/USDC chart comes from the CoinGecko onchain OHLCV endpoint, cached at least 600 seconds and kept out of the price loop.
 
 ## Screenshots
 
@@ -63,6 +73,8 @@ Nowa, osobna funkcja hackathonu Long Tail: zakładka „Długi ogon”. Skaner z
 ![Zakładka czy tej cenie można ufać](docs/zaufanie-ceny.png)
 
 ![Zakładka Długi ogon](docs/dlugi-ogon.png)
+
+![Pasek rynku SOL i wykres puli](docs/rynek-sol.png)
 
 ## Uruchomienie na Linux Mint
 
