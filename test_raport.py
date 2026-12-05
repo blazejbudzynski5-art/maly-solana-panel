@@ -284,14 +284,32 @@ class TestRaport(unittest.TestCase):
         self.assertIn("brak danych", raport.render(przyszly))
 
     def test_zapis_awarii_idzie_do_katalogu_historii(self):
-        network_history.zapisz_stan({"dns": "OK", "api": "OK", "http": 200, "blad": ""})
-        network_history.zapisz_stan({"dns": "BRAK", "api": "BRAK", "http": None, "blad": "DNS"})
-        plik = Path(self._tmp.name) / "awarie_sieci.csv"
-        self.assertTrue(plik.is_file())
-        self.assertFalse((Path.cwd() / "historia" / "awarie_sieci.csv").exists())
-        historia = network_history.pobierz_historie()
-        self.assertGreaterEqual(len(historia), 1)
-        self.assertIn("AWARIA", {wiersz["stan"] for wiersz in historia})
+        przyklad = (
+            "czas_utc,stan,dns,api,http,blad\n"
+            "2020-01-01T00:00:00+00:00,OK,OK,OK,200,przyklad-uzytkownika\n"
+        )
+        with tempfile.TemporaryDirectory() as cwd_tmp:
+            cwd = Path(cwd_tmp)
+            istniejacy = cwd / "historia" / "awarie_sieci.csv"
+            istniejacy.parent.mkdir()
+            istniejacy.write_text(przyklad, encoding="utf-8")
+            poprzedni = os.getcwd()
+            os.chdir(cwd)
+            try:
+                network_history.zapisz_stan({"dns": "OK", "api": "OK", "http": 200, "blad": ""})
+                network_history.zapisz_stan({"dns": "BRAK", "api": "BRAK", "http": None, "blad": "DNS"})
+                plik = Path(self._tmp.name) / "awarie_sieci.csv"
+                self.assertEqual(os.environ["PANEL_HISTORIA"], self._tmp.name)
+                self.assertTrue(plik.is_file())
+                self.assertNotEqual(plik.resolve(), istniejacy.resolve())
+                self.assertEqual(istniejacy.read_text(encoding="utf-8"), przyklad)
+                self.assertNotIn("przyklad-uzytkownika", plik.read_text(encoding="utf-8"))
+                historia = network_history.pobierz_historie()
+                self.assertGreaterEqual(len(historia), 1)
+                self.assertIn("AWARIA", {wiersz["stan"] for wiersz in historia})
+                self.assertNotIn("przyklad-uzytkownika", {wiersz["blad"] for wiersz in historia})
+            finally:
+                os.chdir(poprzedni)
 
     def test_zapisuje_zmiane_skladnika_przy_tej_samej_awarii(self):
         network_history.zapisz_stan({"dns": "BRAK", "api": "OK", "http": 200, "blad": "DNS"})
