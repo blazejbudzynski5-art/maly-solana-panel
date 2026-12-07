@@ -13,21 +13,27 @@ wykonania. Wyników obu modeli nie wolno czytać jako identycznych.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 TRYB_PRZECIECIE_70 = "przeciecie_70"
 TRYB_POWROT_70 = "powrot_ponizej_70"
 TRYB_PRZECIECIE_50 = "przeciecie_50_w_dol"
 TRYB_PRZECIECIE_30 = "przeciecie_30_w_dol"
+TRYB_WYLACZONE = "wylaczone"
+TRYB_DOMYSLNY = TRYB_POWROT_70
 TRYBY_WYJSCIA = (
-    TRYB_PRZECIECIE_70,
     TRYB_POWROT_70,
+    TRYB_PRZECIECIE_70,
     TRYB_PRZECIECIE_50,
     TRYB_PRZECIECIE_30,
+    TRYB_WYLACZONE,
 )
 OPIS_WYJSC = {
     TRYB_PRZECIECIE_70: "wyjście, gdy RSI przecina w górę 70",
     TRYB_POWROT_70: "wyjście, gdy RSI wraca poniżej 70",
     TRYB_PRZECIECIE_50: "wyjście, gdy RSI przecina w dół 50",
     TRYB_PRZECIECIE_30: "wyjście, gdy RSI przecina w dół 30",
+    TRYB_WYLACZONE: "Wyłączone",
 }
 
 TRYB_SL_PROCENT = "procent"
@@ -43,8 +49,9 @@ EMA_WZROST_SWIEC = 10
 ATR_OKRES = 14
 ATR_SL = 2.0
 ATR_TP = 4.0
-SL_PCT = 0.02
-TP_PCT = 0.04
+SL_PCT = 0.03
+TP_PCT = 0.06
+INTERWAL_SWIECY_S = 300
 KAPITAL_USD = 10_000.0
 UDZIAL_POZYCJI = 0.10
 PROWIZJA = 0.001
@@ -237,6 +244,8 @@ def sygnal_wyjscia_rsi(
         return _przecina_w_dol(rsi, i, RSI_SRODEK)
     if tryb == TRYB_PRZECIECIE_30:
         return _przecina_w_dol(rsi, i, RSI_DOL)
+    if tryb == TRYB_WYLACZONE:
+        return False
     return False
 
 
@@ -324,6 +333,85 @@ def _czas(swieca: dict, pole: str) -> str | None:
     return str(wartosc)
 
 
+def _unix_startu(swieca: dict) -> int | None:
+    surowy = swieca.get("czas")
+    if isinstance(surowy, bool):
+        surowy = None
+    if isinstance(surowy, (int, float)) and surowy > 0 and float(surowy) == int(surowy):
+        return int(surowy)
+    tekst = _czas(swieca, "czas_utc")
+    if not tekst:
+        return None
+    try:
+        moment = datetime.fromisoformat(tekst)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
+
+
+def _czas_sygnalu(swieca: dict) -> str | None:
+    """Sygnał powstaje przy zamknięciu świecy, 5 minut po jej początku."""
+    zamkniecie = _czas(swieca, "czas_zamkniecia_utc")
+    if zamkniecie:
+        return zamkniecie
+    start = _unix_startu(swieca)
+    if start is None:
+        return None
+    return datetime.fromtimestamp(start + INTERWAL_SWIECY_S, timezone.utc).isoformat(timespec="seconds")
+
+
+def _luka_historii(swiece: list[dict]) -> dict | None:
+    """Przerwa inna niż 5 minut zatrzymuje badanie. Nie skleja świec przez lukę."""
+    if len(swiece) < 2:
+        return None
+    poprzedni = _unix_startu(swiece[0])
+    if poprzedni is None:
+        return {
+            "indeks": 0,
+            "przerwa_s": None,
+            "od_utc": None,
+            "do_utc": _czas(swiece[0], "czas_utc"),
+        }
+    for i in range(1, len(swiece)):
+        teraz = _unix_startu(swiece[i])
+        if teraz is None or teraz - poprzedni != INTERWAL_SWIECY_S:
+            return {
+                "indeks": i,
+                "przerwa_s": None if teraz is None else teraz - poprzedni,
+                "od_utc": _czas(swiece[i - 1], "czas_utc"),
+                "do_utc": _czas(swiece[i], "czas_utc"),
+            }
+        poprzedni = teraz
+    return None
+
+
+def _powod_luki(luka: dict) -> str:
+    przerwa = luka.get("przerwa_s")
+    if przerwa is None:
+        return (
+            "Luka w historii: brak czasu świecy. Badanie jest zatrzymane "
+            "i nie dostaje statusu policzone."
+        )
+    godziny, reszta = divmod(int(przerwa), 3600)
+    minuty, _sekundy = divmod(reszta, 60)
+    return (
+        "Luka w historii zatrzymuje badanie. Między "
+        + str(luka.get("od_utc") or "brak")
+        + " a "
+        + str(luka.get("do_utc") or "brak")
+        + " mija "
+        + str(int(przerwa))
+        + " s ("
+        + str(godziny)
+        + " h "
+        + str(minuty)
+        + " min), a interwał świecy to 5 min. "
+        "Wejście po tej przerwie nie jest liczone. Status nie jest policzone."
+    )
+
+
 def _odczyt_ostatni(swiece: list[dict], wskazniki: dict) -> dict:
     if not swiece:
         return {"indeks": None, "czas_utc": None, "close": None, "rsi": None, "ema": None, "atr": None}
@@ -337,7 +425,7 @@ def _odczyt_ostatni(swiece: list[dict], wskazniki: dict) -> dict:
 
     return {
         "indeks": i,
-        "czas_utc": _czas(swiece[i], "czas_utc"),
+        "czas_utc": _czas_sygnalu(swiece[i]),
         "close": _r(float(swiece[i]["close"])),
         "rsi": wartosc("rsi"),
         "ema": wartosc("ema"),
@@ -352,11 +440,11 @@ def prowadz_wskaznik(
     *,
     tryb_sl: str,
     atr: list[float | None] | None = None,
-    tryb_wyjscia: str = TRYB_PRZECIECIE_70,
+    tryb_wyjscia: str = TRYB_DOMYSLNY,
 ) -> dict:
     """Umowna pozycja wskaźnika. Bez prowizji, bez poślizgu i bez fillu na open."""
     wejscia_set = {i for i in wejscia if isinstance(i, int)}
-    wyjscia_set = {i for i in wyjscia_rsi if isinstance(i, int)}
+    wyjscia_set = set() if tryb_wyjscia == TRYB_WYLACZONE else {i for i in wyjscia_rsi if isinstance(i, int)}
     atr = atr if atr is not None else [None] * len(swiece)
     pozycja = None
     zdarzenia = []
@@ -409,7 +497,7 @@ def prowadz_wskaznik(
         otwarta = {
             "stan": "long",
             "indeks_wejscia": pozycja["indeks_wejscia"],
-            "czas_wejscia_utc": _czas(pozycja["swieca_wejscia"], "czas_utc"),
+            "czas_wejscia_utc": _czas_sygnalu(pozycja["swieca_wejscia"]),
             "cena_wejscia": _r(pozycja["cena_wejscia"]),
             "sl": _r(pozycja["sl"]),
             "tp": _r(pozycja["tp"]),
@@ -436,7 +524,7 @@ def _zdarzenie_wskaznika(pozycja: dict, i: int, swieca: dict, cena: float, rodza
     return {
         "rodzaj": rodzaj,
         "indeks": i,
-        "czas_utc": _czas(swieca, "czas_utc"),
+        "czas_utc": _czas_sygnalu(swieca),
         "cena": _r(cena),
         "cena_wejscia": _r(pozycja["cena_wejscia"]),
         "sl": _r(pozycja["sl"]),
@@ -452,12 +540,12 @@ def egzekwuj(
     tryb_sl: str,
     atr: list[float | None] | None = None,
     tick_usd: float | None = TICK_USD,
-    tryb_wyjscia: str = TRYB_PRZECIECIE_70,
+    tryb_wyjscia: str = TRYB_DOMYSLNY,
 ) -> dict:
     """Jedna pozycja long. `wejscia` to indeksy świec sygnału, nie świec wejścia."""
     slip, opis_slip = _slip(tick_usd)
     wejscia_set = {i for i in wejscia if isinstance(i, int)}
-    wyjscia_set = {i for i in wyjscia_rsi if isinstance(i, int)}
+    wyjscia_set = set() if tryb_wyjscia == TRYB_WYLACZONE else {i for i in wyjscia_rsi if isinstance(i, int)}
     atr = atr if atr is not None else [None] * len(swiece)
     kapital = KAPITAL_USD
     gotowka = KAPITAL_USD
@@ -465,6 +553,7 @@ def egzekwuj(
     transakcje = []
     szczyt = KAPITAL_USD
     obsuniecie = 0.0
+    obsuniecie_pct = 0.0
 
     def kapital_z_wycena(cena: float | None) -> float:
         if pozycja is None or cena is None:
@@ -472,13 +561,18 @@ def egzekwuj(
         return gotowka + pozycja["ilosc"] * cena
 
     def zapisz_obsuniecie(cena: float | None) -> None:
-        nonlocal szczyt, obsuniecie
+        nonlocal szczyt, obsuniecie, obsuniecie_pct
         wycena = kapital_z_wycena(cena)
         if wycena > szczyt:
             szczyt = wycena
+        if szczyt <= 0:
+            return
         spadek = szczyt - wycena
         if spadek > obsuniecie:
             obsuniecie = spadek
+        udzial = spadek / szczyt
+        if udzial > obsuniecie_pct:
+            obsuniecie_pct = udzial
 
     def domknij(i: int, cena: float, powod: str) -> None:
         nonlocal gotowka, pozycja
@@ -588,6 +682,10 @@ def egzekwuj(
     if otwarta is not None:
         koszty += otwarta["koszty_usd"]
     wynik = sum(item["wynik_netto_usd"] for item in transakcje)
+    if pozycja is not None and swiece:
+        wartosc_portfela = kapital_z_wycena(float(swiece[-1]["close"]))
+    else:
+        wartosc_portfela = gotowka
     return {
         "tryb_sl": tryb_sl,
         "tryb_wyjscia": tryb_wyjscia,
@@ -599,10 +697,10 @@ def egzekwuj(
         "pozycja_otwarta": otwarta,
         "koszty_usd": _r(koszty),
         "wynik_netto_usd": _r(wynik),
-        "kapital_zrealizowany_usd": _r(gotowka if pozycja is None else gotowka),
-        "kapital_z_wycena_usd": _r(kapital_z_wycena(float(swiece[-1]["close"]) if swiece and pozycja is not None else None)),
+        "gotowka_usd": _r(gotowka),
+        "wartosc_portfela_usd": _r(wartosc_portfela),
         "obsuniecie_max_usd": _r(obsuniecie),
-        "obsuniecie_max_pct": _r(obsuniecie / szczyt if szczyt else 0.0, 8),
+        "obsuniecie_max_pct": _r(obsuniecie_pct, 8),
         "kapital_start_usd": _r(kapital),
         "udzial_pozycji": UDZIAL_POZYCJI,
         "prowizja": PROWIZJA,
@@ -630,7 +728,7 @@ def _transakcja(
         "wariant": tryb_sl,
         "tryb_wyjscia": tryb_wyjscia,
         "indeks_sygnalu": pozycja["indeks_sygnalu"],
-        "czas_sygnalu_utc": _czas(sygnal, "czas_utc"),
+        "czas_sygnalu_utc": _czas_sygnalu(sygnal),
         "cena_sygnalu": _r(float(sygnal["close"])),
         "indeks_wejscia": pozycja["indeks_wejscia"],
         "czas_wejscia_utc": _czas(wejscie, "czas_utc"),
@@ -717,6 +815,7 @@ def _parametry(tryb_wyjscia: str, ema_rosnaca: bool, tick_usd: float | None) -> 
         "tryb_wyjscia": tryb_wyjscia,
         "opis_wyjscia": OPIS_WYJSC.get(tryb_wyjscia, tryb_wyjscia),
         "tryby_wyjscia": list(TRYBY_WYJSCIA),
+        "opisy_wyjscia": [OPIS_WYJSC[tryb] for tryb in TRYBY_WYJSCIA],
         "sl_pct": SL_PCT,
         "tp_pct": TP_PCT,
         "atr_okres": ATR_OKRES,
@@ -735,7 +834,7 @@ def _parametry(tryb_wyjscia: str, ema_rosnaca: bool, tick_usd: float | None) -> 
 def zbadaj(
     swiece: list[dict] | None,
     *,
-    tryb_wyjscia: str = TRYB_PRZECIECIE_70,
+    tryb_wyjscia: str = TRYB_DOMYSLNY,
     wymagaj_ema_rosnaca: bool = True,
     tick_usd: float | None = TICK_USD,
 ) -> dict:
@@ -764,6 +863,17 @@ def zbadaj(
             tryb_wyjscia,
             wymagaj_ema_rosnaca,
         )
+    luka = _luka_historii(swiece)
+    if luka is not None:
+        widok = _widok_pusty(
+            _powod_luki(luka),
+            "luka_w_historii",
+            swiece,
+            tryb_wyjscia,
+            wymagaj_ema_rosnaca,
+        )
+        widok["historia"]["luka"] = luka
+        return widok
     wskazniki = oblicz_wskazniki(swiece)
     pierwszy = pierwszy_indeks_sygnalu(wymagaj_ema_rosnaca)
     historia = _meta_historii(swiece, wymagaj_ema_rosnaca)
@@ -878,7 +988,7 @@ def pusty_widok() -> dict:
         "Jeszcze nie zbadano zamkniętych świec.",
         "brak_danych",
         [],
-        TRYB_PRZECIECIE_70,
+        TRYB_DOMYSLNY,
         True,
     )
 

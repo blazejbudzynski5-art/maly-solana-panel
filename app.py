@@ -268,7 +268,7 @@ footer{margin:30px 0;color:#94a3b8}
 <p class="muted" id="strategy-researcher-nakladanie"></p>
 </div>
 <h2>RSI + EMA200 — osobne badanie</h2>
-<p class="muted">Osobne badanie na już pobranych, zamkniętych świecach Kraken SOL/USD 5 min. Bez nowego HTTP. RSI 14, progi 30/70, cena powyżej EMA200 i EMA wyższa niż 10 świec wcześniej. Wejście po przecięciu RSI ponad 30. Wskaźnik oznacza pozycję po close, a SL/TP sprawdza od następnej świecy w kolejności SL, potem TP, potem RSI. Na świecy wyjścia nie wchodzi ponownie. Badanie wykonania zostawia sygnał na zamknięciu i modeluje zlecenie na następnym otwarciu. SL/TP tego badania są liczone od ceny wykonania. Wskaźnik i badanie wykonania nie są identyczne. Dwa ticki poślizgu przy jawnym ticku 0,01 USD. Luka przez SL albo TP w badaniu wykonania rozlicza się po otwarciu. Świeca, która sięga obu poziomów, wychodzi na SL. Kapitał badawczy 10 000 USD, pozycja 10%, jedna pozycja long, prowizja 0,1% od strony. To nie zmienia Snipera, strategii luk ani portfela ExecutionTrader. DRY_RUN, WYSLANO_ON_CHAIN=nie. Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności. Dostępne świece, także 720, nie są testem od 2023 roku.</p>
+<p class="muted">Osobne badanie na już pobranych, zamkniętych świecach Kraken SOL/USD 5 min. Bez nowego HTTP. RSI 14, progi 30/70, cena powyżej EMA200 i EMA wyższa niż 10 świec wcześniej. Wejście po przecięciu RSI ponad 30. Wskaźnik oznacza pozycję po close, a SL/TP sprawdza od następnej świecy w kolejności SL, potem TP, potem RSI. Na świecy wyjścia nie wchodzi ponownie. Badanie wykonania zostawia sygnał na zamknięciu i modeluje zlecenie na następnym otwarciu. SL/TP tego badania są liczone od ceny wykonania. Procentowo jest to 3% i 6%. Domyślne wyjście RSI to powrót poniżej 70. Opcja Wyłączone zostawia tylko SL i TP. Czas sygnału jest zamknięciem świecy, nie jej początkiem. Luka w historii zatrzymuje badanie i nie dostaje statusu policzone. Wskaźnik i badanie wykonania nie są identyczne. Dwa ticki poślizgu przy jawnym ticku 0,01 USD. Luka przez SL albo TP w badaniu wykonania rozlicza się po otwarciu. Świeca, która sięga obu poziomów, wychodzi na SL. Kapitał badawczy 10 000 USD, pozycja 10%, jedna pozycja long, prowizja 0,1% od strony. To nie zmienia Snipera, strategii luk ani portfela ExecutionTrader. DRY_RUN, WYSLANO_ON_CHAIN=nie. Brak transakcji albo brak danych nie oznacza potwierdzonej skuteczności. Dostępne świece, także 720, nie są testem od 2023 roku.</p>
 <div id="rsi-ema-sekcja">
 <div class="card" id="rsi-ema-opis">Ładowanie badania RSI + EMA200...</div>
 <div class="card" id="rsi-ema-wskaznik">Ładowanie stanu wskaźnika...</div>
@@ -743,7 +743,10 @@ function renderRsiEma(badanie){
    + ", progi " + (parametry.rsi_dol || 30) + "/" + (parametry.rsi_gora || 70)
    + ", EMA " + (parametry.ema_okres || 200)
    + (parametry.ema_rosnaca ? ", EMA rosnąca względem 10 świec." : ", bez warunku rosnącej EMA.")
-   + " Wyjście: " + (parametry.opis_wyjscia || parametry.tryb_wyjscia || "brak") + ".",
+   + " Wyjście: " + (parametry.opis_wyjscia || parametry.tryb_wyjscia || "brak")
+   + ". Opcje: " + ((parametry.opisy_wyjscia || []).join("; ") || "brak")
+   + ". SL/TP procentowe " + plPct(parametry.sl_pct == null ? 0.03 : parametry.sl_pct)
+   + " i " + plPct(parametry.tp_pct == null ? 0.06 : parametry.tp_pct) + ".",
   "Kapitał " + plNum(parametry.kapital_usd == null ? 10000 : parametry.kapital_usd, 2)
    + " USD, pozycja " + plPct(parametry.udzial_pozycji == null ? 0.1 : parametry.udzial_pozycji)
    + ", prowizja " + plPct(parametry.prowizja_strona == null ? 0.001 : parametry.prowizja_strona)
@@ -792,6 +795,8 @@ function renderRsiEma(badanie){
    + ", wynik netto " + plNum(wariant.wynik_netto_usd, 2)
    + ", obsunięcie " + plNum(wariant.obsuniecie_max_usd, 2)
    + " (" + plPct(wariant.obsuniecie_max_pct) + ")"
+   + ", gotówka " + plNum(wariant.gotowka_usd, 2)
+   + ", wartość portfela " + plNum(wariant.wartosc_portfela_usd, 2)
    + ", pozycja " + (otwarta ? "otwarta od " + (otwarta.czas_wejscia_utc || "brak czasu") + " po " + plNum(otwarta.cena_wejscia, 4) : "brak");
  });
  if(karta){
@@ -805,7 +810,7 @@ function renderRsiEma(badanie){
    + " DRY_RUN. WYSLANO_ON_CHAIN=" + (badanie.wyslano_on_chain || "nie") + ".";
  }
  if(komunikat){
-  const brak = badanie.status === "brak_danych" || badanie.status === "za_krotka_historia" || badanie.status === "bledne_dane";
+  const brak = badanie.status === "brak_danych" || badanie.status === "za_krotka_historia" || badanie.status === "bledne_dane" || badanie.status === "luka_w_historii";
   if(brak){
    komunikat.hidden = false;
    komunikat.className = "card " + (badanie.status === "bledne_dane" ? "net-error" : "wait");

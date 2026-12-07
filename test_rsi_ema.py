@@ -145,9 +145,12 @@ class TestRsiEmaWykonanie(unittest.TestCase):
         self.assertEqual(pozycja["cena_otwarcia"], 110)
         self.assertEqual(pozycja["cena_wejscia"], 110.02)
         self.assertNotEqual(pozycja["cena_wejscia"], pozycja["cena_sygnalu"])
-        self.assertAlmostEqual(pozycja["sl"], 110.02 * 0.98)
-        self.assertAlmostEqual(pozycja["tp"], 110.02 * 1.04)
-        self.assertNotAlmostEqual(pozycja["sl"], 100 * 0.98, places=4)
+        self.assertAlmostEqual(pozycja["sl"], 110.02 * 0.97)
+        self.assertAlmostEqual(pozycja["tp"], 110.02 * 1.06)
+        self.assertNotAlmostEqual(pozycja["sl"], 100 * 0.97, places=4)
+        self.assertEqual(pozycja["czas_sygnalu_utc"], "2026-06-01T00:05:00+00:00")
+        self.assertNotEqual(pozycja["czas_sygnalu_utc"], "2026-06-01T00:00:00+00:00")
+        self.assertEqual(pozycja["czas_wejscia_utc"], "2026-06-01T00:05:00+00:00")
         self.assertEqual(pozycja["notional_usd"], 1000)
         self.assertAlmostEqual(pozycja["prowizja_wejscie_usd"], 1)
         self.assertIsNone(pozycja["wynik_netto_usd"])
@@ -335,15 +338,17 @@ class TestRsiEmaBadanie(unittest.TestCase):
         atr = widok["warianty"][1]
         self.assertEqual(procent["tryb_sl"], "procent")
         self.assertEqual(atr["tryb_sl"], "atr")
-        transakcja = procent["transakcje"][0]
-        self.assertEqual(transakcja["cena_wejscia"], round(transakcja["cena_otwarcia"] + 0.02, 8))
-        self.assertAlmostEqual(transakcja["sl"], transakcja["cena_wejscia"] * 0.98, places=6)
-        self.assertNotAlmostEqual(transakcja["sl"], transakcja["cena_sygnalu"] * 0.98, places=4)
-        self.assertGreater(transakcja["koszty_usd"], 0)
-        self.assertIsNotNone(transakcja["wynik_netto_usd"])
-        self.assertIsNone(procent["pozycja_otwarta"])
+        pozycja = procent["pozycja_otwarta"]
+        self.assertIsNotNone(pozycja)
+        self.assertEqual(procent["liczba_transakcji"], 0)
+        self.assertEqual(pozycja["cena_wejscia"], round(pozycja["cena_otwarcia"] + 0.02, 8))
+        self.assertAlmostEqual(pozycja["sl"], pozycja["cena_wejscia"] * 0.97, places=6)
+        self.assertNotAlmostEqual(pozycja["sl"], pozycja["cena_sygnalu"] * 0.97, places=4)
+        self.assertGreater(pozycja["prowizja_wejscie_usd"], 0)
+        self.assertIsNone(pozycja["wynik_netto_usd"])
         self.assertGreater(procent["obsuniecie_max_usd"], 0)
-        indeks = transakcja["indeks_sygnalu"]
+        indeks = pozycja["indeks_sygnalu"]
+        self.assertLess(indeks, len(swiece) - 1)
         self.assertTrue(rsi_ema.sygnal_wejscia(swiece[: indeks + 1], indeks))
         self.assertFalse(rsi_ema.sygnal_wejscia(swiece[:indeks], indeks))
         przyszle = [dict(swieca) for swieca in swiece]
@@ -352,11 +357,10 @@ class TestRsiEmaBadanie(unittest.TestCase):
         przyszle[-1]["high"] = 1
         przyszle[-1]["low"] = 1
         powtornie = rsi_ema.zbadaj(przyszle)
-        self.assertEqual(
-            powtornie["warianty"][0]["transakcje"][0]["wynik_netto_usd"],
-            transakcja["wynik_netto_usd"],
-        )
-        self.assertLess(powtornie["warianty"][0]["transakcje"][0]["indeks_wyjscia"], len(swiece) - 1)
+        ponowna = powtornie["warianty"][0]
+        zrodlo = ponowna["pozycja_otwarta"] or ponowna["transakcje"][0]
+        self.assertEqual(zrodlo["cena_wejscia"], pozycja["cena_wejscia"])
+        self.assertEqual(zrodlo["indeks_sygnalu"], indeks)
         wskaznik = procent["wskaznik"]
         self.assertEqual(wskaznik["model"], "wskaznik")
         self.assertFalse(widok["modele_identyczne"])
@@ -365,8 +369,8 @@ class TestRsiEmaBadanie(unittest.TestCase):
         self.assertIsNotNone(widok["odczyt"]["ema"])
         self.assertIsNotNone(widok["odczyt"]["atr"])
         wejscie_wskaznika = next(item for item in wskaznik["zdarzenia"] if item["rodzaj"] == "wejscie")
-        self.assertEqual(wejscie_wskaznika["cena"], transakcja["cena_sygnalu"])
-        self.assertNotEqual(wejscie_wskaznika["cena"], transakcja["cena_wejscia"])
+        self.assertEqual(wejscie_wskaznika["cena"], pozycja["cena_sygnalu"])
+        self.assertNotEqual(wejscie_wskaznika["cena"], pozycja["cena_wejscia"])
 
     def test_panel_liczy_badanie_z_gotowych_swiec_bez_drugiego_http(self):
         kod = Path(rsi_ema.__file__).read_text(encoding="utf-8")
@@ -392,6 +396,11 @@ class TestRsiEmaBadanie(unittest.TestCase):
         self.assertIn('id="rsi-ema-wskaznik"', html)
         self.assertIn("od następnej świecy", html)
         self.assertIn("Wskaźnik i badanie wykonania nie są identyczne.", html)
+        self.assertIn("Procentowo jest to 3% i 6%.", html)
+        self.assertIn("Domyślne wyjście RSI to powrót poniżej 70.", html)
+        self.assertIn("Opcja Wyłączone zostawia tylko SL i TP.", html)
+        self.assertIn("Czas sygnału jest zamknięciem świecy, nie jej początkiem.", html)
+        self.assertIn("Luka w historii zatrzymuje badanie", html)
 
 
 class TestWskaznik(unittest.TestCase):
@@ -406,8 +415,10 @@ class TestWskaznik(unittest.TestCase):
         self.assertEqual(wskaznik["sygnal"], "brak")
         self.assertEqual(wskaznik["liczba_wyjsc"], 0)
         self.assertEqual(wskaznik["cena_wejscia"], 100)
-        self.assertAlmostEqual(wskaznik["sl"], 98)
-        self.assertAlmostEqual(wskaznik["tp"], 104)
+        self.assertAlmostEqual(wskaznik["sl"], 97)
+        self.assertAlmostEqual(wskaznik["tp"], 106)
+        self.assertEqual(wskaznik["zdarzenia"][0]["czas_utc"], "2026-06-01T00:05:00+00:00")
+        self.assertEqual(wskaznik["pozycja"]["czas_wejscia_utc"], "2026-06-01T00:05:00+00:00")
         samo = rsi_ema.prowadz_wskaznik(swiece[:1], [0], [], tryb_sl="procent", atr=[1])
         self.assertEqual(samo["stan"], "long")
         self.assertEqual(samo["sygnal"], "wejscie")
@@ -462,6 +473,91 @@ class TestWskaznik(unittest.TestCase):
         self.assertEqual(wskaznik["cena_wejscia"], 120)
         self.assertIsNone(wykonanie["pozycja_otwarta"])
         self.assertEqual(wykonanie["liczba_transakcji"], 0)
+
+
+class TestPoprawkiPrzedScaleniem(unittest.TestCase):
+    def test_domyslne_sl_tp_i_wyjscie_oraz_opcja_wylaczone(self):
+        self.assertEqual(rsi_ema.SL_PCT, 0.03)
+        self.assertEqual(rsi_ema.TP_PCT, 0.06)
+        self.assertEqual(rsi_ema.TRYB_DOMYSLNY, "powrot_ponizej_70")
+        self.assertIn("wylaczone", rsi_ema.TRYBY_WYJSCIA)
+        self.assertEqual(rsi_ema.OPIS_WYJSC["wylaczone"], "Wyłączone")
+        widok = rsi_ema.zbadaj(_plaska(220))
+        self.assertEqual(widok["status"], "policzone")
+        self.assertEqual(widok["parametry"]["tryb_wyjscia"], "powrot_ponizej_70")
+        self.assertEqual(widok["parametry"]["sl_pct"], 0.03)
+        self.assertEqual(widok["parametry"]["tp_pct"], 0.06)
+        self.assertIn("Wyłączone", widok["parametry"]["opisy_wyjscia"])
+        swiece = _plaska(3)
+        wskazniki = {"rsi": [None, 71.0, 69.0], "ema": [None, None, None], "atr": [None, None, None]}
+        self.assertTrue(
+            rsi_ema.sygnal_wyjscia_rsi(swiece, 2, "powrot_ponizej_70", wskazniki=wskazniki)
+        )
+        self.assertFalse(rsi_ema.sygnal_wyjscia_rsi(swiece, 2, "wylaczone", wskazniki=wskazniki))
+        pozycja = [
+            _bar(100, 100, 100, 100, "2026-06-01T00:00:00+00:00"),
+            _bar(110, 110.2, 109.8, 110, "2026-06-01T00:05:00+00:00"),
+            _bar(111, 111.2, 110.8, 111, "2026-06-01T00:10:00+00:00"),
+        ]
+        zostaje = rsi_ema.egzekwuj(pozycja, [0], [1], tryb_sl="procent", tryb_wyjscia="wylaczone")
+        self.assertEqual(zostaje["liczba_transakcji"], 0)
+        self.assertIsNotNone(zostaje["pozycja_otwarta"])
+
+    def test_luka_24h_5min_zatrzymuje_badanie(self):
+        swiece = _sciezka_z_wejsciem()
+        spojne = rsi_ema.zbadaj(swiece)
+        self.assertEqual(spojne["status"], "policzone")
+        wejscie = next(
+            item
+            for item in spojne["warianty"][0]["wskaznik"]["zdarzenia"]
+            if item["rodzaj"] == "wejscie"
+        )
+        indeks = wejscie["indeks"]
+        self.assertGreater(indeks, 0)
+        start = 1_767_225_600
+        for i, swieca in enumerate(swiece):
+            if i >= indeks:
+                swieca["czas_utc"] = quant_candle._utc(start + i * 300 + 24 * 3600)
+                swieca.pop("czas_zamkniecia_utc", None)
+        widok = rsi_ema.zbadaj(swiece)
+        self.assertEqual(widok["status"], "luka_w_historii")
+        self.assertNotEqual(widok["status"], "policzone")
+        self.assertEqual(widok["warianty"], [])
+        self.assertIn("86700", widok["powod"])
+        self.assertIn("24 h 5 min", widok["powod"])
+        self.assertFalse(widok["skutecznosc_potwierdzona"])
+
+    def test_procent_obsuniecia_nie_maleje_po_pozniejszym_szczycie(self):
+        swiece = [
+            _bar(100, 100, 100, 100, "2026-06-01T00:00:00+00:00"),
+            _bar(110, 110.2, 107.4, 107.5, "2026-06-01T00:05:00+00:00"),
+            _bar(107.5, 116, 107.4, 116, "2026-06-01T00:10:00+00:00"),
+        ]
+        wynik = rsi_ema.egzekwuj(swiece, [0], [], tryb_sl="procent")
+        self.assertIsNotNone(wynik["pozycja_otwarta"])
+        fill = 110.02
+        ilosc = 1000 / fill
+        gotowka = 8999
+        dno = gotowka + ilosc * 107.5
+        oczekiwany = (10_000 - dno) / 10_000
+        pozniejszy = gotowka + ilosc * 116
+        self.assertGreater(pozniejszy, 10_000)
+        self.assertAlmostEqual(wynik["obsuniecie_max_pct"], oczekiwany, places=8)
+        self.assertLess(wynik["obsuniecie_max_usd"] / pozniejszy, wynik["obsuniecie_max_pct"])
+
+    def test_gotowka_nie_udaje_wartosci_portfela(self):
+        swiece = [
+            _bar(100, 100, 100, 100, "2026-06-01T00:00:00+00:00"),
+            _bar(110, 110.2, 109.8, 110, "2026-06-01T00:05:00+00:00"),
+        ]
+        wynik = rsi_ema.egzekwuj(swiece, [0], [], tryb_sl="procent")
+        ilosc = 1000 / 110.02
+        portfel = 8999 + ilosc * 110
+        self.assertAlmostEqual(wynik["gotowka_usd"], 8999)
+        self.assertAlmostEqual(wynik["wartosc_portfela_usd"], portfel, places=6)
+        self.assertAlmostEqual(portfel, 9998.8182, places=2)
+        self.assertNotAlmostEqual(wynik["wartosc_portfela_usd"], wynik["gotowka_usd"], places=2)
+        self.assertNotIn("kapital_zrealizowany_usd", wynik)
 
 
 class TestRsiEmaWPanelu(unittest.TestCase):
