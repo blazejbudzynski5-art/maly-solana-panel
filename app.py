@@ -9,6 +9,7 @@ from zaufanie_ceny import odczyt as odczyt_zaufania
 from zdrowie import widok_zdrowia
 from raport import odpowiedz_http
 from ogonek import odczyt as odczyt_ogonek
+from wykres_sol import odczyt as odczyt_wykresu
 import json
 import os
 import subprocess
@@ -122,6 +123,7 @@ HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
 <title>MALY SOLANA CONTROL PANEL</title>
 <style>
 body{margin:0;background:#0b1220;color:#e5edf8;
@@ -147,6 +149,14 @@ th{color:#93c5fd}td{font-size:13px}
 #strategy-researcher-nakladanie{margin-top:12px}
 .pill{display:inline-block;background:#164e3b;color:#86efac;
 padding:6px 10px;border-radius:20px}
+.cena-duza{font-size:22px;font-weight:bold;margin:8px 0}
+.stan-pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:bold}
+.stan-swieze,.stan-odniesienie{background:#164e3b;color:#86efac}
+.stan-nieswieze,.stan-nieaktualne,.stan-oczekuje{background:#3f3a1a;color:#facc15}
+.stan-blad,.stan-niedostepne{background:#3f1d2a;color:#fb7185}
+.wykres-svg{width:100%;height:180px;display:block;margin-top:8px}
+details.opis-stanowiska{margin:12px 0}
+details.opis-stanowiska summary{cursor:pointer;color:#e5edf8}
 
 .net-ok {
   color: #4ade80;
@@ -183,6 +193,14 @@ footer{margin:30px 0;color:#94a3b8}
 <button type="button" id="zakladka-ogonek">Długi ogon</button>
 </nav>
 <div id="widok-panel">
+<h2>Rynek SOL</h2>
+<p class="muted">Pięć źródeł obok siebie. Świeżość Jupitera, Binance, OKX i Krakena to 2,5 s. CoinGecko liczy świeżość własnym interwałem. Przy cenie referencyjnej nie wchodzi do mediany. Wiek liczy się od ostatniej poprawnej ceny. Błąd zostawia tę cenę i pokazuje powód.</p>
+<div class="cards" id="rynek"></div>
+<h2>Wykres SOL z puli na Solanie</h2>
+<p class="muted">Orca SOL/USDC, świece 5 min, cena w USD. Źródło: CoinGecko Onchain. Ostatnia świeca może być jeszcze otwarta. Wykres nie jest zgodą na handel. Pobranie najwyżej raz na 10 minut i nie wchodzi w takt ceny.</p>
+<div class="card" id="wykres-sol">Ładowanie wykresu...</div>
+<p class="muted" id="wykres-meta"></p>
+<p class="muted" id="wykres-atrybucja">Data by Coingecko API</p>
 <div class="cards" id="services"></div>
 <h2>Scanner V2 — ostatnie tokeny</h2>
 <p class="muted" id="v2time"></p>
@@ -214,7 +232,9 @@ footer{margin:30px 0;color:#94a3b8}
 <h2>Telegram — diagnostyka</h2>
 <div class="card" id="telegram-status">Ładowanie statusu Telegram...</div>
 <h2>Stanowisko transakcyjne</h2>
+<details class="opis-stanowiska"><summary>Jak liczone jest stanowisko</summary>
 <p class="muted">Osiem agentów: Radar, Shield, Trigger, Orca, Tripwire, Harvest, Pulse, Conductor. Validator sprawdza poprawność, błędy i świeżość czterech cen do decyzji SOL i podaje powód blokady. Risk Engine spina Shield i Tripwire, więc decyzja nie omija tych kontroli. Sniper wskazuje okazję wyłącznie dla SOL według obecnej strategii — próg luki 0,40%, KUP/SPRZEDAJ, cooldown i limity portfela — i oddaje decyzję tej samej ścieżce Trigger → Conductor → zapis → ExecutionTrader. Nie otwiera drugiej pętli sygnałów, nie dodaje nowej strategii ani automatycznego wyjścia. Quant Candle jest kontekstem (źródło, czas zamknięcia, status, formacja); formacja nie jest zgodą na handel. Ranking Scouta nie uprawnia do handlu innymi tokenami. ExecutionTrader wykonuje zatwierdzone KUP i SPRZEDAJ wyłącznie na portfelu symulacyjnym SOL, bez nowych zapytań HTTP. Portfolio Manager pokazuje gotówkę, ilość SOL, cenę wejścia, wartość pozycji, wynik i koszty. Scout porządkuje kandydatów z ocen już obecnych w panelu: ranking nazwy, mintu, wyniku, płynności, dynamiki, przepływów, hype i werdyktu Shield, bez nowych zapytań HTTP i bez zleceń. Quant Candle analizuje zamknięte świece SOL/USD z publicznego REST OHLC Krakena, interwał 5 minut. To nie są świece puli DEX. Pobranie idzie osobnym połączeniem, najwyżej raz na 60 s, poza porównaniem cen; odświeżenie strony czyta tylko pamięć podręczną. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. Strategy Researcher bada te zamknięte świece (doji, młot, objęcie) i osobno zgłasza brak historii zsynchronizowanych kwotowań do testu strategii luk. Liczy po aktualizacji świec, poza pętlą 400 ms. Nie składa zleceń, nie zmienia parametrów i nie steruje Sniperem. RSI + EMA200 jest osobnym badaniem tych samych świec: sygnał na zamknięciu, wejście na następnym otwarciu, bez nowego HTTP i bez zmiany Snipera, strategii luk oraz portfela. Świece Krakena nie są testem strategii luk. On-chain Solana pokazuje publiczny odczyt sieci: potwierdzony slot i czas bloku, z jawnym źródłem, wiekiem i ograniczeniami. Kontekst pul SOL pochodzi z już dostępnej pamięci. To kontekst analityczny: bez nowej zgody i bez nowej blokady handlu. Awaria tego odczytu nie blokuje cen ani świec. Radar porównuje cenę SOL z Jupitera z Binance, OKX i Kraken co 400 ms. Próg świeżości tych czterech źródeł zostaje 2,5 s. Zapytania HTTP idą osobno: Jupiter co 2 s, giełdy co 1 s. CoinGecko przy planie Analyst idzie osobnym taktem 1,5 s i wchodzi do mediany tylko jako kolejna cena. Przy COINGECKO_DEMO=1 jest dodatkową ceną referencyjną co 600 s i nie zmienia tego porównania. COINGECKO_INTERWAL_S oraz COINGECKO_REFERENCYJNA=1 ustawiają ten takt i tę rolę także przy bazie Pro. Każda moneta dostaje pięć ocen: luki cenowe, płynność, dynamika, przepływy kupna i sprzedaży oraz hype. Shield sprawdza emisję, blokadę płynności, największych posiadaczy i honeypot.</p>
+</details>
 <p><span class="pill">MAX 35% KAPITAŁU · POŚLIZG 1,5% · STOP −5% · WYPŁATY ZABLOKOWANE · WYSLANO_ON_CHAIN=nie</span></p>
 <div class="cards">
 <div class="card" id="validator-karta">Validator: ładowanie kontroli danych SOL.</div>
@@ -242,6 +262,7 @@ footer{margin:30px 0;color:#94a3b8}
 <div class="scroll"><table>
 <thead><tr><th>Źródło</th><th>Cena USD</th><th>Luka wobec Jupitera</th><th>Wiek</th><th>Stan</th></tr></thead>
 <tbody id="ceny"></tbody></table></div>
+<p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <h2>Quant Candle — świece Kraken SOL/USD</h2>
 <p class="muted">Publiczne API Krakena GET /0/public/OHLC, para SOL/USD, interwał 5 minut. To nie są świece puli DEX. Tylko zamknięte świece. Formacja (doji, młot, objęcie) może współistnieć z oznaczeniami star, inside i outside. Gwiazda to geometria z długim górnym knotem, nie deklaracja odwrócenia trendu. Formacja nie jest gwarancją ruchu ceny ani zgodą na handel. DRY_RUN, bez zleceń. Odświeżenie strony czyta wspólną pamięć podręczną.</p>
 <div class="card" id="quant-candle-sekcja">Ładowanie analizy świec...</div>
@@ -302,7 +323,6 @@ footer{margin:30px 0;color:#94a3b8}
 <tbody id="onchain-pule"></tbody>
 </table></div>
 <p class="muted" id="onchain-regula"></p>
-<p class="muted" id="coingecko-linia">CoinGecko: kwotowanie SOL z pul DEX na Solanie. Data by Coingecko API</p>
 <p class="muted" id="jupiter-budzet">Budżet Jupitera: ładowanie.</p>
 <p class="muted" id="pomiar-swiezosci">Pomiar świeżości: ładowanie.</p>
 <p class="muted" id="pomiar-przerwy"></p>
@@ -1098,18 +1118,212 @@ function renderAgenci(list){
   cards.appendChild(box);
  }
 }
-function renderCeny(radar){
- const body = document.getElementById("ceny");
- body.replaceChildren();
- const rows = [{
+function kodZOpisu(item){
+ if(item.stan_kod) return item.stan_kod;
+ if(item.referencyjna){
+  if(item.blad) return "blad";
+  if(item.cena == null) return "niedostepne";
+  return "odniesienie";
+ }
+ if(item.blad) return "blad";
+ if(item.cena == null) return "niedostepne";
+ return item.swieza ? "swieze" : "nieswieze";
+}
+function opisStanu(item){
+ if(item.stan_opis) return item.stan_opis;
+ if(item.referencyjna){
+  if(item.blad) return item.blad;
+  return item.cena == null ? "niedostępne" : "odniesienie";
+ }
+ if(item.blad) return item.blad;
+ if(item.cena == null) return "niedostępne";
+ return item.swieza ? "świeże" : "nieświeże";
+}
+function pillStanu(kod, opis){
+ const span = document.createElement("span");
+ span.className = "stan-pill stan-" + (kod || "oczekuje");
+ span.textContent = opis || "brak";
+ return span;
+}
+function czasLudzki(iso){
+ if(!iso) return "brak czasu";
+ const czas = Date.parse(iso);
+ if(!Number.isFinite(czas)) return "brak czasu";
+ return new Date(czas).toLocaleString("pl-PL", {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZone: "UTC"
+ }) + " UTC";
+}
+function wierszJupitera(radar){
+ return {
   zrodlo: "Jupiter",
   cena: radar.jupiter,
   luka: null,
   wiek_ms: radar.jupiter_wiek_ms,
+  wiek_tekst: radar.jupiter_wiek_tekst,
+  stan_kod: radar.jupiter_stan_kod,
+  stan_opis: radar.jupiter_stan_opis,
+  stan_szczegol: radar.jupiter_stan_szczegol,
+  pobrano_utc: radar.jupiter_pobrano_utc,
   swieza: radar.jupiter_swieza,
   blad: radar.jupiter_blad,
   baza: true
- }].concat(radar.zrodla || []);
+ };
+}
+function kartaZrodla(item, meta){
+ const box = document.createElement("div");
+ box.className = "card";
+ const title = document.createElement("strong");
+ title.textContent = item.zrodlo || "";
+ const cena = document.createElement("div");
+ cena.className = "cena-duza";
+ cena.textContent = plNum(item.cena, 4);
+ const stan = document.createElement("div");
+ stan.append(pillStanu(kodZOpisu(item), opisStanu(item)));
+ const info = document.createElement("p");
+ info.className = "muted";
+ const linie = [
+  "Wiek: " + (item.wiek_tekst || (item.wiek_ms == null ? "brak" : item.wiek_ms + " ms"))
+ ];
+ if(item.baza) linie.push("baza");
+ else if(item.luka != null) linie.push("luka " + plPct(item.luka));
+ if(item.pobrano_utc) linie.push(czasLudzki(item.pobrano_utc));
+ if(item.stan_szczegol) linie.push(item.stan_szczegol);
+ if(item.zrodlo === "CoinGecko"){
+  const zmiana = !meta || meta.zmiana_24h == null ? "brak" : plNum(meta.zmiana_24h, 2) + "%";
+  linie.push("Zmiana 24 h: " + zmiana);
+  linie.push("Data by Coingecko API");
+ }
+ info.textContent = linie.join(" · ");
+ box.append(title, cena, stan, info);
+ return box;
+}
+function renderRynek(radar){
+ const box = document.getElementById("rynek");
+ if(!box) return;
+ radar = radar || {};
+ const meta = radar.coingecko || {};
+ const wiersze = [wierszJupitera(radar)].concat(radar.zrodla || []);
+ box.replaceChildren();
+ const decyzja = document.createElement("div");
+ decyzja.className = "card";
+ const tytul = document.createElement("strong");
+ tytul.textContent = "Luka Jupitera";
+ const liczba = document.createElement("div");
+ liczba.className = "cena-duza";
+ liczba.textContent = radar.luka == null ? "brak" : plPct(radar.luka);
+ const stan = document.createElement("div");
+ stan.append(pillStanu(
+  radar.swieze ? "swieze" : "nieswieze",
+  radar.swieze ? "świeże cztery źródła" : "wstrzymane"
+ ));
+ const dopisek = document.createElement("p");
+ dopisek.className = "muted";
+ let powod = radar.powod_wstrzymania || "";
+ if(powod.length > 140) powod = powod.slice(0, 139) + "…";
+ dopisek.textContent = "Mediana " + (radar.mediana_cex == null ? "brak" : plNum(radar.mediana_cex, 4))
+  + " USD." + (powod ? " " + powod : "");
+ decyzja.append(tytul, liczba, stan, dopisek);
+ box.appendChild(decyzja);
+ for(const item of wiersze) box.appendChild(kartaZrodla(item, meta));
+}
+function svgWykres(swiece){
+ const NS = "http://www.w3.org/2000/svg";
+ const szerokosc = 640;
+ const wysokosc = 180;
+ const margines = 8;
+ const svg = document.createElementNS(NS, "svg");
+ svg.setAttribute("viewBox", "0 0 " + szerokosc + " " + wysokosc);
+ svg.setAttribute("class", "wykres-svg");
+ svg.setAttribute("role", "img");
+ svg.setAttribute("aria-label", "Cena SOL z puli Orca, interwał 5 minut");
+ const ceny = swiece.map(function(item){ return Number(item.c); }).filter(function(n){
+  return Number.isFinite(n);
+ });
+ if(ceny.length < 2) return svg;
+ const dol = Math.min.apply(null, ceny);
+ const gora = Math.max.apply(null, ceny);
+ const zakres = gora - dol || 1;
+ const punkty = ceny.map(function(cena, indeks){
+  const x = margines + (indeks * (szerokosc - 2 * margines)) / (ceny.length - 1);
+  const y = margines + (1 - (cena - dol) / zakres) * (wysokosc - 2 * margines);
+  return [x, y];
+ });
+ const tekst = punkty.map(function(punkt){
+  return punkt[0].toFixed(1) + "," + punkt[1].toFixed(1);
+ }).join(" ");
+ const pole = document.createElementNS(NS, "polygon");
+ pole.setAttribute(
+  "points",
+  punkty[0][0].toFixed(1) + "," + (wysokosc - margines) + " " + tekst + " "
+   + punkty[punkty.length - 1][0].toFixed(1) + "," + (wysokosc - margines)
+ );
+ pole.setAttribute("fill", "rgba(110,231,183,0.15)");
+ const linia = document.createElementNS(NS, "polyline");
+ linia.setAttribute("points", tekst);
+ linia.setAttribute("fill", "none");
+ linia.setAttribute("stroke", "#6ee7b7");
+ linia.setAttribute("stroke-width", "2");
+ svg.append(pole, linia);
+ return svg;
+}
+function renderWykres(data){
+ const box = document.getElementById("wykres-sol");
+ const meta = document.getElementById("wykres-meta");
+ const atrybucja = document.getElementById("wykres-atrybucja");
+ if(!box) return;
+ data = data || {};
+ if(atrybucja) atrybucja.textContent = data.atrybucja || "Data by Coingecko API";
+ const swiece = data.swiece || [];
+ box.replaceChildren();
+ if(!swiece.length){
+  box.textContent = data.blad === "niedostępne"
+   ? "Wykres niedostępny. Brak klucza CoinGecko w środowisku serwera."
+   : "Wykres niedostępny. " + (data.blad || "brak świec");
+  if(meta) meta.textContent = "";
+  return;
+ }
+ const naglowek = document.createElement("p");
+ const zmiana = data.zmiana_okna == null ? "brak" : plPct(data.zmiana_okna);
+ naglowek.textContent = "Ostatnie zamknięcie " + plNum(data.ostatnia, 4)
+  + " USD · zmiana okna " + zmiana
+  + " · zakres " + plNum(data.min_okna, 2) + "–" + plNum(data.max_okna, 2)
+  + " · świece " + swiece.length;
+ box.appendChild(naglowek);
+ box.appendChild(svgWykres(swiece));
+ if(meta){
+  const zrodlo = data.z_cache ? "Z pamięci podręcznej." : "Nowe pobranie.";
+  const uwaga = data.nieaktualne ? " Ostatnie świece, nowe pobranie nie doszło." : "";
+  meta.textContent = (data.para || "SOL/USDC") + " · " + (data.dex || "Orca")
+   + " · " + (data.interwal || "5 min")
+   + " · " + czasLudzki(data.czas_pobrania_utc)
+   + ". " + zrodlo + uwaga
+   + (data.blad ? " " + data.blad + "." : "");
+ }
+}
+let wykresBusy = false;
+async function pobierzWykres(){
+ if(wykresBusy) return;
+ wykresBusy = true;
+ try{
+  const response = await fetch("/api/wykres-sol", {cache: "no-store"});
+  if(!response.ok) throw new Error("HTTP " + response.status);
+  renderWykres(await response.json());
+ }catch(error){
+  const box = document.getElementById("wykres-sol");
+  if(box) box.textContent = "Błąd odczytu wykresu: " + error.message;
+ }finally{
+  wykresBusy = false;
+ }
+}
+function renderCeny(radar){
+ const body = document.getElementById("ceny");
+ body.replaceChildren();
+ const rows = [wierszJupitera(radar)].concat(radar.zrodla || []);
   if(!radar.jupiter && !(radar.zrodla || []).length){
   const tr = document.createElement("tr");
   const td = document.createElement("td");
@@ -1125,11 +1339,19 @@ function renderCeny(radar){
   cellZrodlo(tr, item);
   cell(tr, plNum(item.cena, 4));
   cell(tr, item.baza ? "baza" : plPct(item.luka));
-  cell(tr, item.wiek_ms == null ? "brak" : item.wiek_ms + " ms");
-  const stan = item.referencyjna
-   ? (item.blad ? item.blad : (item.cena == null ? "niedostępne" : "odniesienie"))
-   : (item.blad ? item.blad : item.swieza ? "świeże" : "nieświeże");
-  cell(tr, stan);
+  const wiek = document.createElement("td");
+  wiek.textContent = item.wiek_tekst || (item.wiek_ms == null ? "brak" : item.wiek_ms + " ms");
+  if(item.wiek_ms != null) wiek.title = item.wiek_ms + " ms";
+  tr.appendChild(wiek);
+  const stanTd = document.createElement("td");
+  stanTd.append(pillStanu(kodZOpisu(item), opisStanu(item)));
+  if(item.stan_szczegol){
+   const dop = document.createElement("div");
+   dop.className = "muted";
+   dop.textContent = item.stan_szczegol;
+   stanTd.appendChild(dop);
+  }
+  tr.appendChild(stanTd);
   body.appendChild(tr);
  }
  const budzet = radar.jupiter_budzet || {};
@@ -1177,13 +1399,15 @@ function renderLiniaCoinGecko(radar){
  const wiersz = (radar.zrodla || []).find(item => item.zrodlo === "CoinGecko") || {};
  const tryb = meta.tryb || "brak";
  const referencyjna = tryb === "demo" || wiersz.referencyjna;
- const stan = wiersz.blad
-  ? wiersz.blad
-  : referencyjna
-    ? (wiersz.cena == null ? "niedostępne" : "odniesienie")
-    : wiersz.swieza
-      ? "świeże"
-      : (wiersz.cena == null ? "niedostępne" : "nieświeże");
+ const stan = wiersz.stan_opis
+  ? (wiersz.stan_szczegol ? wiersz.stan_opis + " (" + wiersz.stan_szczegol + ")" : wiersz.stan_opis)
+  : wiersz.blad
+    ? wiersz.blad
+    : referencyjna
+      ? (wiersz.cena == null ? "niedostępne" : "odniesienie")
+      : wiersz.swieza
+        ? "świeże"
+        : (wiersz.cena == null ? "niedostępne" : "nieświeże");
  const ref = meta.odniesienie_usd == null ? "brak" : plNum(meta.odniesienie_usd, 4);
  const zmiana = meta.zmiana_24h == null ? "brak" : plNum(meta.zmiana_24h, 2) + "%";
  const pobranie = meta.czas_pobrania_utc || "brak";
@@ -1407,6 +1631,7 @@ async function refreshDesk(){
   renderStrategyResearcher(data.strategy_researcher);
   renderRsiEma(data.rsi_ema);
   renderOnchainSolana(data.onchain_solana);
+  renderRynek(data.radar || {});
   renderCeny(data.radar || {});
   renderPomiar(data.pomiar_swiezosci);
   renderDiagnostyka(data.diagnostyka_pobrania);
@@ -1641,6 +1866,8 @@ document.getElementById("zaufanie-pobierz").addEventListener("click", function()
 document.getElementById("ogonek-pobierz").addEventListener("click", function(){ pobierzOgonek(); });
 refresh();
 setInterval(refresh,30000);
+pobierzWykres();
+setInterval(pobierzWykres,30000);
 refreshDesk();
 setInterval(refreshDesk,400);
 </script>
@@ -1677,6 +1904,9 @@ class Handler(BaseHTTPRequestHandler):
             self._write(200, body, "application/json; charset=utf-8")
         elif path == "/api/ogonek":
             body = json.dumps(odczyt_ogonek(), ensure_ascii=False).encode("utf-8")
+            self._write(200, body, "application/json; charset=utf-8")
+        elif path == "/api/wykres-sol":
+            body = json.dumps(odczyt_wykresu(), ensure_ascii=False).encode("utf-8")
             self._write(200, body, "application/json; charset=utf-8")
         else:
             self.send_error(404)
