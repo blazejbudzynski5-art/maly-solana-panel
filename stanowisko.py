@@ -113,7 +113,10 @@ INTERWAL_POBRANIA_S = 1.0
 # wysłaniami HTTP, już po TCP/TLS, zostaje co najmniej 2,0 s, także na
 # zachowanym połączeniu. Czekanie wchodzi w ten deadline. Gdy się nie mieści,
 # żądanie jest odłożone, a zdrowe gniazdo oraz poprzednia cena zostają.
-# Przy remaining ≤ 1 dochodzi reset plus 1 s. Po HTTP 429 zostaje Retry-After
+# x-ratelimit-reset to moment, w którym zwalnia się jeden slot, nie koniec
+# całego okna. Przy remaining ≥ 1 zostaje harmonogram 2 s: jeden wolny slot
+# jeszcze można wysłać, a czekanie do resetu plus 1 s przekracza próg 2,5 s.
+# Reset plus 1 s zostaje, gdy remaining ≤ 0. Po HTTP 429 zostaje Retry-After
 # albo ten sam reset z zapasem. Zerwane połączenie nie wysyła drugiego
 # żądania w tym samym pobraniu. OKX bez zmian.
 TIMEOUT_POBRANIA_S = 0.9
@@ -125,10 +128,12 @@ LIMIT_ADRESU_S = 0.8
 LIMIT_DNS = 8
 # Ostatnie próby pobrania cen. Pomiar czyta te same zapytania, bez dodatkowego HTTP.
 LIMIT_DIAGNOSTYKI = 500
-# Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań. x-ratelimit-reset
-# jest w pełnych sekundach i przy remaining 1 bywa późniejszy niż następne
-# zapytanie co 2 s, więc start wpada w pełne okno. Zapas 1 s jest tylko na tej
-# granicy. Próg świeżości zostaje 2,5 s.
+# Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań na około 10 s.
+# x-ratelimit-reset jest unixowym znacznikiem w pełnych sekundach: zwalnia się
+# wtedy jeden najstarszy slot. Zapas 1 s dochodzi dopiero przy remaining ≤ 0
+# albo po HTTP 429, bo przy remaining 1 czekanie do resetu plus 1 s starzeje
+# cenę powyżej 2,5 s, choć budżet jeszcze pozwala wysłać ten slot co 2 s.
+# Próg świeżości zostaje 2,5 s.
 INTERWAL_JUPITER_S = 2.0
 ZAPAS_OKNA_S = 1.0
 MAX_UDZIAL = 0.35
@@ -1136,6 +1141,9 @@ _jupiter_slad: dict = {
     "naglowki_limitu": {},
     "powod_czekania": "",
 }
+# Faza bieżącego pobrania Jupitera: "" | "polaczenie" | "pobranie".
+# Czyta ją pomiar świeżości. Nie wysyła HTTP.
+_jupiter_faza = ""
 
 
 def _slot_utrzymany(klucz: tuple) -> _UtrzymanyHost:
@@ -1446,6 +1454,12 @@ def _uzyj_utrzymanego(
             return wynik
 
 
+def _ustaw_faze_jupiter(faza: str) -> None:
+    global _jupiter_faza
+    with _lock:
+        _jupiter_faza = faza
+
+
 def _pobierz_utrzymane(
     url: str,
     timeout: float,
@@ -1463,23 +1477,32 @@ def _pobierz_utrzymane(
     koniec = _koniec_pobrania(timeout)
     klucz: tuple = (host, port, kanal) if kanal else (host, port)
     slot = _slot_utrzymany(klucz)
-    zostalo = max(0.0, koniec - time.monotonic())
-    if not slot.lock.acquire(timeout=zostalo):
-        _przerwij_etap("deadline")
-        raise _KoniecCzasu("koniec czasu oczekiwania na połączenie")
+    jupiter = harmonogram == "jupiter"
+    if jupiter:
+        _ustaw_faze_jupiter("polaczenie")
     try:
-        return _uzyj_utrzymanego(
-            slot,
-            url,
-            host,
-            port,
-            koniec,
-            limituj_zadania=limituj_zadania,
-            ponawiaj_po_zerwaniu=ponawiaj_po_zerwaniu,
-            harmonogram=harmonogram,
-        )
+        zostalo = max(0.0, koniec - time.monotonic())
+        if not slot.lock.acquire(timeout=zostalo):
+            _przerwij_etap("deadline")
+            raise _KoniecCzasu("koniec czasu oczekiwania na połączenie")
+        if jupiter:
+            _ustaw_faze_jupiter("pobranie")
+        try:
+            return _uzyj_utrzymanego(
+                slot,
+                url,
+                host,
+                port,
+                koniec,
+                limituj_zadania=limituj_zadania,
+                ponawiaj_po_zerwaniu=ponawiaj_po_zerwaniu,
+                harmonogram=harmonogram,
+            )
+        finally:
+            slot.lock.release()
     finally:
-        slot.lock.release()
+        if jupiter:
+            _ustaw_faze_jupiter("")
 
 
 def _pobierz_binance_utrzymane(url: str, data: bytes | None = None, timeout: float = 5.0):
@@ -1762,7 +1785,7 @@ def _okno_resetu(nazwa: str, wynik: dict) -> float | None:
     except (TypeError, ValueError):
         pozostalo = None
     if str(wynik.get("blad") or "").startswith("HTTP 429") or (
-        pozostalo is not None and pozostalo <= 1
+        pozostalo is not None and pozostalo <= 0
     ):
         return reset_za + ZAPAS_OKNA_S
     return None
@@ -1797,10 +1820,12 @@ def plan_czekania(nazwa: str, wynik: dict, proba_429: int) -> tuple[float, str]:
         pozostalo = None if pozostalo is None else float(pozostalo)
     except (TypeError, ValueError):
         pozostalo = None
-    if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 1 and reset_za is not None:
+    # remaining ≥ 1: jest jeszcze legalny slot. Czekanie do resetu plus 1 s
+    # wydłuża odstęp ponad próg 2,5 s. Reset plus zapas tylko przy braku slotu.
+    if nazwa == "Jupiter" and pozostalo is not None and pozostalo <= 0 and reset_za is not None:
         czekanie = max(bazowe, reset_za + ZAPAS_OKNA_S)
         if reset_za + ZAPAS_OKNA_S > bazowe:
-            return czekanie, "ostatni slot, x-ratelimit-reset plus zapas"
+            return czekanie, "brak wolnego slotu, x-ratelimit-reset plus zapas"
         return czekanie, harmonogram
     return bazowe, harmonogram
 
@@ -3141,6 +3166,10 @@ def nowy_pomiar_swiezosci() -> dict:
             "nieswiezosc_reset": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "nakladanie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "harmonogram": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "oczekiwanie_polaczenia": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "trwajace_pobranie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "nakladanie_przyczyn": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
         },
     }
 
@@ -3244,13 +3273,52 @@ def _aktualizuj_odcinek(rekord: dict, aktywny: bool, teraz: float) -> None:
         _domknij_odcinek(rekord, teraz)
 
 
+def flagi_przerwy_jupiter(
+    swieza: bool,
+    blad: str,
+    reset_do,
+    teraz: float,
+    w_locie: bool,
+    faza: str,
+) -> dict:
+    """Przyczyny nieświeżości Jupitera. Świeża cena nie włącza żadnej.
+
+    Nakładanie jest dozwolone: reset i trwające pobranie mogą trwać razem,
+    tak samo błąd i oczekiwanie na połączenie. Harmonogram to sam wiek
+    powyżej progu, bez resetu, bez pobrania w toku i bez tekstu błędu.
+    """
+    tekst = str(blad or "").strip()
+    if swieza:
+        reset = polaczenie = pobranie = blad_aktywny = harmonogram = False
+    else:
+        reset = reset_do is not None and teraz < float(reset_do)
+        polaczenie = bool(w_locie) and faza == "polaczenie"
+        pobranie = bool(w_locie) and not polaczenie
+        blad_aktywny = bool(tekst)
+        harmonogram = not reset and not w_locie and not blad_aktywny
+    return {
+        "harmonogram": harmonogram,
+        "reset_limitu": reset,
+        "oczekiwanie_polaczenia": polaczenie,
+        "trwajace_pobranie": pobranie,
+        "blad_pobrania": blad_aktywny,
+    }
+
+
 def _dopisz_jupiter_diag(pomiar: dict, radar: dict, teraz: float) -> None:
     """Czas Jupitera z pętli 400 ms. Nie wysyła zapytań."""
-    diag = pomiar.setdefault("jupiter_diag", {
-        "nieswiezosc_reset": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
-        "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
-        "nakladanie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
-    })
+    puste = {"zamkniete_czas_s": 0.0, "otwarta_od": None}
+    diag = pomiar.setdefault("jupiter_diag", {})
+    for klucz in (
+        "nieswiezosc_reset",
+        "blad_pobrania",
+        "nakladanie",
+        "harmonogram",
+        "oczekiwanie_polaczenia",
+        "trwajace_pobranie",
+        "nakladanie_przyczyn",
+    ):
+        diag.setdefault(klucz, dict(puste))
     swieza = bool(radar.get("jupiter_swieza"))
     blad = str(radar.get("jupiter_blad") or "").strip()
     reset_do = _jupiter_reset_do
@@ -3260,6 +3328,22 @@ def _dopisz_jupiter_diag(pomiar: dict, radar: dict, teraz: float) -> None:
     _aktualizuj_odcinek(diag["nieswiezosc_reset"], nieswiezy_reset, teraz)
     _aktualizuj_odcinek(diag["blad_pobrania"], blad_aktywny, teraz)
     _aktualizuj_odcinek(diag["nakladanie"], nieswiezy_reset and blad_aktywny, teraz)
+    flagi = flagi_przerwy_jupiter(
+        swieza,
+        blad,
+        reset_do,
+        teraz,
+        "Jupiter" in _inflight,
+        _jupiter_faza,
+    )
+    _aktualizuj_odcinek(diag["harmonogram"], flagi["harmonogram"], teraz)
+    _aktualizuj_odcinek(diag["oczekiwanie_polaczenia"], flagi["oczekiwanie_polaczenia"], teraz)
+    _aktualizuj_odcinek(diag["trwajace_pobranie"], flagi["trwajace_pobranie"], teraz)
+    _aktualizuj_odcinek(
+        diag["nakladanie_przyczyn"],
+        sum(1 for aktywny in flagi.values() if aktywny) >= 2,
+        teraz,
+    )
 
 
 def _najdluzsza_przerwa(pomiar: dict, czas: float, przyczyna: str) -> None:
@@ -3385,6 +3469,10 @@ def _widok_jupiter_diag(pomiar: dict, teraz: float | None) -> dict:
         "nieswiezosc_reset_s": czas("nieswiezosc_reset"),
         "blad_pobrania_s": czas("blad_pobrania"),
         "nakladanie_s": czas("nakladanie"),
+        "harmonogram_s": czas("harmonogram"),
+        "oczekiwanie_polaczenia_s": czas("oczekiwanie_polaczenia"),
+        "trwajace_pobranie_s": czas("trwajace_pobranie"),
+        "nakladanie_przyczyn_s": czas("nakladanie_przyczyn"),
     }
 
 

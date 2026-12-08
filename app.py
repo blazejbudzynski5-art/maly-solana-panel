@@ -1387,7 +1387,7 @@ function renderCeny(radar){
    ". Następne żądanie za " + nastepneZa + nastepneKiedy +
    ". Powód czekania: " + (budzet.powod_czekania || "brak") +
    ". Ostatnie poprawne pobranie: " + (budzet.ostatnie_udane_utc || "brak") +
-   ". Przy ostatnim wolnym slocie czekanie obejmuje x-ratelimit-reset plus " +
+   ". Gdy brak wolnego slotu, czekanie obejmuje x-ratelimit-reset plus " +
    (budzet.zapas_s ?? 1) + " s.";
  }
  renderLiniaCoinGecko(radar);
@@ -1457,7 +1457,11 @@ function renderPomiar(pomiar){
   "Jupiter: nieświeżość podczas oczekiwania na reset " +
   plNum((pomiar.jupiter || {}).nieswiezosc_reset_s, 1) + " s. Błąd pobrania " +
   plNum((pomiar.jupiter || {}).blad_pobrania_s, 1) + " s. Nakładanie " +
-  plNum((pomiar.jupiter || {}).nakladanie_s, 1) + " s.";
+  plNum((pomiar.jupiter || {}).nakladanie_s, 1) + " s. Harmonogram " +
+  plNum((pomiar.jupiter || {}).harmonogram_s, 1) + " s. Oczekiwanie na połączenie " +
+  plNum((pomiar.jupiter || {}).oczekiwanie_polaczenia_s, 1) + " s. Trwające pobranie " +
+  plNum((pomiar.jupiter || {}).trwajace_pobranie_s, 1) + " s. Nakładanie przyczyn " +
+  plNum((pomiar.jupiter || {}).nakladanie_przyczyn_s, 1) + " s.";
  const przerwy = document.getElementById("pomiar-przerwy");
  if(przerwy){
   przerwy.textContent =
