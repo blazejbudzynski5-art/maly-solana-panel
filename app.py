@@ -1458,9 +1458,11 @@ function renderPomiar(pomiar){
   plNum((pomiar.jupiter || {}).nieswiezosc_reset_s, 1) + " s. Błąd pobrania " +
   plNum((pomiar.jupiter || {}).blad_pobrania_s, 1) + " s. Nakładanie " +
   plNum((pomiar.jupiter || {}).nakladanie_s, 1) + " s. Harmonogram " +
-  plNum((pomiar.jupiter || {}).harmonogram_s, 1) + " s. Oczekiwanie na połączenie " +
+  plNum((pomiar.jupiter || {}).harmonogram_s, 1) + " s. Oczekiwanie na uruchomienie " +
+  plNum((pomiar.jupiter || {}).oczekiwanie_uruchomienia_s, 1) + " s. Oczekiwanie na połączenie " +
   plNum((pomiar.jupiter || {}).oczekiwanie_polaczenia_s, 1) + " s. Trwające pobranie " +
-  plNum((pomiar.jupiter || {}).trwajace_pobranie_s, 1) + " s. Nakładanie przyczyn " +
+  plNum((pomiar.jupiter || {}).trwajace_pobranie_s, 1) + " s. Nieznany stan " +
+  plNum((pomiar.jupiter || {}).nieznany_s, 1) + " s. Nakładanie przyczyn " +
   plNum((pomiar.jupiter || {}).nakladanie_przyczyn_s, 1) + " s.";
  const przerwy = document.getElementById("pomiar-przerwy");
  if(przerwy){

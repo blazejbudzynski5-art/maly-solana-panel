@@ -1141,8 +1141,9 @@ _jupiter_slad: dict = {
     "naglowki_limitu": {},
     "powod_czekania": "",
 }
-# Faza bieżącego pobrania Jupitera: "" | "polaczenie" | "pobranie".
-# Czyta ją pomiar świeżości. Nie wysyła HTTP.
+# Faza wątku Jupitera: "" | "polaczenie" | "pobranie".
+# Pusta faza przy zadaniu w _inflight to kolejka przed startem wątku,
+# nie rozpoczęte pobranie. Czyta ją pomiar świeżości. Nie wysyła HTTP.
 _jupiter_faza = ""
 
 
@@ -3167,8 +3168,10 @@ def nowy_pomiar_swiezosci() -> dict:
             "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "nakladanie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "harmonogram": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "oczekiwanie_uruchomienia": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "oczekiwanie_polaczenia": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "trwajace_pobranie": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
+            "nieznany": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "nakladanie_przyczyn": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
         },
     }
@@ -3283,25 +3286,45 @@ def flagi_przerwy_jupiter(
 ) -> dict:
     """Przyczyny nieświeżości Jupitera. Świeża cena nie włącza żadnej.
 
-    Nakładanie jest dozwolone: reset i trwające pobranie mogą trwać razem,
-    tak samo błąd i oczekiwanie na połączenie. Harmonogram to sam wiek
-    powyżej progu, bez resetu, bez pobrania w toku i bez tekstu błędu.
+    Zadanie w `_inflight` z pustą fazą czeka na uruchomienie wątku.
+    Faza ``polaczenie`` to blokada gniazda, ``pobranie`` to pobranie
+    już rozpoczęte. Inna kombinacja jest nieznana i nie wchodzi
+    do harmonogramu. Reset i błąd mogą nachodzić na te stany.
     """
-    tekst = str(blad or "").strip()
+    puste = {
+        "harmonogram": False,
+        "reset_limitu": False,
+        "oczekiwanie_uruchomienia": False,
+        "oczekiwanie_polaczenia": False,
+        "trwajace_pobranie": False,
+        "blad_pobrania": False,
+        "nieznany": False,
+    }
     if swieza:
-        reset = polaczenie = pobranie = blad_aktywny = harmonogram = False
-    else:
-        reset = reset_do is not None and teraz < float(reset_do)
-        polaczenie = bool(w_locie) and faza == "polaczenie"
-        pobranie = bool(w_locie) and not polaczenie
-        blad_aktywny = bool(tekst)
-        harmonogram = not reset and not w_locie and not blad_aktywny
+        return puste
+    faza_txt = str(faza or "")
+    reset = reset_do is not None and teraz < float(reset_do)
+    blad_aktywny = bool(str(blad or "").strip())
+    uruchomienie = bool(w_locie) and faza_txt == ""
+    polaczenie = bool(w_locie) and faza_txt == "polaczenie"
+    pobranie = bool(w_locie) and faza_txt == "pobranie"
+    znana_faza = (not w_locie and faza_txt == "") or uruchomienie or polaczenie or pobranie
+    nieznany = not znana_faza
+    harmonogram = (
+        not reset
+        and not blad_aktywny
+        and not w_locie
+        and faza_txt == ""
+        and not nieznany
+    )
     return {
         "harmonogram": harmonogram,
         "reset_limitu": reset,
+        "oczekiwanie_uruchomienia": uruchomienie,
         "oczekiwanie_polaczenia": polaczenie,
         "trwajace_pobranie": pobranie,
         "blad_pobrania": blad_aktywny,
+        "nieznany": nieznany,
     }
 
 
@@ -3314,8 +3337,10 @@ def _dopisz_jupiter_diag(pomiar: dict, radar: dict, teraz: float) -> None:
         "blad_pobrania",
         "nakladanie",
         "harmonogram",
+        "oczekiwanie_uruchomienia",
         "oczekiwanie_polaczenia",
         "trwajace_pobranie",
+        "nieznany",
         "nakladanie_przyczyn",
     ):
         diag.setdefault(klucz, dict(puste))
@@ -3337,8 +3362,10 @@ def _dopisz_jupiter_diag(pomiar: dict, radar: dict, teraz: float) -> None:
         _jupiter_faza,
     )
     _aktualizuj_odcinek(diag["harmonogram"], flagi["harmonogram"], teraz)
+    _aktualizuj_odcinek(diag["oczekiwanie_uruchomienia"], flagi["oczekiwanie_uruchomienia"], teraz)
     _aktualizuj_odcinek(diag["oczekiwanie_polaczenia"], flagi["oczekiwanie_polaczenia"], teraz)
     _aktualizuj_odcinek(diag["trwajace_pobranie"], flagi["trwajace_pobranie"], teraz)
+    _aktualizuj_odcinek(diag["nieznany"], flagi["nieznany"], teraz)
     _aktualizuj_odcinek(
         diag["nakladanie_przyczyn"],
         sum(1 for aktywny in flagi.values() if aktywny) >= 2,
@@ -3470,8 +3497,10 @@ def _widok_jupiter_diag(pomiar: dict, teraz: float | None) -> dict:
         "blad_pobrania_s": czas("blad_pobrania"),
         "nakladanie_s": czas("nakladanie"),
         "harmonogram_s": czas("harmonogram"),
+        "oczekiwanie_uruchomienia_s": czas("oczekiwanie_uruchomienia"),
         "oczekiwanie_polaczenia_s": czas("oczekiwanie_polaczenia"),
         "trwajace_pobranie_s": czas("trwajace_pobranie"),
+        "nieznany_s": czas("nieznany"),
         "nakladanie_przyczyn_s": czas("nakladanie_przyczyn"),
     }
 

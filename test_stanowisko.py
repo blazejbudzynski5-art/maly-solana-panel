@@ -2362,8 +2362,10 @@ class TestStanowisko(unittest.TestCase):
             stanowisko.dopisz_pomiar_swiezosci(pomiar, komplet, 1.6, "2026-12-08T12:00:00+00:00")
             widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 1.6)["jupiter"]
             self.assertAlmostEqual(widok["harmonogram_s"], 0.4)
+            self.assertAlmostEqual(widok["oczekiwanie_uruchomienia_s"], 0.0)
             self.assertAlmostEqual(widok["oczekiwanie_polaczenia_s"], 0.4)
             self.assertAlmostEqual(widok["trwajace_pobranie_s"], 0.4)
+            self.assertAlmostEqual(widok["nieznany_s"], 0.0)
             self.assertAlmostEqual(widok["nieswiezosc_reset_s"], 0.8)
             self.assertAlmostEqual(widok["blad_pobrania_s"], 0.4)
             self.assertAlmostEqual(widok["nakladanie_s"], 0.4)
@@ -2373,6 +2375,186 @@ class TestStanowisko(unittest.TestCase):
             stanowisko._inflight.update(inflight)
             stanowisko._jupiter_faza = faza
             stanowisko._jupiter_reset_do = reset
+
+    def test_pusta_faza_w_locie_czeka_na_uruchomienie(self):
+        """Zadanie w kolejce z pustą fazą nie jest trwającym pobraniem.
+
+        Osobno: start wątku, blokada połączenia i pobranie już rozpoczęte.
+        Faza spoza tej trójki albo faza bez zadania w locie jest nieznana
+        i nie wchodzi do harmonogramu.
+        """
+        kolejka = stanowisko.flagi_przerwy_jupiter(False, "", None, 1.0, True, "")
+        self.assertEqual(
+            [klucz for klucz, aktywny in kolejka.items() if aktywny],
+            ["oczekiwanie_uruchomienia"],
+        )
+        zamek = stanowisko.flagi_przerwy_jupiter(False, "", None, 1.0, True, "polaczenie")
+        self.assertEqual(
+            [klucz for klucz, aktywny in zamek.items() if aktywny],
+            ["oczekiwanie_polaczenia"],
+        )
+        pobranie = stanowisko.flagi_przerwy_jupiter(False, "", None, 1.0, True, "pobranie")
+        self.assertEqual(
+            [klucz for klucz, aktywny in pobranie.items() if aktywny],
+            ["trwajace_pobranie"],
+        )
+        obca = stanowisko.flagi_przerwy_jupiter(False, "", None, 1.0, True, "cos")
+        self.assertTrue(obca["nieznany"])
+        self.assertFalse(obca["harmonogram"])
+        self.assertFalse(obca["trwajace_pobranie"])
+        self.assertFalse(obca["oczekiwanie_uruchomienia"])
+        zostawiona = stanowisko.flagi_przerwy_jupiter(False, "", None, 1.0, False, "pobranie")
+        self.assertTrue(zostawiona["nieznany"])
+        self.assertFalse(zostawiona["harmonogram"])
+        self.assertFalse(zostawiona["trwajace_pobranie"])
+
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        inflight = set(stanowisko._inflight)
+        faza = stanowisko._jupiter_faza
+        reset = stanowisko._jupiter_reset_do
+        try:
+            stanowisko._inflight.discard("Jupiter")
+            stanowisko._jupiter_faza = ""
+            stanowisko._jupiter_reset_do = None
+            komplet = self._radar_stan(
+                {"Jupiter": True, "Binance": True, "OKX": True, "Kraken": True}
+            )
+            nie = {"Jupiter": False, "Binance": True, "OKX": True, "Kraken": True}
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, komplet, 0.0, "2026-12-08T12:00:00+00:00")
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._jupiter_faza = ""
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 0.4, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._jupiter_faza = "polaczenie"
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 0.8, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._jupiter_faza = "pobranie"
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 1.2, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._inflight.discard("Jupiter")
+            stanowisko._jupiter_faza = "pobranie"
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 1.6, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._jupiter_faza = ""
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 2.0, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._inflight.add("Jupiter")
+            stanowisko._jupiter_faza = ""
+            stanowisko._jupiter_reset_do = 10.0
+            stanowisko.dopisz_pomiar_swiezosci(
+                pomiar, self._radar_stan(nie), 2.4, "2026-12-08T12:00:00+00:00"
+            )
+            stanowisko._inflight.discard("Jupiter")
+            stanowisko._jupiter_faza = ""
+            stanowisko._jupiter_reset_do = None
+            stanowisko.dopisz_pomiar_swiezosci(pomiar, komplet, 2.8, "2026-12-08T12:00:00+00:00")
+            widok = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.8)["jupiter"]
+            self.assertAlmostEqual(widok["oczekiwanie_uruchomienia_s"], 0.8)
+            self.assertAlmostEqual(widok["oczekiwanie_polaczenia_s"], 0.4)
+            self.assertAlmostEqual(widok["trwajace_pobranie_s"], 0.4)
+            self.assertAlmostEqual(widok["nieznany_s"], 0.4)
+            self.assertAlmostEqual(widok["harmonogram_s"], 0.4)
+            self.assertAlmostEqual(widok["nieswiezosc_reset_s"], 0.4)
+            self.assertAlmostEqual(widok["nakladanie_przyczyn_s"], 0.4)
+            self.assertAlmostEqual(widok["blad_pobrania_s"], 0.0)
+        finally:
+            stanowisko._inflight.clear()
+            stanowisko._inflight.update(inflight)
+            stanowisko._jupiter_faza = faza
+            stanowisko._jupiter_reset_do = reset
+
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("Oczekiwanie na uruchomienie ", html)
+        self.assertIn("Nieznany stan ", html)
+        self.assertIn("DRY_RUN", html)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+
+    def test_seria_zapytan_w_przesuwajacym_sie_oknie(self):
+        """40 żądań w oknie 5/10 s, nie pojedyncze wartości remaining.
+
+        Poprzednia reguła (remaining ≤ 1 czeka reset plus 1 s) zostawia
+        co czwarty odstęp równy 5 s i nie używa piątego slotu. Bieżąca
+        wysyła piąty slot w takcie 2 s. Pusty kubełek czeka 3 s tylko
+        wtedy, gdy reset plus 1 s jest dłuższy od taktu.
+        """
+        limit = 5
+        okno = 10.0
+        liczba = 40
+
+        def stary(pozostalo, reset_za):
+            if pozostalo <= 1:
+                return max(
+                    stanowisko.INTERWAL_JUPITER_S,
+                    reset_za + stanowisko.ZAPAS_OKNA_S,
+                )
+            return stanowisko.INTERWAL_JUPITER_S
+
+        def biezacy(pozostalo, reset_za):
+            czekanie, powod = stanowisko.plan_czekania(
+                "Jupiter",
+                {"blad": "", "pozostalo": pozostalo, "reset_za": reset_za},
+                0,
+            )
+            zapas = reset_za + stanowisko.ZAPAS_OKNA_S
+            if pozostalo >= 1 or zapas <= stanowisko.INTERWAL_JUPITER_S:
+                self.assertEqual(powod, "harmonogram 2 s")
+                self.assertLessEqual(czekanie, stanowisko.SWIEZOSC_S)
+            else:
+                self.assertEqual(powod, "brak wolnego slotu, x-ratelimit-reset plus zapas")
+                self.assertGreater(czekanie, stanowisko.SWIEZOSC_S)
+            return czekanie
+
+        def przebieg(czekanie_fn):
+            wyslania = []
+            pobrania = []
+            najwiecej = 0
+            t_send = 0.0
+            for _ in range(liczba):
+                wyslania.append(t_send)
+                w_oknie = [moment for moment in wyslania if t_send - okno < moment <= t_send]
+                najwiecej = max(najwiecej, len(w_oknie))
+                self.assertLessEqual(len(w_oknie), limit)
+                pozostalo = limit - len(w_oknie)
+                reset_za = (w_oknie[0] + okno) - t_send
+                wait = czekanie_fn(pozostalo, reset_za)
+                pobrania.append(t_send)
+                if wait <= stanowisko.INTERWAL_JUPITER_S + 1e-9:
+                    t_send = t_send + stanowisko.INTERWAL_JUPITER_S
+                else:
+                    t_send = t_send + wait
+            return pobrania, najwiecej
+
+        def przerwy(pobrania):
+            liczba_przerw = 0
+            czas = 0.0
+            for wczesniej, pozniej in zip(pobrania, pobrania[1:]):
+                odstep = pozniej - wczesniej
+                if odstep > stanowisko.SWIEZOSC_S + 1e-9:
+                    liczba_przerw += 1
+                    czas += odstep - stanowisko.SWIEZOSC_S
+            return liczba_przerw, czas
+
+        po, sloty_po = przebieg(biezacy)
+        przed, sloty_przed = przebieg(stary)
+        self.assertEqual(sloty_po, 5)
+        self.assertEqual(sloty_przed, 4)
+        self.assertEqual(przerwy(przed), (9, 22.5))
+        self.assertEqual(przerwy(po), (7, 3.5))
+        self.assertAlmostEqual(przed[4] - przed[3], 5.0)
+        self.assertAlmostEqual(po[4] - po[3], 2.0)
+        self.assertAlmostEqual(po[5] - po[4], 3.0)
+        self.assertAlmostEqual(przed[-1], 105.0)
+        self.assertAlmostEqual(po[-1], 85.0)
+        odstepy = [round(b - a, 6) for a, b in zip(po, po[1:])]
+        self.assertEqual(odstepy.count(2.0), 32)
+        self.assertEqual(odstepy.count(3.0), 7)
+        self.assertNotIn(5.0, odstepy)
 
     def test_dns_bez_adresow_zapasowy_url_i_suma_etapow(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
