@@ -1463,12 +1463,22 @@ function renderPomiar(pomiar){
   plNum((pomiar.jupiter || {}).oczekiwanie_polaczenia_s, 1) + " s. Trwające pobranie " +
   plNum((pomiar.jupiter || {}).trwajace_pobranie_s, 1) + " s. Nieznany stan " +
   plNum((pomiar.jupiter || {}).nieznany_s, 1) + " s. Nakładanie przyczyn " +
-  plNum((pomiar.jupiter || {}).nakladanie_przyczyn_s, 1) + " s.";
+  plNum((pomiar.jupiter || {}).nakladanie_przyczyn_s, 1) + " s. " +
+  "Utrzymanie blokady liczy pętla 400 ms i nie jest sumą wykonania żądań.";
  const przerwy = document.getElementById("pomiar-przerwy");
  if(przerwy){
+  const row = pomiar.rownoczesne || {};
+  const zestawy = (row.zestawienia || []).filter(item => (item.utrzymanie_s || 0) > 0 || (item.otwarcia || 0) > 0);
+  const zestawTekst = zestawy.length
+   ? zestawy.map(item => item.zrodla + " " + plNum(item.utrzymanie_s, 1) + " s").join("; ")
+   : "brak";
   przerwy.textContent =
    "Według źródła: " + opisPrzerw(pomiar.wedlug_zrodla, "zrodlo") +
    ". Według przyczyny: " + opisPrzerw(pomiar.wedlug_przyczyny, "przyczyna") +
+   ". Utrzymanie to czas blokady, nie suma wykonania żądań. " +
+   "Równocześnie błędne źródła: " + plNum(row.bledy_s, 1) + " s (" +
+   (row.bledy_otwarcia || 0) + " odcinków). Równocześnie nieświeże: " +
+   plNum(row.nieswieze_s, 1) + " s. Zestawienia błędów: " + zestawTekst +
    ". Łączny czas niedostępności nie sumuje przerw, które nachodzą na siebie.";
  }
 }
@@ -1505,11 +1515,14 @@ function renderDiagnostyka(diag){
    ? ", wysłano " + item.wyslano_utc + ", odstęp " +
      (item.odstep_s == null ? "brak" : plNum(item.odstep_s, 3) + " s")
    : "";
+  const przed = item.przed_wyslaniem_s
+   ? ", przed wysłaniem " + plNum(item.przed_wyslaniem_s, 3) + " s"
+   : "";
   const status = item.status == null ? "" : ", status " + item.status;
   const limity = item.naglowki_limitu && Object.keys(item.naglowki_limitu).length
    ? ", nagłówki " + naglowkiLimitu(item.naglowki_limitu) : "";
   const powod = item.powod_czekania ? ". Powód czekania: " + item.powod_czekania : "";
-  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj + wyslanie + status +
+  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj + przed + wyslanie + status +
    ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
    (item.blad ? " — " + item.blad : "") + limity + powod +
    (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");
@@ -1517,14 +1530,52 @@ function renderDiagnostyka(diag){
  linia.textContent =
   "Diagnostyka pobierania, " + (diag.proby ?? 0) + " z " + (diag.limit ?? 500) +
   " ostatnich prób. " + (zrodla.length ? zrodla.join("; ") : "brak pomiaru etapów") +
-  ". Ostatnie błędy: " + (bledy.length ? bledy.join("; ") : "brak") + ".";
+  ". Ostatnie błędy: " + (bledy.length ? bledy.join("; ") : "brak") +
+  ". " + opisOdStartu(diag);
 }
 function opisPrzerw(rows, pole){
  const istotne = (rows || []).filter(item => (item.przerwy || 0) > 0 || (item.czas_s || 0) > 0);
  if(!istotne.length) return "brak";
  return istotne.slice(0, 6).map(item =>
-  (item[pole] || "") + ": " + (item.przerwy ?? 0) + " przerw, " + plNum(item.czas_s, 1) + " s"
+  (item[pole] || "") + ": " + (item.przerwy ?? 0) + " przerw, utrzymanie " +
+  plNum(item.utrzymanie_s != null ? item.utrzymanie_s : item.czas_s, 1) + " s"
  ).join("; ");
+}
+function opisOdStartu(diag){
+ const blok = (diag && diag.od_startu) || {};
+ const zrodla = (blok.zrodla || []).filter(item => (item.proby || 0) > 0);
+ if(!zrodla.length) return "Od startu brak zapisanych prób.";
+ const etykietaEtapu = {
+  dns: "DNS",
+  tcp: "TCP",
+  tls: "TLS",
+  przed_wyslaniem: "oczekiwanie przed wysłaniem",
+  naglowki: "nagłówki",
+  body: "body",
+  nieznany: "nieznany etap"
+ };
+ const etykietaRodzaju = {
+  timeout: "timeout",
+  nieosiagalna: "sieć nieosiągalna",
+  rozlaczenie: "zerwanie połączenia",
+  odlozone: "odłożenie harmonogramem",
+  inny: "inny"
+ };
+ function pary(wiersze, etykiety){
+  return (wiersze || []).filter(item => (item.liczba || 0) > 0).map(item =>
+   (etykiety[item.etap || item.rodzaj] || item.etap || item.rodzaj) + " " +
+   item.liczba + ", wykonanie " + plNum(item.wykonanie_s, 3) + " s"
+  ).join(", ");
+ }
+ return "Od startu, poza ostatnimi " + (diag.limit ?? 500) + " próbami: " +
+  zrodla.map(item => {
+   const etapy = pary(item.etapy, etykietaEtapu);
+   const rodzaje = pary(item.rodzaje, etykietaRodzaju);
+   return item.zrodlo + ": " + item.proby + " prób, błędy " + (item.bledy || 0) +
+    ", wykonanie błędów " + plNum(item.wykonanie_bledow_s, 3) + " s" +
+    (etapy ? ". Etapy: " + etapy : "") +
+    (rodzaje ? ". Rodzaje: " + rodzaje : "");
+  }).join("; ") + ".";
 }
 function renderMonety(rows){
  const body = document.getElementById("monety");

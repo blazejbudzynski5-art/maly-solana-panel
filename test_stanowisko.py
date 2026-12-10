@@ -109,6 +109,7 @@ class TestStanowisko(unittest.TestCase):
         stanowisko._cooldown.clear()
         stanowisko._jupiter_reset_do = None
         stanowisko._diagnostyka.clear()
+        stanowisko._bledy_od_startu = stanowisko.nowe_bledy_od_startu()
         stanowisko._zamknij_utrzymane()
         stanowisko._ostatnie_zadanie_kraken = None
         stanowisko._ostatnie_zadanie_jupiter = None
@@ -2132,6 +2133,199 @@ class TestStanowisko(unittest.TestCase):
         self.assertTrue(stanowisko._diagnostyka[-1]["blad"].endswith(str(stanowisko.LIMIT_DIAGNOSTYKI)))
         self.assertEqual(stanowisko.widok_diagnostyki()["limit"], 500)
         self.assertEqual(stanowisko.widok_diagnostyki()["proby"], 500)
+
+    def _zapisz_blad_proby(self, nazwa, blad, etap, uzyto):
+        start = time.monotonic() - uzyto
+        stanowisko._watek_deadline.proba = stanowisko._ProbaPobrania(
+            nazwa, stanowisko.TIMEOUT_POBRANIA_S, start, start + stanowisko.TIMEOUT_POBRANIA_S
+        )
+        stanowisko._watek_deadline.proba.przerwany = etap
+        try:
+            stanowisko._zapisz_probe({
+                "cena": None,
+                "blad": blad,
+                "nieudane": True,
+            })
+        finally:
+            stanowisko._watek_deadline.proba = None
+
+    def test_utrzymanie_blokady_osobno_od_wykonania_i_licznik_od_startu(self):
+        """1448,5 s z pomiaru to czas blokady, nie suma wykonania żądań.
+
+        Licznik od startu przeżywa obcięcie bufora 500 prób i rozdziela
+        timeout, sieć nieosiągalną, zerwanie oraz odłożenie harmonogramem.
+        """
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: odłożone żądanie: harmonogram Jupiter"),
+            "odlozone",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: [Errno 101] Network is unreachable"),
+            "nieosiagalna",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("rozłączenie: URLError: Connection reset by peer"),
+            "rozlaczenie",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("deadline: koniec czasu pobrania"),
+            "timeout",
+        )
+        self.assertNotEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: odłożone żądanie: deadline"),
+            "timeout",
+        )
+
+        self._zapisz_blad_proby(
+            "Jupiter", "deadline: koniec czasu pobrania", "naglowki", 0.4
+        )
+        self._zapisz_blad_proby(
+            "Binance", "URLError: [Errno 101] Network is unreachable", "tcp", 0.2
+        )
+        self._zapisz_blad_proby(
+            "OKX", "rozłączenie: URLError: Connection reset by peer", "", 0.15
+        )
+        self._zapisz_blad_proby("Kraken", "OSError: nieznane", "", 0.05)
+        self._zapisz_blad_proby("Jupiter", "deadline: DNS lite-api.jup.ag", "dns", 0.3)
+        self._zapisz_blad_proby("Jupiter", "deadline: koniec czasu pobrania", "tls", 0.25)
+        self._zapisz_blad_proby("Binance", "deadline: koniec czasu pobrania", "body", 0.1)
+
+        proba = stanowisko._ProbaPobrania(
+            "Jupiter", 0.9, time.monotonic(), time.monotonic() + 0.05
+        )
+        stanowisko._watek_deadline.proba = proba
+        stanowisko._ostatnie_zadanie_jupiter = time.monotonic()
+        with self.assertRaises(URLError):
+            stanowisko._przed_wyslaniem(
+                stanowisko._ostatnie_zadanie_jupiter,
+                stanowisko.INTERWAL_JUPITER_S,
+                proba.koniec,
+                "harmonogram Jupiter",
+            )
+        self.assertEqual(proba.przerwany, "przed_wyslaniem")
+        self.assertGreaterEqual(proba.przed_wyslaniem, 0.0)
+        stanowisko._zapisz_probe({
+            "cena": None,
+            "blad": "URLError: odłożone żądanie: harmonogram Jupiter",
+            "nieudane": True,
+        })
+        stanowisko._watek_deadline.proba = None
+
+        widok = stanowisko.widok_diagnostyki()
+        self.assertLessEqual(widok["proby"], stanowisko.LIMIT_DIAGNOSTYKI)
+        od_startu = {item["zrodlo"]: item for item in widok["od_startu"]["zrodla"]}
+        jupiter = od_startu["Jupiter"]
+        self.assertEqual(jupiter["proby"], 4)
+        self.assertEqual(jupiter["bledy"], 4)
+        rodzaje = {item["rodzaj"]: item for item in jupiter["rodzaje"]}
+        etapy = {item["etap"]: item for item in jupiter["etapy"]}
+        self.assertEqual(rodzaje["timeout"]["liczba"], 3)
+        self.assertEqual(rodzaje["odlozone"]["liczba"], 1)
+        self.assertEqual(rodzaje["nieosiagalna"]["liczba"], 0)
+        self.assertEqual(etapy["naglowki"]["liczba"], 1)
+        self.assertEqual(etapy["dns"]["liczba"], 1)
+        self.assertEqual(etapy["tls"]["liczba"], 1)
+        self.assertEqual(etapy["przed_wyslaniem"]["liczba"], 1)
+        self.assertEqual(etapy["nieznany"]["liczba"], 0)
+        self.assertGreater(rodzaje["timeout"]["wykonanie_s"], 0.9)
+        self.assertLess(rodzaje["timeout"]["wykonanie_s"], 1.2)
+        binance = od_startu["Binance"]
+        binance_rodzaje = {item["rodzaj"]: item for item in binance["rodzaje"]}
+        binance_etapy = {item["etap"]: item for item in binance["etapy"]}
+        self.assertEqual(binance_rodzaje["nieosiagalna"]["liczba"], 1)
+        self.assertEqual(binance_etapy["tcp"]["liczba"], 1)
+        self.assertEqual(binance_etapy["body"]["liczba"], 1)
+        okx = od_startu["OKX"]
+        okx_rodzaje = {item["rodzaj"]: item for item in okx["rodzaje"]}
+        okx_etapy = {item["etap"]: item for item in okx["etapy"]}
+        self.assertEqual(okx_rodzaje["rozlaczenie"]["liczba"], 1)
+        self.assertEqual(okx_etapy["nieznany"]["liczba"], 1)
+        kraken = od_startu["Kraken"]
+        kraken_etapy = {item["etap"]: item for item in kraken["etapy"]}
+        self.assertEqual(kraken_etapy["nieznany"]["liczba"], 1)
+
+        for numer in range(stanowisko.LIMIT_DIAGNOSTYKI):
+            self._zapisz_blad_proby("Kraken", f"HTTP {numer}", "naglowki", 0.0)
+        po_obcieciu = {
+            item["zrodlo"]: item
+            for item in stanowisko.widok_diagnostyki()["od_startu"]["zrodla"]
+        }
+        self.assertEqual(len(stanowisko._diagnostyka), stanowisko.LIMIT_DIAGNOSTYKI)
+        self.assertEqual(po_obcieciu["Kraken"]["proby"], stanowisko.LIMIT_DIAGNOSTYKI + 1)
+        self.assertEqual(po_obcieciu["Kraken"]["bledy"], stanowisko.LIMIT_DIAGNOSTYKI + 1)
+        self.assertEqual(po_obcieciu["Jupiter"]["bledy"], 4)
+
+        pomiar = stanowisko.nowy_pomiar_swiezosci()
+        komplet = {"Jupiter": True, "Binance": True, "OKX": True, "Kraken": True}
+        nie = dict(komplet)
+        nie["Jupiter"] = False
+        stanowisko.dopisz_pomiar_swiezosci(pomiar, self._radar_stan(komplet), 0.0, "2026-12-10T12:00:00+00:00")
+        stanowisko.dopisz_pomiar_swiezosci(
+            pomiar,
+            self._radar_stan(nie, blady={"Jupiter": "deadline: koniec czasu pobrania"}),
+            0.4,
+            "2026-12-10T12:00:00+00:00",
+        )
+        stanowisko.dopisz_pomiar_swiezosci(pomiar, self._radar_stan(komplet), 2.0, "2026-12-10T12:00:00+00:00")
+        swiezosc = stanowisko.widok_pomiaru_swiezosci(pomiar, 2.0)
+        przyczyna = next(
+            item for item in swiezosc["wedlug_przyczyny"] if item["przyczyna"] == "Jupiter: deadline"
+        )
+        self.assertAlmostEqual(przyczyna["utrzymanie_s"], 1.6)
+        self.assertAlmostEqual(przyczyna["czas_s"], 1.6)
+        self.assertEqual(przyczyna["przerwy"], 1)
+        self.assertNotAlmostEqual(przyczyna["utrzymanie_s"], rodzaje["timeout"]["wykonanie_s"])
+        self.assertGreater(przyczyna["utrzymanie_s"], rodzaje["timeout"]["wykonanie_s"])
+
+        oba = dict(komplet)
+        oba["Jupiter"] = False
+        oba["Binance"] = False
+        tylko_wiek = dict(oba)
+        stanowisko.dopisz_pomiar_swiezosci(
+            pomiar,
+            self._radar_stan(oba, blady={
+                "Jupiter": "deadline: koniec czasu pobrania",
+                "Binance": "URLError: [Errno 101] Network is unreachable",
+            }),
+            2.4,
+            "2026-12-10T12:00:00+00:00",
+        )
+        stanowisko.dopisz_pomiar_swiezosci(pomiar, self._radar_stan(komplet), 3.2, "2026-12-10T12:00:00+00:00")
+        stanowisko.dopisz_pomiar_swiezosci(
+            pomiar, self._radar_stan(tylko_wiek), 3.6, "2026-12-10T12:00:00+00:00"
+        )
+        stanowisko.dopisz_pomiar_swiezosci(pomiar, self._radar_stan(komplet), 4.4, "2026-12-10T12:00:00+00:00")
+        stanowisko.dopisz_pomiar_swiezosci(
+            pomiar,
+            self._radar_stan(nie, blady={"Jupiter": "deadline: koniec czasu pobrania"}),
+            4.8,
+            "2026-12-10T12:00:00+00:00",
+        )
+        stanowisko.dopisz_pomiar_swiezosci(pomiar, self._radar_stan(komplet), 5.2, "2026-12-10T12:00:00+00:00")
+        row = stanowisko.widok_pomiaru_swiezosci(pomiar, 5.2)["rownoczesne"]
+        self.assertAlmostEqual(row["bledy_s"], 0.8)
+        self.assertEqual(row["bledy_otwarcia"], 1)
+        self.assertAlmostEqual(row["nieswieze_s"], 1.6)
+        zestaw = {item["zrodla"]: item for item in row["zestawienia"]}
+        self.assertAlmostEqual(zestaw["Jupiter+Binance"]["utrzymanie_s"], 0.8)
+        self.assertNotIn("Jupiter", zestaw)
+
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("Utrzymanie blokady liczy pętla 400 ms", html)
+        self.assertIn("Od startu, poza ostatnimi", html)
+        self.assertIn("oczekiwanie przed wysłaniem", html)
+        self.assertIn("nieznany etap", html)
+        self.assertIn("sieć nieosiągalna", html)
+        self.assertIn("zerwanie połączenia", html)
+        self.assertIn("odłożenie harmonogramem", html)
+        self.assertIn("Równocześnie błędne źródła", html)
+        self.assertIn("DRY_RUN", html)
 
     def test_jupiter_nakladanie_nieswiezosci_i_bledu_pobrania(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
