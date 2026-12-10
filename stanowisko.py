@@ -635,6 +635,7 @@ class _ProbaPobrania:
         self.body = 0.0
         self.przed_wyslaniem = 0.0
         self.przerwany = ""
+        self.rodzina = ""
         self.wczesniejsze: list[dict] = []
         self.polaczenie = ""
         self.wyslano_utc = None
@@ -899,17 +900,54 @@ _adres_lock = threading.Lock()
 _ostatni_adres: dict[str, tuple] = {}
 
 
+def _rodzina_gniazda(af: int) -> str:
+    if af == socket.AF_INET6:
+        return "ipv6"
+    if af == socket.AF_INET:
+        return "ipv4"
+    return ""
+
+
+def _ustaw_rodzina_proby(rodzina: str) -> None:
+    proba = _proba_biezaca()
+    if proba is not None and rodzina:
+        proba.rodzina = rodzina
+
+
+def _dopisz_probe_adresu(rodzina: str, etap: str, blad: BaseException | str) -> None:
+    """Drugi powód tej samej próby. Nie zastępuje błędu, który już wystąpił."""
+    proba = _proba_biezaca()
+    if proba is None:
+        return
+    proba.wczesniejsze.append({
+        "etap": etap,
+        "rodzina": rodzina,
+        "blad": str(blad or ""),
+    })
+    nadmiar = len(proba.wczesniejsze) - 8
+    if nadmiar > 0:
+        del proba.wczesniejsze[:nadmiar]
+
+
 def _sprobuj_polaczenia(host: str, adresy: list, koniec: float):
-    """TCP po kolei. Zwraca gniazdo albo ostatni błąd. Nie woła DNS."""
+    """TCP po kolei. Zwraca gniazdo albo ostatni błąd, rodzinę i etap.
+
+    Nie woła DNS. Martwy adres kończy się po LIMIT_ADRESU_S.
+    Etap to tcp tylko po wywołaniu connect, deadline gdy budżet
+    skończył się przed połączeniem.
+    """
     with _adres_lock:
         wybrany = _ostatni_adres.get(host)
     if wybrany is not None:
         adresy = sorted(adresy, key=lambda item: 0 if item[4] == wybrany else 1)
     ostatni: Exception | None = None
+    rodzina = ""
+    etap = ""
     for af, socktype, proto, _canon, sa in adresy:
         pozostalo = koniec - time.monotonic()
         if pozostalo <= 0.05:
             ostatni = _KoniecCzasu(f"koniec czasu na {host}")
+            etap = "deadline"
             _przerwij_etap("deadline")
             break
         sock = socket.socket(af, socktype, proto)
@@ -920,6 +958,8 @@ def _sprobuj_polaczenia(host: str, adresy: list, koniec: float):
         except OSError as exc:
             _dolicz_etap("tcp", t_tcp)
             ostatni = exc
+            rodzina = _rodzina_gniazda(af)
+            etap = "tcp"
             sock.close()
             continue
         _dolicz_etap("tcp", t_tcp)
@@ -928,8 +968,10 @@ def _sprobuj_polaczenia(host: str, adresy: list, koniec: float):
         with _adres_lock:
             _ostatni_adres[host] = sa
         _koniec_gniazda[sock] = koniec
-        return sock, None
-    return None, ostatni
+        rodzina = _rodzina_gniazda(af)
+        _ustaw_rodzina_proby(rodzina)
+        return sock, None, rodzina, "tcp"
+    return None, ostatni, rodzina, etap
 
 
 def _gniazdo_tls(host: str, port: int, timeout: float | None):
@@ -937,20 +979,26 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     nie połączyło się i został budżet. Jeden deadline obejmuje DNS, TCP,
     TLS i odczyt. Martwy adres dostaje co najwyżej LIMIT_ADRESU_S.
     Certyfikat i nazwa hosta są nadal sprawdzane.
+
+    Błąd IPv6 nie zastępuje wcześniejszego błędu IPv4. IPv4 zostaje
+    przyczyną próby, a IPv6 trafia do diagnostyki z rodziną i etapem.
     """
     koniec = _koniec_pobrania(timeout)
     try:
         v4 = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()), socket.AF_INET)
     except TimeoutError as exc:
+        _ustaw_rodzina_proby("ipv4")
         raise URLError(exc) from exc
     sock = None
     ostatni: Exception | None = None
+    rodzina = ""
     if v4:
-        sock, ostatni = _sprobuj_polaczenia(host, v4, koniec)
+        sock, ostatni, rodzina, _etap = _sprobuj_polaczenia(host, v4, koniec)
         if sock is not None:
             return sock
     if time.monotonic() >= koniec - 0.05:
         if ostatni is not None:
+            _ustaw_rodzina_proby(rodzina)
             _przerwij_etap("tcp")
             raise URLError(ostatni)
         _przerwij_etap("dns")
@@ -958,15 +1006,31 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     try:
         v6 = _adresy_hosta(host, port, max(0.0, koniec - time.monotonic()), socket.AF_INET6)
     except TimeoutError as exc:
+        if ostatni is not None:
+            _dopisz_probe_adresu("ipv6", "dns", exc)
+            _ustaw_rodzina_proby(rodzina)
+            _przerwij_etap("tcp")
+            raise URLError(ostatni) from exc
+        _ustaw_rodzina_proby("ipv6")
         raise URLError(exc) from exc
     if v6:
-        sock, ostatni_v6 = _sprobuj_polaczenia(host, v6, koniec)
+        sock, ostatni_v6, rodzina6, etap6 = _sprobuj_polaczenia(host, v6, koniec)
         if sock is not None:
+            if ostatni is not None:
+                _dopisz_probe_adresu(rodzina or "ipv4", "tcp", ostatni)
             return sock
-        ostatni = ostatni_v6 or ostatni
+        if ostatni is not None and ostatni_v6 is not None:
+            _dopisz_probe_adresu(rodzina6 or "ipv6", etap6 or "tcp", ostatni_v6)
+            _ustaw_rodzina_proby(rodzina)
+            _przerwij_etap("tcp")
+            raise URLError(ostatni)
+        if ostatni_v6 is not None:
+            ostatni = ostatni_v6
+            rodzina = rodzina6 or "ipv6"
     if not v4 and not v6:
         _przerwij_etap("dns")
         raise URLError(f"brak adresu dla {host}")
+    _ustaw_rodzina_proby(rodzina)
     _przerwij_etap("tcp")
     raise URLError(ostatni or TimeoutError(host))
 
@@ -3737,6 +3801,7 @@ def _zapisz_probe(wynik: dict | None) -> None:
         "udane": udane,
         "blad": blad,
         "etap": "koniec" if udane else etap_przerwania(blad, proba.przerwany),
+        "rodzina": proba.rodzina,
         "dns_s": round(proba.dns, 6),
         "tcp_s": round(proba.tcp, 6),
         "tls_s": round(proba.tls, 6),
