@@ -127,6 +127,8 @@ LIMIT_ADRESU_S = 0.8
 # i nie wolno po timeoutcie odpalać kolejnego wątku bez końca.
 LIMIT_DNS = 8
 # Ostatnie próby pobrania cen. Pomiar czyta te same zapytania, bez dodatkowego HTTP.
+# Bufor 500 nie jest podsumowaniem sesji: liczniki błędów od startu są osobno
+# i trzymają stałą liczbę pól, bez listy wszystkich prób.
 LIMIT_DIAGNOSTYKI = 500
 # Keyless GET /price/v3: 0,5 zapytania/s, kubełek 5 zapytań na około 10 s.
 # x-ratelimit-reset jest unixowym znacznikiem w pełnych sekundach: zwalnia się
@@ -631,6 +633,7 @@ class _ProbaPobrania:
         self.tls = 0.0
         self.naglowki = 0.0
         self.body = 0.0
+        self.przed_wyslaniem = 0.0
         self.przerwany = ""
         self.wczesniejsze: list[dict] = []
         self.polaczenie = ""
@@ -690,7 +693,7 @@ def _dolicz_naglowki_poza_polaczeniem(start: float, polaczenie_przed: float) -> 
 
 def etap_przerwania(blad: str, zmierzony: str = "") -> str:
     """Etap, na którym próba stanęła. Zmierzony etap wygrywa z samą etykietą błędu."""
-    if zmierzony in ("dns", "tcp", "tls", "naglowki", "body", "deadline"):
+    if zmierzony in ("dns", "tcp", "tls", "przed_wyslaniem", "naglowki", "body", "deadline"):
         return zmierzony
     tekst = str(blad or "").strip()
     if tekst.startswith("deadline") and "DNS" in tekst:
@@ -706,6 +709,75 @@ def etap_przerwania(blad: str, zmierzony: str = "") -> str:
     if tekst:
         return "pobranie"
     return ""
+
+
+_ETAPY_OD_STARTU = ("dns", "tcp", "tls", "przed_wyslaniem", "naglowki", "body", "nieznany")
+_RODZAJE_BLEDU = ("timeout", "nieosiagalna", "rozlaczenie", "odlozone", "inny")
+_ZRODLA_LICZNIKA = ("Jupiter", "Binance", "OKX", "Kraken")
+
+
+def etap_skumulowany(etap: str) -> str:
+    """Etap do licznika od startu. Poza znanymi etapami zostaje nieznany."""
+    if etap in ("dns", "tcp", "tls", "przed_wyslaniem", "naglowki", "body"):
+        return etap
+    return "nieznany"
+
+
+def rodzaj_bledu_pobrania(blad: str) -> str:
+    """Rodzaj błędu jednego żądania. Odłożenie nie jest timeoutem sieciowym.
+
+    ``URLError: timed out`` jest timeoutem. Tak samo handshake TLS i Errno 110.
+    ``odłożone żądanie: deadline`` zostaje odłożeniem.
+    """
+    tekst = str(blad or "")
+    niski = tekst.lower()
+    if "odłożone żądanie" in tekst:
+        return "odlozone"
+    if (
+        "network is unreachable" in niski
+        or "network unreachable" in niski
+        or "[errno 101]" in niski
+    ):
+        return "nieosiagalna"
+    if (
+        tekst.startswith("rozłączenie")
+        or "connection reset" in niski
+        or "broken pipe" in niski
+        or "eof occurred" in niski
+    ):
+        return "rozlaczenie"
+    if (
+        tekst.startswith("deadline")
+        or tekst.startswith("TimeoutError")
+        or "timed out" in niski
+        or "[errno 110]" in niski
+        or "errno 110" in niski
+        or (
+            "timeout" in niski
+            and any(znacznik in niski for znacznik in ("tls", "ssl", "handshake"))
+        )
+    ):
+        return "timeout"
+    return "inny"
+
+
+def _pusty_wiersz_bledu() -> dict:
+    return {"liczba": 0, "wykonanie_s": 0.0}
+
+
+def nowe_bledy_od_startu() -> dict:
+    """Stała liczba pól. Nie trzyma listy prób."""
+    return {
+        nazwa: {
+            "proby": 0,
+            "udane": 0,
+            "bledy": 0,
+            "wykonanie_bledow_s": 0.0,
+            "etapy": {etap: _pusty_wiersz_bledu() for etap in _ETAPY_OD_STARTU},
+            "rodzaje": {rodzaj: _pusty_wiersz_bledu() for rodzaj in _RODZAJE_BLEDU},
+        }
+        for nazwa in _ZRODLA_LICZNIKA
+    }
 
 
 def _koniec_pobrania(timeout: float | None, domyslny: float = 10.0) -> float:
@@ -1269,21 +1341,28 @@ def _odlozone_zadanie(exc: BaseException) -> bool:
 
 def _przed_wyslaniem(ostatnie: float | None, odstep: float, koniec: float, powod: str) -> None:
     """Po TCP/TLS, tuż przed HTTP. Czekanie zużywa deadline tego pobrania."""
-    if ostatnie is None:
-        return
-    granica = ostatnie + odstep
-    if time.monotonic() + 0.001 < granica:
-        if granica > koniec - 0.05:
-            raise URLError(f"odłożone żądanie: {powod}")
-        while True:
-            zostalo = granica - time.monotonic()
-            if zostalo <= 0.001:
-                break
-            if time.monotonic() + zostalo > koniec - 0.05:
+    start = time.monotonic()
+    try:
+        if ostatnie is None:
+            return
+        granica = ostatnie + odstep
+        if time.monotonic() + 0.001 < granica:
+            if granica > koniec - 0.05:
                 raise URLError(f"odłożone żądanie: {powod}")
-            time.sleep(min(0.05, zostalo))
-    if time.monotonic() > koniec - 0.05:
-        raise URLError("odłożone żądanie: deadline")
+            while True:
+                zostalo = granica - time.monotonic()
+                if zostalo <= 0.001:
+                    break
+                if time.monotonic() + zostalo > koniec - 0.05:
+                    raise URLError(f"odłożone żądanie: {powod}")
+                time.sleep(min(0.05, zostalo))
+        if time.monotonic() > koniec - 0.05:
+            raise URLError("odłożone żądanie: deadline")
+    except URLError:
+        _przerwij_etap("przed_wyslaniem")
+        raise
+    finally:
+        _dolicz_etap("przed_wyslaniem", start)
 
 
 def _przed_zadaniem_kraken(koniec: float) -> None:
@@ -3163,6 +3242,12 @@ def nowy_pomiar_swiezosci() -> dict:
         "otwarta_przyczyna": "",
         "zrodla": {},
         "przyczyny": {},
+        "rownoczesne": {
+            "bledy": {"zamkniete_czas_s": 0.0, "otwarta_od": None, "otwarcia": 0},
+            "nieswieze": {"zamkniete_czas_s": 0.0, "otwarta_od": None, "otwarcia": 0},
+            "zestawienia": {},
+            "aktywne_zestawienie": "",
+        },
         "jupiter_diag": {
             "nieswiezosc_reset": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
             "blad_pobrania": {"zamkniete_czas_s": 0.0, "otwarta_od": None},
@@ -3265,6 +3350,49 @@ def _dopisz_zrodla(pomiar: dict, radar: dict, teraz: float) -> None:
             _domknij_odcinek(pomiar["przyczyny"].get(rekord["przyczyna"], {}), teraz)
             rekord["przyczyna"] = klucz
             _otworz_przyczyne(pomiar, klucz, teraz)
+
+
+def _klucz_to_blad(klucz: str) -> bool:
+    if ": " not in str(klucz or ""):
+        return False
+    reszta = str(klucz).split(": ", 1)[1]
+    return reszta not in ("nieświeża", "brak poprawnej ceny")
+
+
+def _aktualizuj_otwarcie(rekord: dict, aktywny: bool, teraz: float) -> None:
+    if aktywny:
+        if rekord.get("otwarta_od") is None:
+            rekord["otwarta_od"] = teraz
+            rekord["otwarcia"] = int(rekord.get("otwarcia") or 0) + 1
+        return
+    if rekord.get("otwarta_od") is not None:
+        _domknij_odcinek(rekord, teraz)
+
+
+def _dopisz_rownoczesnosc(pomiar: dict, stany: list[tuple[str, bool, str]], teraz: float) -> None:
+    """Czas, gdy błąd albo nieświeżość dotyczy więcej niż jednego źródła."""
+    blok = pomiar.setdefault("rownoczesne", {
+        "bledy": {"zamkniete_czas_s": 0.0, "otwarta_od": None, "otwarcia": 0},
+        "nieswieze": {"zamkniete_czas_s": 0.0, "otwarta_od": None, "otwarcia": 0},
+        "zestawienia": {},
+        "aktywne_zestawienie": "",
+    })
+    z_bledem = [nazwa for nazwa, _swieza, klucz in stany if _klucz_to_blad(klucz)]
+    nieswieze = [nazwa for nazwa, swieza, _klucz in stany if not swieza]
+    _aktualizuj_otwarcie(blok["bledy"], len(z_bledem) >= 2, teraz)
+    _aktualizuj_otwarcie(blok["nieswieze"], len(nieswieze) >= 2, teraz)
+    klucz = "+".join(z_bledem) if len(z_bledem) >= 2 else ""
+    zestawienia = blok.setdefault("zestawienia", {})
+    poprzedni = str(blok.get("aktywne_zestawienie") or "")
+    if poprzedni != klucz and poprzedni:
+        _domknij_odcinek(zestawienia.get(poprzedni, {}), teraz)
+    if klucz and klucz not in zestawienia and len(zestawienia) < 16:
+        zestawienia[klucz] = {"zamkniete_czas_s": 0.0, "otwarta_od": None, "otwarcia": 0}
+    if klucz in zestawienia:
+        _aktualizuj_otwarcie(zestawienia[klucz], True, teraz)
+    elif poprzedni and poprzedni in zestawienia and poprzedni != klucz:
+        _aktualizuj_otwarcie(zestawienia[poprzedni], False, teraz)
+    blok["aktywne_zestawienie"] = klucz if klucz in zestawienia else ""
 
 
 def _aktualizuj_odcinek(rekord: dict, aktywny: bool, teraz: float) -> None:
@@ -3393,6 +3521,7 @@ def dopisz_pomiar_swiezosci(pomiar: dict, radar: dict, teraz: float, czas_utc: s
         pomiar["byl_komplet"] = True
         pomiar["koniec_startu"] = teraz
     _dopisz_zrodla(pomiar, radar, teraz)
+    _dopisz_rownoczesnosc(pomiar, _stany_zrodel(radar), teraz)
     _dopisz_jupiter_diag(pomiar, radar, teraz)
     if swieze:
         pomiar["oceny_swieze"] += 1
@@ -3459,10 +3588,12 @@ def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
     wedlug_zrodla.sort(key=lambda item: (-item["czas_s"], item["zrodlo"]))
     wedlug_przyczyny = []
     for przyczyna, rekord in (pomiar.get("przyczyny") or {}).items():
+        utrzymanie = round(_czas_rekordu(rekord, teraz), 3)
         wedlug_przyczyny.append({
             "przyczyna": przyczyna,
             "przerwy": int(rekord.get("przerwy") or 0),
-            "czas_s": round(_czas_rekordu(rekord, teraz), 3),
+            "czas_s": utrzymanie,
+            "utrzymanie_s": utrzymanie,
         })
     wedlug_przyczyny.sort(key=lambda item: (-item["czas_s"], item["przyczyna"]))
     return {
@@ -3482,7 +3613,33 @@ def widok_pomiaru_swiezosci(pomiar: dict, teraz: float | None = None) -> dict:
         "oceny_sygnal": int(pomiar.get("oceny_sygnal") or 0),
         "wedlug_zrodla": wedlug_zrodla,
         "wedlug_przyczyny": wedlug_przyczyny,
+        "rownoczesne": _widok_rownoczesne(pomiar, teraz),
         "jupiter": _widok_jupiter_diag(pomiar, teraz),
+    }
+
+
+def _widok_rownoczesne(pomiar: dict, teraz: float | None) -> dict:
+    blok = pomiar.get("rownoczesne") or {}
+
+    def czas(rekord: dict | None) -> float:
+        return round(_czas_rekordu(rekord or {}, teraz), 3)
+
+    zestawienia = []
+    for klucz, rekord in (blok.get("zestawienia") or {}).items():
+        zestawienia.append({
+            "zrodla": klucz,
+            "otwarcia": int(rekord.get("otwarcia") or 0),
+            "utrzymanie_s": czas(rekord),
+        })
+    zestawienia.sort(key=lambda item: (-item["utrzymanie_s"], item["zrodla"]))
+    bledy = blok.get("bledy") or {}
+    nieswieze = blok.get("nieswieze") or {}
+    return {
+        "bledy_s": czas(bledy),
+        "bledy_otwarcia": int(bledy.get("otwarcia") or 0),
+        "nieswieze_s": czas(nieswieze),
+        "nieswieze_otwarcia": int(nieswieze.get("otwarcia") or 0),
+        "zestawienia": zestawienia,
     }
 
 
@@ -3507,6 +3664,63 @@ def _widok_jupiter_diag(pomiar: dict, teraz: float | None) -> dict:
 
 _pomiar = nowy_pomiar_swiezosci()
 _diagnostyka: deque = deque(maxlen=LIMIT_DIAGNOSTYKI)
+_bledy_od_startu = nowe_bledy_od_startu()
+
+
+def _dopisz_probe_od_startu(rekord: dict) -> None:
+    """Licznik całego pomiaru. Wołane pod _lock, już po HTTP."""
+    nazwa = str(rekord.get("zrodlo") or "")
+    if nazwa not in _bledy_od_startu:
+        return
+    licznik = _bledy_od_startu[nazwa]
+    licznik["proby"] += 1
+    if rekord.get("udane"):
+        licznik["udane"] += 1
+        return
+    try:
+        wykonanie = max(0.0, float(rekord.get("uzyto_s") or 0.0))
+    except (TypeError, ValueError):
+        wykonanie = 0.0
+    licznik["bledy"] += 1
+    licznik["wykonanie_bledow_s"] += wykonanie
+    etap = etap_skumulowany(str(rekord.get("etap") or ""))
+    wiersz_etapu = licznik["etapy"][etap]
+    wiersz_etapu["liczba"] += 1
+    wiersz_etapu["wykonanie_s"] += wykonanie
+    rodzaj = rodzaj_bledu_pobrania(str(rekord.get("blad") or ""))
+    wiersz_rodzaju = licznik["rodzaje"][rodzaj]
+    wiersz_rodzaju["liczba"] += 1
+    wiersz_rodzaju["wykonanie_s"] += wykonanie
+
+
+def _widok_bledow_od_startu() -> dict:
+    zrodla = []
+    for nazwa in _ZRODLA_LICZNIKA:
+        licznik = _bledy_od_startu.get(nazwa) or {}
+        zrodla.append({
+            "zrodlo": nazwa,
+            "proby": int(licznik.get("proby") or 0),
+            "udane": int(licznik.get("udane") or 0),
+            "bledy": int(licznik.get("bledy") or 0),
+            "wykonanie_bledow_s": round(float(licznik.get("wykonanie_bledow_s") or 0.0), 3),
+            "etapy": [
+                {
+                    "etap": etap,
+                    "liczba": int(wiersz.get("liczba") or 0),
+                    "wykonanie_s": round(float(wiersz.get("wykonanie_s") or 0.0), 3),
+                }
+                for etap, wiersz in (licznik.get("etapy") or {}).items()
+            ],
+            "rodzaje": [
+                {
+                    "rodzaj": rodzaj,
+                    "liczba": int(wiersz.get("liczba") or 0),
+                    "wykonanie_s": round(float(wiersz.get("wykonanie_s") or 0.0), 3),
+                }
+                for rodzaj, wiersz in (licznik.get("rodzaje") or {}).items()
+            ],
+        })
+    return {"zrodla": zrodla}
 
 
 def _zapisz_probe(wynik: dict | None) -> None:
@@ -3528,6 +3742,7 @@ def _zapisz_probe(wynik: dict | None) -> None:
         "tls_s": round(proba.tls, 6),
         "naglowki_s": round(proba.naglowki, 6),
         "body_s": round(proba.body, 6),
+        "przed_wyslaniem_s": round(proba.przed_wyslaniem, 6),
         "uzyto_s": round(max(0.0, teraz - proba.start), 6),
         "zostalo_s": round(max(0.0, proba.koniec - teraz), 6),
         "budzet_s": round(proba.budzet, 6),
@@ -3550,6 +3765,7 @@ def _zapisz_probe(wynik: dict | None) -> None:
             rekord["czekanie_s"] = _czekanie
     with _lock:
         _diagnostyka.append(rekord)
+        _dopisz_probe_od_startu(rekord)
         if proba.nazwa == "Jupiter":
             pola = {
                 "powod_czekania": rekord.get("powod_czekania")
@@ -3602,6 +3818,7 @@ def widok_diagnostyki() -> dict:
         "wedlug_zrodla": wedlug,
         "ostatnie_bledy": [item for item in proby if not item.get("udane")][-5:],
         "ostatnie": proby[-8:],
+        "od_startu": _widok_bledow_od_startu(),
     }
 
 
