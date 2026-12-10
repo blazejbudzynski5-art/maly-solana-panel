@@ -914,6 +914,13 @@ def _ustaw_rodzina_proby(rodzina: str) -> None:
         proba.rodzina = rodzina
 
 
+def _ustaw_etap_proby(etap: str) -> None:
+    """Etap przyczyny, którą zostawiamy. Późniejszy etap tej samej próby go nie zastępuje."""
+    proba = _proba_biezaca()
+    if proba is not None and etap:
+        proba.przerwany = etap
+
+
 def _dopisz_probe_adresu(rodzina: str, etap: str, blad: BaseException | str) -> None:
     """Drugi powód tej samej próby. Nie zastępuje błędu, który już wystąpił."""
     proba = _proba_biezaca()
@@ -948,6 +955,8 @@ def _sprobuj_polaczenia(host: str, adresy: list, koniec: float):
         if pozostalo <= 0.05:
             ostatni = _KoniecCzasu(f"koniec czasu na {host}")
             etap = "deadline"
+            if not rodzina:
+                rodzina = _rodzina_gniazda(af)
             _przerwij_etap("deadline")
             break
         sock = socket.socket(af, socktype, proto)
@@ -981,7 +990,8 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     Certyfikat i nazwa hosta są nadal sprawdzane.
 
     Błąd IPv6 nie zastępuje wcześniejszego błędu IPv4. IPv4 zostaje
-    przyczyną próby, a IPv6 trafia do diagnostyki z rodziną i etapem.
+    przyczyną próby razem z etapem zwróconym przez próbę połączenia,
+    a IPv6 trafia do diagnostyki z własną rodziną i własnym etapem.
     """
     koniec = _koniec_pobrania(timeout)
     try:
@@ -992,14 +1002,15 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
     sock = None
     ostatni: Exception | None = None
     rodzina = ""
+    etap = ""
     if v4:
-        sock, ostatni, rodzina, _etap = _sprobuj_polaczenia(host, v4, koniec)
+        sock, ostatni, rodzina, etap = _sprobuj_polaczenia(host, v4, koniec)
         if sock is not None:
             return sock
     if time.monotonic() >= koniec - 0.05:
         if ostatni is not None:
             _ustaw_rodzina_proby(rodzina)
-            _przerwij_etap("tcp")
+            _ustaw_etap_proby(etap)
             raise URLError(ostatni)
         _przerwij_etap("dns")
         raise URLError(_KoniecCzasu(f"DNS {host}"))
@@ -1009,7 +1020,7 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
         if ostatni is not None:
             _dopisz_probe_adresu("ipv6", "dns", exc)
             _ustaw_rodzina_proby(rodzina)
-            _przerwij_etap("tcp")
+            _ustaw_etap_proby(etap)
             raise URLError(ostatni) from exc
         _ustaw_rodzina_proby("ipv6")
         raise URLError(exc) from exc
@@ -1017,21 +1028,22 @@ def _gniazdo_tls(host: str, port: int, timeout: float | None):
         sock, ostatni_v6, rodzina6, etap6 = _sprobuj_polaczenia(host, v6, koniec)
         if sock is not None:
             if ostatni is not None:
-                _dopisz_probe_adresu(rodzina or "ipv4", "tcp", ostatni)
+                _dopisz_probe_adresu(rodzina, etap, ostatni)
             return sock
         if ostatni is not None and ostatni_v6 is not None:
-            _dopisz_probe_adresu(rodzina6 or "ipv6", etap6 or "tcp", ostatni_v6)
+            _dopisz_probe_adresu(rodzina6, etap6, ostatni_v6)
             _ustaw_rodzina_proby(rodzina)
-            _przerwij_etap("tcp")
+            _ustaw_etap_proby(etap)
             raise URLError(ostatni)
         if ostatni_v6 is not None:
             ostatni = ostatni_v6
-            rodzina = rodzina6 or "ipv6"
+            rodzina = rodzina6
+            etap = etap6
     if not v4 and not v6:
         _przerwij_etap("dns")
         raise URLError(f"brak adresu dla {host}")
     _ustaw_rodzina_proby(rodzina)
-    _przerwij_etap("tcp")
+    _ustaw_etap_proby(etap)
     raise URLError(ostatni or TimeoutError(host))
 
 

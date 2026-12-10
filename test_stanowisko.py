@@ -3250,6 +3250,150 @@ class TestStanowisko(unittest.TestCase):
         html = Path("app.py").read_text(encoding="utf-8")
         self.assertIn("wpis.rodzina", html)
 
+    def test_ipv4_tcp_i_ipv6_dns_timeout_zachowuja_swoje_etapy(self):
+        """Timeout TCP IPv4, potem timeout DNS IPv6. Główny rekord zostaje ipv4/tcp."""
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        rodziny = []
+        connecty = []
+        pusc_dns = threading.Event()
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            rodziny.append(family)
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.10", port))]
+            if family == socket.AF_INET6:
+                pusc_dns.wait(2.0)
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.family = family
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, sa):
+                connecty.append(self.family)
+                time.sleep(0.12)
+                raise TimeoutError("timed out")
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatni_adres.pop("okx-etap.test", None)
+        stanowisko._diagnostyka.clear()
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://okx-etap.test/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                0.45,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            pusc_dns.set()
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            stanowisko._otwieracz_tls = None
+            stanowisko._ostatni_adres.pop("okx-etap.test", None)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(connecty, [socket.AF_INET])
+        self.assertEqual(rodziny, [socket.AF_INET, socket.AF_INET6])
+        self.assertIn("timed out", wynik["blad"])
+        self.assertNotIn("DNS", wynik["blad"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["budzet_s"], 0.45)
+        self.assertEqual(proba["rodzina"], "ipv4")
+        self.assertEqual(proba["etap"], "tcp")
+        self.assertEqual(len(proba["wczesniejsze"]), 1)
+        drugi = proba["wczesniejsze"][0]
+        self.assertEqual(drugi["rodzina"], "ipv6")
+        self.assertEqual(drugi["etap"], "dns")
+        self.assertIn("DNS", drugi["blad"])
+        self.assertLessEqual(proba["uzyto_s"], stanowisko.TIMEOUT_OKX_S)
+        od_startu = {
+            item["zrodlo"]: item
+            for item in stanowisko.widok_diagnostyki()["od_startu"]["zrodla"]
+        }
+        etapy = {item["etap"]: item for item in od_startu["OKX"]["etapy"]}
+        self.assertEqual(etapy["tcp"]["liczba"], 1)
+        self.assertEqual(etapy["dns"]["liczba"], 0)
+
+    def test_budzet_konczy_sie_przed_connect(self):
+        """Po DNS zostaje za mało czasu. Connect nie startuje, etap to deadline."""
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        rodziny = []
+        connecty = []
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            rodziny.append(family)
+            if family != socket.AF_INET:
+                raise AssertionError(family)
+            time.sleep(0.36)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.20", port))]
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                connecty.append(family)
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, sa):
+                raise AssertionError("connect po wyczerpaniu budżetu")
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatni_adres.pop("okx-budzet.test", None)
+        stanowisko._diagnostyka.clear()
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://okx-budzet.test/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                0.40,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            stanowisko._otwieracz_tls = None
+            stanowisko._ostatni_adres.pop("okx-budzet.test", None)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+        self.assertLess(elapsed, 0.7)
+        self.assertEqual(connecty, [])
+        self.assertEqual(rodziny, [socket.AF_INET])
+        self.assertTrue(wynik["blad"].startswith("deadline:"))
+        self.assertIn("koniec czasu", wynik["blad"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["budzet_s"], 0.40)
+        self.assertEqual(proba["rodzina"], "ipv4")
+        self.assertEqual(proba["etap"], "deadline")
+        self.assertEqual(proba["wczesniejsze"], [])
+        self.assertEqual(proba["tcp_s"], 0.0)
+        self.assertLessEqual(proba["uzyto_s"], stanowisko.TIMEOUT_OKX_S)
+
     def _certyfikat_localhost(self):
         katalog = Path(self._tmp.name) / "tls-binance-utrzymane"
         katalog.mkdir(exist_ok=True)
