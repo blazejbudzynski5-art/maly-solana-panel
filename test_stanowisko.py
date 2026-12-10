@@ -2327,6 +2327,69 @@ class TestStanowisko(unittest.TestCase):
         self.assertIn("Równocześnie błędne źródła", html)
         self.assertIn("DRY_RUN", html)
 
+    def test_timeout_urlerror_trafia_do_licznika_timeout(self):
+        """URLError z timed out, timeoutem TLS i Errno 110 jest timeoutem.
+
+        Tekst bierze się z prawdziwego wyjątku przez _blad_pobrania.
+        Odłożenie „deadline” zostaje odłożeniem. Etap i czas wykonania zostają.
+        """
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+
+        przypadki = [
+            (URLError(TimeoutError("timed out")), "tcp", 0.22),
+            (URLError(socket.timeout("timed out")), "naglowki", 0.16),
+            (URLError(TimeoutError("The handshake operation timed out")), "tls", 0.31),
+            (URLError(ssl.SSLError("The handshake operation timed out")), "tls", 0.27),
+            (URLError(ssl.SSLError("tls handshake timeout")), "tls", 0.19),
+            (URLError(OSError(110, "Connection timed out")), "tcp", 0.18),
+            (URLError(URLError(TimeoutError("timed out"))), "body", 0.11),
+        ]
+        for exc, etap, uzyto in przypadki:
+            tekst = stanowisko._blad_pobrania(exc)
+            self.assertTrue(tekst.startswith("URLError:"), tekst)
+            self.assertNotIn("TimeoutError:", tekst)
+            self.assertEqual(stanowisko.rodzaj_bledu_pobrania(tekst), "timeout", tekst)
+            self._zapisz_blad_proby("Jupiter", tekst, etap, uzyto)
+            self.assertEqual(stanowisko._diagnostyka[-1]["etap"], etap)
+            self.assertGreater(stanowisko._diagnostyka[-1]["uzyto_s"], uzyto)
+            self.assertLess(stanowisko._diagnostyka[-1]["uzyto_s"], uzyto + 0.05)
+
+        odlozone_exc = URLError("odłożone żądanie: deadline")
+        odlozone = stanowisko._blad_pobrania(odlozone_exc)
+        self.assertIn("odłożone żądanie", odlozone)
+        self.assertEqual(stanowisko.rodzaj_bledu_pobrania(odlozone), "odlozone")
+        self._zapisz_blad_proby("Jupiter", odlozone, "przed_wyslaniem", 0.04)
+        self.assertEqual(stanowisko._diagnostyka[-1]["etap"], "przed_wyslaniem")
+
+        odmowa = stanowisko._blad_pobrania(URLError(OSError(111, "Connection refused")))
+        self.assertIn("Errno 111", odmowa)
+        self.assertEqual(stanowisko.rodzaj_bledu_pobrania(odmowa), "inny")
+
+        jupiter = next(
+            item for item in stanowisko.widok_diagnostyki()["od_startu"]["zrodla"]
+            if item["zrodlo"] == "Jupiter"
+        )
+        rodzaje = {item["rodzaj"]: item for item in jupiter["rodzaje"]}
+        etapy = {item["etap"]: item for item in jupiter["etapy"]}
+        self.assertEqual(rodzaje["timeout"]["liczba"], len(przypadki))
+        self.assertEqual(rodzaje["odlozone"]["liczba"], 1)
+        self.assertEqual(rodzaje["inny"]["liczba"], 0)
+        self.assertEqual(etapy["tcp"]["liczba"], 2)
+        self.assertEqual(etapy["tls"]["liczba"], 3)
+        self.assertEqual(etapy["naglowki"]["liczba"], 1)
+        self.assertEqual(etapy["body"]["liczba"], 1)
+        self.assertEqual(etapy["przed_wyslaniem"]["liczba"], 1)
+        self.assertGreaterEqual(rodzaje["timeout"]["wykonanie_s"], 1.44)
+        self.assertLess(rodzaje["timeout"]["wykonanie_s"], 1.44 + 0.35)
+        self.assertGreaterEqual(etapy["tls"]["wykonanie_s"], 0.77)
+        self.assertLess(etapy["tls"]["wykonanie_s"], 0.77 + 0.15)
+        self.assertLess(rodzaje["odlozone"]["wykonanie_s"], 0.1)
+
     def test_jupiter_nakladanie_nieswiezosci_i_bledu_pobrania(self):
         self.assertEqual(stanowisko.INTERWAL_S, 0.4)
         self.assertEqual(stanowisko.INTERWAL_JUPITER_S, 2.0)
