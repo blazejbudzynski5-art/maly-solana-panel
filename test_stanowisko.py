@@ -3149,6 +3149,251 @@ class TestStanowisko(unittest.TestCase):
             for host in ("wiszace.example", "tylko-v6.example", "po-tcp.example"):
                 stanowisko._ostatni_adres.pop(host, None)
 
+    def test_ipv6_bez_trasy_nie_przeslania_timeoutu_ipv4(self):
+        """Nieudane TCP IPv4, potem IPv6 bez trasy. Jeden deadline 2,2 s.
+
+        Błąd IPv6 zostaje obok timeoutu IPv4, z rodziną i etapem connect.
+        """
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.LIMIT_ADRESU_S, 0.8)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        proby = []
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            if host != "okx-rodzina.test":
+                raise AssertionError(host)
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.10", port))]
+            if family == socket.AF_INET6:
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.family = family
+                self.timeouts = []
+
+            def settimeout(self, value):
+                self.timeouts.append(value)
+
+            def connect(self, sa):
+                proby.append((self.family, sa[0], self.timeouts[-1]))
+                if self.family == socket.AF_INET:
+                    time.sleep(0.2)
+                    raise TimeoutError("timed out")
+                if self.family == socket.AF_INET6:
+                    raise OSError(101, "Network is unreachable")
+                raise AssertionError(self.family)
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatni_adres.pop("okx-rodzina.test", None)
+        stanowisko._diagnostyka.clear()
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://okx-rodzina.test/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                stanowisko.TIMEOUT_OKX_S,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            stanowisko._otwieracz_tls = None
+            stanowisko._ostatni_adres.pop("okx-rodzina.test", None)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(
+            [(item[0], item[1]) for item in proby],
+            [(socket.AF_INET, "203.0.113.10"), (socket.AF_INET6, "2001:db8::1")],
+        )
+        self.assertEqual(len(proby), 2)
+        self.assertLessEqual(proby[0][2], stanowisko.LIMIT_ADRESU_S)
+        self.assertLessEqual(proby[1][2], stanowisko.LIMIT_ADRESU_S)
+        self.assertGreater(proby[0][2], 0.0)
+        self.assertGreater(proby[1][2], 0.0)
+        self.assertLess(proby[1][2], stanowisko.TIMEOUT_OKX_S)
+        self.assertIn("timed out", wynik["blad"])
+        self.assertNotIn("unreachable", wynik["blad"].lower())
+        self.assertEqual(stanowisko.rodzaj_bledu_pobrania(wynik["blad"]), "timeout")
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["zrodlo"], "OKX")
+        self.assertEqual(proba["etap"], "tcp")
+        self.assertEqual(proba["rodzina"], "ipv4")
+        self.assertIn("timed out", proba["blad"])
+        self.assertEqual(len(proba["wczesniejsze"]), 1)
+        drugi = proba["wczesniejsze"][0]
+        self.assertEqual(drugi["rodzina"], "ipv6")
+        self.assertEqual(drugi["etap"], "tcp")
+        self.assertIn("Network is unreachable", drugi["blad"])
+        self.assertIn("101", drugi["blad"])
+        self.assertLessEqual(proba["uzyto_s"], stanowisko.TIMEOUT_OKX_S)
+        widok = stanowisko.widok_diagnostyki()
+        self.assertEqual(widok["ostatnie_bledy"][-1]["rodzina"], "ipv4")
+        self.assertEqual(widok["ostatnie_bledy"][-1]["wczesniejsze"][0]["rodzina"], "ipv6")
+        od_startu = {item["zrodlo"]: item for item in widok["od_startu"]["zrodla"]}
+        rodzaje = {item["rodzaj"]: item for item in od_startu["OKX"]["rodzaje"]}
+        etapy = {item["etap"]: item for item in od_startu["OKX"]["etapy"]}
+        self.assertEqual(rodzaje["timeout"]["liczba"], 1)
+        self.assertEqual(rodzaje["nieosiagalna"]["liczba"], 0)
+        self.assertEqual(etapy["tcp"]["liczba"], 1)
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("wpis.rodzina", html)
+
+    def test_ipv4_tcp_i_ipv6_dns_timeout_zachowuja_swoje_etapy(self):
+        """Timeout TCP IPv4, potem timeout DNS IPv6. Główny rekord zostaje ipv4/tcp."""
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        rodziny = []
+        connecty = []
+        pusc_dns = threading.Event()
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            rodziny.append(family)
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.10", port))]
+            if family == socket.AF_INET6:
+                pusc_dns.wait(2.0)
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0))]
+            raise AssertionError(family)
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                self.family = family
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, sa):
+                connecty.append(self.family)
+                time.sleep(0.12)
+                raise TimeoutError("timed out")
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatni_adres.pop("okx-etap.test", None)
+        stanowisko._diagnostyka.clear()
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://okx-etap.test/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                0.45,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            pusc_dns.set()
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            stanowisko._otwieracz_tls = None
+            stanowisko._ostatni_adres.pop("okx-etap.test", None)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(connecty, [socket.AF_INET])
+        self.assertEqual(rodziny, [socket.AF_INET, socket.AF_INET6])
+        self.assertIn("timed out", wynik["blad"])
+        self.assertNotIn("DNS", wynik["blad"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["budzet_s"], 0.45)
+        self.assertEqual(proba["rodzina"], "ipv4")
+        self.assertEqual(proba["etap"], "tcp")
+        self.assertEqual(len(proba["wczesniejsze"]), 1)
+        drugi = proba["wczesniejsze"][0]
+        self.assertEqual(drugi["rodzina"], "ipv6")
+        self.assertEqual(drugi["etap"], "dns")
+        self.assertIn("DNS", drugi["blad"])
+        self.assertLessEqual(proba["uzyto_s"], stanowisko.TIMEOUT_OKX_S)
+        od_startu = {
+            item["zrodlo"]: item
+            for item in stanowisko.widok_diagnostyki()["od_startu"]["zrodla"]
+        }
+        etapy = {item["etap"]: item for item in od_startu["OKX"]["etapy"]}
+        self.assertEqual(etapy["tcp"]["liczba"], 1)
+        self.assertEqual(etapy["dns"]["liczba"], 0)
+
+    def test_budzet_konczy_sie_przed_connect(self):
+        """Po DNS zostaje za mało czasu. Connect nie startuje, etap to deadline."""
+        self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
+        self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+        self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+        oryginal_info = socket.getaddrinfo
+        oryginal_socket = socket.socket
+        rodziny = []
+        connecty = []
+
+        def info(host, port, family=0, socktype=0, proto=0, flags=0):
+            rodziny.append(family)
+            if family != socket.AF_INET:
+                raise AssertionError(family)
+            time.sleep(0.36)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("203.0.113.20", port))]
+
+        class Gniazdo:
+            def __init__(self, family, typ, proto):
+                connecty.append(family)
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, sa):
+                raise AssertionError("connect po wyczerpaniu budżetu")
+
+            def close(self):
+                pass
+
+        socket.getaddrinfo = info
+        socket.socket = Gniazdo
+        stanowisko._otwieracz_tls = None
+        stanowisko._ostatni_adres.pop("okx-budzet.test", None)
+        stanowisko._diagnostyka.clear()
+        try:
+            t0 = time.monotonic()
+            wynik = stanowisko._pobierz_zrodlo(
+                "OKX",
+                "https://okx-budzet.test/api/v5/market/ticker?instId=SOL-USDT",
+                "parsuj_okx",
+                stanowisko.pobierz_z_naglowkami,
+                0.40,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            socket.getaddrinfo = oryginal_info
+            socket.socket = oryginal_socket
+            stanowisko._otwieracz_tls = None
+            stanowisko._ostatni_adres.pop("okx-budzet.test", None)
+        self.assertLess(elapsed, stanowisko.TIMEOUT_OKX_S)
+        self.assertLess(elapsed, 0.7)
+        self.assertEqual(connecty, [])
+        self.assertEqual(rodziny, [socket.AF_INET])
+        self.assertTrue(wynik["blad"].startswith("deadline:"))
+        self.assertIn("koniec czasu", wynik["blad"])
+        proba = stanowisko._diagnostyka[-1]
+        self.assertEqual(proba["budzet_s"], 0.40)
+        self.assertEqual(proba["rodzina"], "ipv4")
+        self.assertEqual(proba["etap"], "deadline")
+        self.assertEqual(proba["wczesniejsze"], [])
+        self.assertEqual(proba["tcp_s"], 0.0)
+        self.assertLessEqual(proba["uzyto_s"], stanowisko.TIMEOUT_OKX_S)
+
     def _certyfikat_localhost(self):
         katalog = Path(self._tmp.name) / "tls-binance-utrzymane"
         katalog.mkdir(exist_ok=True)

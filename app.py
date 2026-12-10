@@ -1505,8 +1505,10 @@ function renderDiagnostyka(diag){
   " s, body " + plNum(item.body_s, 4) + " s (" + item.proby + " prób)" + polaczenia;
  });
  const bledy = (diag.ostatnie_bledy || []).map(item => {
+  const etapZRodzina = wpis =>
+   (wpis.rodzina ? wpis.rodzina + " " : "") + (wpis.etap || "brak");
   const wczesniej = (item.wczesniejsze || []).map(poprzedni =>
-   (poprzedni.etap || "brak") + (poprzedni.blad ? ": " + poprzedni.blad : "")
+   etapZRodzina(poprzedni) + (poprzedni.blad ? ": " + poprzedni.blad : "")
   );
   const rodzaj = item.polaczenie === "ponowione"
    ? ", połączenie ponownie użyte"
@@ -1522,7 +1524,7 @@ function renderDiagnostyka(diag){
   const limity = item.naglowki_limitu && Object.keys(item.naglowki_limitu).length
    ? ", nagłówki " + naglowkiLimitu(item.naglowki_limitu) : "";
   const powod = item.powod_czekania ? ". Powód czekania: " + item.powod_czekania : "";
-  return item.zrodlo + ", etap " + (item.etap || "brak") + rodzaj + przed + wyslanie + status +
+  return item.zrodlo + ", etap " + etapZRodzina(item) + rodzaj + przed + wyslanie + status +
    ", użyto " + plNum(item.uzyto_s, 3) + " s, zostało " + plNum(item.zostalo_s, 3) + " s" +
    (item.blad ? " — " + item.blad : "") + limity + powod +
    (wczesniej.length ? ". Wcześniej: " + wczesniej.join("; ") : "");
