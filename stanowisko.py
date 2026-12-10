@@ -723,19 +723,12 @@ def etap_skumulowany(etap: str) -> str:
     return "nieznany"
 
 
-def _tekst_timeoutu_sieci(niski: str) -> bool:
-    """Timeout schowany w URLError: timed out, TLS i ETIMEDOUT (110)."""
-    if "timed out" in niski:
-        return True
-    if "[errno 110]" in niski or "errno 110" in niski:
-        return True
-    return "timeout" in niski and any(
-        znacznik in niski for znacznik in ("tls", "ssl", "handshake")
-    )
-
-
 def rodzaj_bledu_pobrania(blad: str) -> str:
-    """Rodzaj błędu jednego żądania. Odłożenie nie jest timeoutem."""
+    """Rodzaj błędu jednego żądania. Odłożenie nie jest timeoutem sieciowym.
+
+    ``URLError: timed out`` jest timeoutem. Tak samo handshake TLS i Errno 110.
+    ``odłożone żądanie: deadline`` zostaje odłożeniem.
+    """
     tekst = str(blad or "")
     niski = tekst.lower()
     if "odłożone żądanie" in tekst:
@@ -756,7 +749,13 @@ def rodzaj_bledu_pobrania(blad: str) -> str:
     if (
         tekst.startswith("deadline")
         or tekst.startswith("TimeoutError")
-        or _tekst_timeoutu_sieci(niski)
+        or "timed out" in niski
+        or "[errno 110]" in niski
+        or "errno 110" in niski
+        or (
+            "timeout" in niski
+            and any(znacznik in niski for znacznik in ("tls", "ssl", "handshake"))
+        )
     ):
         return "timeout"
     return "inny"

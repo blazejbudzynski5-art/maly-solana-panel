@@ -2333,6 +2333,26 @@ class TestStanowisko(unittest.TestCase):
         Tekst bierze się z prawdziwego wyjątku przez _blad_pobrania.
         Odłożenie „deadline” zostaje odłożeniem. Etap i czas wykonania zostają.
         """
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: timed out"),
+            "timeout",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: The handshake operation timed out"),
+            "timeout",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: ('tls handshake timeout',)"),
+            "timeout",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: [Errno 110] Connection timed out"),
+            "timeout",
+        )
+        self.assertEqual(
+            stanowisko.rodzaj_bledu_pobrania("URLError: <urlopen error odłożone żądanie: deadline>"),
+            "odlozone",
+        )
         self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
         self.assertEqual(stanowisko.TIMEOUT_BINANCE_S, 2.2)
         self.assertEqual(stanowisko.TIMEOUT_OKX_S, 2.2)
