@@ -1573,10 +1573,18 @@ function opisOdStartu(diag){
   zrodla.map(item => {
    const etapy = pary(item.etapy, etykietaEtapu);
    const rodzaje = pary(item.rodzaje, etykietaRodzaju);
+   const sklad = item.skladniki || {};
+   const budzet = (sklad.budzet_s || 0) > 0
+    ? ". Budżet: DNS " + plNum(sklad.dns_s, 3) +
+      " s, TCP " + plNum(sklad.tcp_s, 3) +
+      " s, TLS " + plNum(sklad.tls_s, 3) +
+      " s, przed wysłaniem " + plNum(sklad.przed_wyslaniem_s, 3) +
+      " s, zostało na odpowiedź " + plNum(sklad.zostalo_na_odpowiedz_s, 3) + " s"
+    : "";
    return item.zrodlo + ": " + item.proby + " prób, błędy " + (item.bledy || 0) +
     ", wykonanie błędów " + plNum(item.wykonanie_bledow_s, 3) + " s" +
     (etapy ? ". Etapy: " + etapy : "") +
-    (rodzaje ? ". Rodzaje: " + rodzaje : "");
+    (rodzaje ? ". Rodzaje: " + rodzaje : "") + budzet;
   }).join("; ") + ".";
 }
 function renderMonety(rows){

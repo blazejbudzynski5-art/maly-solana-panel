@@ -127,6 +127,7 @@ class TestStanowisko(unittest.TestCase):
             "COINGECKO_DEMO",
             "COINGECKO_INTERWAL_S",
             "COINGECKO_REFERENCYJNA",
+            "KRAKEN_DEADLINE_S",
         ):
             self._cg_env[nazwa] = os.environ.pop(nazwa, None)
         stanowisko._cache.pop("CoinGecko", None)
@@ -3923,6 +3924,215 @@ class TestStanowisko(unittest.TestCase):
             self.assertEqual(stanowisko._diagnostyka[-1]["polaczenie"], "")
         finally:
             self._wylacz_tls_testu(oryginal, zamknij)
+
+    def test_czekanie_przed_wyslaniem_kraken_zuzywa_jeden_deadline(self):
+        """Start cyklu jest wcześniejszy niż slot wysłania. Czekanie siedzi w 0,9 s."""
+        self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+        self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), 0.9)
+        teraz = time.monotonic()
+        ostatnie = teraz - 0.70
+        koniec = teraz + 0.90
+        proba = stanowisko._ProbaPobrania("Kraken", 0.9, teraz, koniec)
+        stanowisko._watek_deadline.proba = proba
+        try:
+            t0 = time.monotonic()
+            stanowisko._przed_wyslaniem(
+                ostatnie, stanowisko.INTERWAL_POBRANIA_S, koniec, "limit żądań Kraken"
+            )
+            trwalo = time.monotonic() - t0
+        finally:
+            stanowisko._watek_deadline.proba = None
+        self.assertGreaterEqual(trwalo, 0.25)
+        self.assertLess(trwalo, 0.50)
+        self.assertGreaterEqual(proba.przed_wyslaniem, 0.25)
+        self.assertLess(proba.przed_wyslaniem, 0.50)
+        rozklad = stanowisko.rozklad_budzetu({
+            "dns_s": 0.02,
+            "tcp_s": 0.03,
+            "tls_s": 0.05,
+            "przed_wyslaniem_s": proba.przed_wyslaniem,
+            "budzet_s": 0.9,
+        })
+        self.assertAlmostEqual(
+            rozklad["przed_odpowiedzia_s"],
+            0.10 + proba.przed_wyslaniem,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            rozklad["zostalo_na_odpowiedz_s"],
+            0.9 - rozklad["przed_odpowiedzia_s"],
+            places=6,
+        )
+        self.assertLess(rozklad["zostalo_na_odpowiedz_s"], 0.60)
+        self.assertGreater(
+            1.2 - rozklad["przed_odpowiedzia_s"],
+            rozklad["zostalo_na_odpowiedz_s"],
+        )
+
+        teraz = time.monotonic()
+        proba = stanowisko._ProbaPobrania("Kraken", 0.9, teraz, teraz + 0.9)
+        stanowisko._watek_deadline.proba = proba
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(stanowisko.URLError) as podniesiony:
+                stanowisko._przed_wyslaniem(
+                    teraz, stanowisko.INTERWAL_POBRANIA_S, teraz + 0.9, "limit żądań Kraken"
+                )
+            trwalo = time.monotonic() - t0
+        finally:
+            stanowisko._watek_deadline.proba = None
+        self.assertLess(trwalo, 0.05)
+        self.assertIn("odłożone żądanie", str(podniesiony.exception))
+        self.assertEqual(proba.przerwany, "przed_wyslaniem")
+        self.assertLess(proba.przed_wyslaniem, 0.05)
+
+    def test_wariant_deadline_kraken_1_2_nie_rusza_pozostalych(self):
+        os.environ["KRAKEN_DEADLINE_S"] = "1,2"
+        try:
+            self.assertEqual(stanowisko.timeout_kraken(), 1.2)
+            self.assertEqual(stanowisko.timeout_pobrania("Kraken"), 1.2)
+            self.assertEqual(stanowisko.timeout_pobrania("Jupiter"), 0.9)
+            self.assertEqual(stanowisko.timeout_pobrania("Binance"), 2.2)
+            self.assertEqual(stanowisko.timeout_pobrania("OKX"), 2.2)
+            self.assertEqual(stanowisko.TIMEOUT_POBRANIA_S, 0.9)
+            self.assertEqual(stanowisko.TIMEOUT_OHLC_S, 2.2)
+            self.assertEqual(stanowisko.SWIEZOSC_S, 2.5)
+            self.assertEqual(stanowisko.INTERWAL_POBRANIA_S, 1.0)
+            self.assertEqual(stanowisko.WYSLANO_ON_CHAIN, "nie")
+            os.environ["KRAKEN_DEADLINE_S"] = "2.2"
+            with self.assertRaises(ValueError):
+                stanowisko.timeout_kraken()
+            os.environ["KRAKEN_DEADLINE_S"] = "1.2"
+
+            class Pula:
+                def __init__(self):
+                    self.zadania = []
+
+                def submit(self, fn, *args):
+                    self.zadania.append((fn, args))
+
+                    class Przyszlosc:
+                        def add_done_callback(self, callback):
+                            return None
+
+                    return Przyszlosc()
+
+            pula = Pula()
+            poprzednia_pula = stanowisko._pool
+            inflight = set(stanowisko._inflight)
+            nastepne = dict(stanowisko._nastepne)
+            liczniki = dict(stanowisko._liczniki)
+            try:
+                stanowisko._pool = pula
+                stanowisko._inflight.clear()
+                teraz = time.monotonic()
+                for nazwa, _url, _parser in stanowisko.SPECYFIKACJE:
+                    stanowisko._nastepne[nazwa] = teraz + 100
+                stanowisko._nastepne["Kraken"] = teraz - 1
+                stanowisko._start_due(lambda *args, **kwargs: None)
+                self.assertEqual(len(pula.zadania), 1)
+                fn, args = pula.zadania[0]
+                self.assertIs(fn, stanowisko._pobierz_zrodlo)
+                self.assertEqual(args[0], "Kraken")
+                self.assertEqual(args[4], 1.2)
+                self.assertAlmostEqual(stanowisko._nastepne["Kraken"] - teraz, 1.0, delta=0.05)
+            finally:
+                stanowisko._pool = poprzednia_pula
+                stanowisko._inflight.clear()
+                stanowisko._inflight.update(inflight)
+                stanowisko._nastepne.clear()
+                stanowisko._nastepne.update(nastepne)
+                stanowisko._liczniki.clear()
+                stanowisko._liczniki.update(liczniki)
+
+            widziane = []
+
+            def otwieracz(url, timeout=1):
+                widziane.append(timeout)
+                return {"result": {"SOLUSD": {"c": ["80"]}}}
+
+            wynik = stanowisko._pobierz_zrodlo(
+                "Kraken",
+                "https://kraken-budzet.test/0/public/Ticker?pair=SOLUSD",
+                "parsuj_kraken",
+                otwieracz,
+                stanowisko.timeout_pobrania("Kraken"),
+            )
+            self.assertAlmostEqual(wynik["cena"], 80)
+            self.assertFalse(wynik["nieudane"])
+            self.assertEqual(len(widziane), 1)
+            self.assertGreater(widziane[0], 1.0)
+            self.assertLessEqual(widziane[0], 1.2)
+            self.assertEqual(stanowisko._diagnostyka[-1]["budzet_s"], 1.2)
+            self.assertEqual(stanowisko._diagnostyka[-1]["zrodlo"], "Kraken")
+        finally:
+            os.environ.pop("KRAKEN_DEADLINE_S", None)
+        self.assertEqual(stanowisko.timeout_pobrania("Kraken"), 0.9)
+
+    def test_spozniona_odpowiedz_kraken_nie_odswieza_ceny(self):
+        stara = {
+            "zrodlo": "Kraken",
+            "cena": 10.0,
+            "pobrano": 5.0,
+            "blad": "",
+            "nieudane": False,
+        }
+
+        def otwieracz(url, timeout=1):
+            time.sleep(max(0.0, float(timeout)) + 0.05)
+            return {"result": {"SOLUSD": {"c": ["99"]}}}
+
+        wynik = stanowisko._pobierz_zrodlo(
+            "Kraken",
+            "https://kraken-pozno.test/0/public/Ticker?pair=SOLUSD",
+            "parsuj_kraken",
+            otwieracz,
+            0.12,
+        )
+        self.assertTrue(wynik["nieudane"])
+        self.assertIsNone(wynik["cena"])
+        self.assertTrue(str(wynik["blad"]).startswith("deadline:"))
+        scalona = stanowisko.scal_kwotowanie(stara, wynik)
+        self.assertEqual(scalona["cena"], 10.0)
+        self.assertEqual(scalona["pobrano"], 5.0)
+        self.assertTrue(scalona["nieudane"])
+
+    def test_skladniki_budzetu_kraken_licza_tez_udane_pobranie(self):
+        start = time.monotonic() - 0.4
+        proba = stanowisko._ProbaPobrania("Kraken", 0.9, start, start + 0.9)
+        proba.dns = 0.05
+        proba.tcp = 0.04
+        proba.tls = 0.11
+        proba.przed_wyslaniem = 0.30
+        proba.naglowki = 0.08
+        proba.body = 0.02
+        stanowisko._watek_deadline.proba = proba
+        try:
+            stanowisko._zapisz_probe({"cena": 3.0, "blad": "", "nieudane": False})
+        finally:
+            stanowisko._watek_deadline.proba = None
+        kraken = next(
+            item for item in stanowisko.widok_diagnostyki()["od_startu"]["zrodla"]
+            if item["zrodlo"] == "Kraken"
+        )
+        self.assertEqual(kraken["proby"], 1)
+        self.assertEqual(kraken["udane"], 1)
+        self.assertEqual(kraken["bledy"], 0)
+        sklad = kraken["skladniki"]
+        self.assertAlmostEqual(sklad["dns_s"], 0.05, places=3)
+        self.assertAlmostEqual(sklad["tcp_s"], 0.04, places=3)
+        self.assertAlmostEqual(sklad["tls_s"], 0.11, places=3)
+        self.assertAlmostEqual(sklad["przed_wyslaniem_s"], 0.30, places=3)
+        self.assertAlmostEqual(sklad["naglowki_s"], 0.08, places=3)
+        self.assertAlmostEqual(sklad["body_s"], 0.02, places=3)
+        self.assertAlmostEqual(sklad["budzet_s"], 0.9, places=3)
+        self.assertAlmostEqual(sklad["zostalo_na_odpowiedz_s"], 0.40, places=3)
+        html = Path("app.py").read_text(encoding="utf-8")
+        self.assertIn("zostało na odpowiedź", html)
+        instrukcja = Path("README.md").read_text(encoding="utf-8")
+        self.assertIn("KRAKEN_DEADLINE_S=1.2", instrukcja)
+        self.assertIn("Testy jednostkowe nie są tym pomiarem", instrukcja)
 
     def _assert_odstep_odbioru(self, odbiory, minimum=0.98):
         self.assertGreaterEqual(len(odbiory), 1)
