@@ -115,6 +115,44 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8766/api/wypl
 
 Odpowiedź to `403`.
 
+## Porównanie deadline Krakena 0,9 s i 1,2 s
+
+Domyślny deadline tickera Krakena zostaje 0,9 s. Takt żądań zostaje 1 s. `KRAKEN_DEADLINE_S=1.2` wydłuża wyłącznie ten deadline. Jupiter, Binance, OKX, świece OHLC, próg świeżości 2,5 s i `WYSLANO_ON_CHAIN=nie` zostają.
+
+Następne pobranie jest ustawiane w chwili startu cyklu. Odstęp 1 s jest sprawdzany później, po DNS, TCP i TLS, tuż przed wysłaniem HTTP. Gdy poprzednie wysłanie nastąpiło już po starcie tamtego cyklu, kolejne pobranie zaczyna się wcześniej, niż pozwala odstęp. Różnica jest czekaniem `przed_wyslaniem` i zużywa ten sam deadline. Zostaje na odpowiedź: deadline minus DNS, TCP, TLS i to czekanie. Odczyt nagłówków i body jest osobno. Czekanie na zamek połączenia też siedzi w deadline i nie wchodzi do tych czterech składników.
+
+Błąd oraz odpowiedź po deadline nie zapisują nowej ceny. Zostaje poprzednia cena i jej czas.
+
+Na laptopie, w katalogu z `app.py`, uruchom dwa osobne pomiary. Każdy wymaga własnego startu procesu. Działającego panelu nie restartuj tym poleceniem, jeśli ma zostać przy obecnym kodzie.
+
+```bash
+cd /home/maly/maly-solana-panel
+python3 app.py
+```
+
+Po około 65 minutach odczytaj diagnostykę z już zebranego stanu, bez nowego zapytania do giełdy:
+
+```bash
+python3 - <<'PY'
+import json, urllib.request
+stan = json.load(urllib.request.urlopen("http://127.0.0.1:8766/api/stanowisko"))
+print("kraken_deadline_s", stan.get("kraken_deadline_s"))
+for zrodlo in stan["diagnostyka_pobrania"]["od_startu"]["zrodla"]:
+    if zrodlo["zrodlo"] == "Kraken":
+        print(json.dumps(zrodlo, ensure_ascii=False, indent=2))
+PY
+```
+
+Potem zatrzymaj ten proces i powtórz z wariantem:
+
+```bash
+KRAKEN_DEADLINE_S=1.2 python3 app.py
+```
+
+`kraken_deadline_s` ma pokazać 0,9 albo 1,2. W `skladniki` porównaj sumy DNS, TCP, TLS, `przed_wyslaniem_s` i `zostalo_na_odpowiedz_s` oraz liczbę błędów na etapie nagłówków. Podziel sumę przez `proby`, żeby dostać średnią jednego pobrania. Ostatnie 500 prób nie jest tym podsumowaniem.
+
+Testy jednostkowe nie są tym pomiarem. Nie łączą się z Krakenem i nie zastępują liczb z laptopa.
+
 ## Aktualizacja na Linux Mint
 
 W katalogu z `app.py`:

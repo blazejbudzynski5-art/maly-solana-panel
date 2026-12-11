@@ -106,7 +106,11 @@ INTERWAL_POBRANIA_S = 1.0
 # ponownie użyte 0,071 / 0,097 / 0,073 s. Binance, Kraken i Jupiter trzymają
 # po jednym połączeniu na host. Każde żądanie HTTP Krakena — zwykłe, ponowione
 # i ponowienie — jest sprawdzane i zapisywane tuż przed wysłaniem, po TCP/TLS.
-# Odstęp to 1 s, a czekanie wchodzi w deadline 0,9 s. Żądanie, które się nie
+# Odstęp to 1 s, a czekanie wchodzi w deadline 0,9 s. Następne pobranie
+# jest ustawiane od startu cyklu, a odstęp HTTP od chwili wysłania, więc
+# start bywa wcześniejszy niż dozwolony moment wysłania i to czekanie
+# zużywa ten sam deadline. KRAKEN_DEADLINE_S=1.2 włącza tylko wariant
+# testowy Krakena. Domyślne zostaje 0,9 s. Żądanie, które się nie
 # mieści, idzie w następnym cyklu; zdrowe połączenie zostaje.
 # Jupiter, trzy pary HTTP 200: nowe 0,058 / 0,055 / 0,056 s, ponownie użyte
 # 0,011 / 0,009 / 0,009 s. Deadline zostaje 0,9 s. Między faktycznymi
@@ -766,6 +770,9 @@ def _pusty_wiersz_bledu() -> dict:
     return {"liczba": 0, "wykonanie_s": 0.0}
 
 
+_SKLADNIKI_BUDZETU = ("dns", "tcp", "tls", "przed_wyslaniem", "naglowki", "body", "budzet")
+
+
 def nowe_bledy_od_startu() -> dict:
     """Stała liczba pól. Nie trzyma listy prób."""
     return {
@@ -776,6 +783,7 @@ def nowe_bledy_od_startu() -> dict:
             "wykonanie_bledow_s": 0.0,
             "etapy": {etap: _pusty_wiersz_bledu() for etap in _ETAPY_OD_STARTU},
             "rodzaje": {rodzaj: _pusty_wiersz_bledu() for rodzaj in _RODZAJE_BLEDU},
+            "skladniki": {nazwa: 0.0 for nazwa in _SKLADNIKI_BUDZETU},
         }
         for nazwa in _ZRODLA_LICZNIKA
     }
@@ -1916,6 +1924,22 @@ def interwal_pobrania(nazwa: str) -> float:
     return INTERWAL_POBRANIA_S
 
 
+def timeout_kraken() -> float:
+    """Deadline tickera Krakena. Pusto zostawia 0,9 s. ``1.2`` jest wariantem testowym.
+
+    Nie zmienia Jupitera, Binance, OKX, świec OHLC ani progu 2,5 s.
+    """
+    surowe = os.environ.get("KRAKEN_DEADLINE_S")
+    if surowe is None or str(surowe).strip() == "":
+        return TIMEOUT_POBRANIA_S
+    tekst = str(surowe).strip().replace(",", ".")
+    if tekst in {"0.9", "0.90"}:
+        return TIMEOUT_POBRANIA_S
+    if tekst in {"1.2", "1.20"}:
+        return 1.2
+    raise ValueError("KRAKEN_DEADLINE_S może być puste albo 1.2")
+
+
 def timeout_pobrania(nazwa: str) -> float:
     if nazwa == "Binance":
         return TIMEOUT_BINANCE_S
@@ -1923,6 +1947,8 @@ def timeout_pobrania(nazwa: str) -> float:
         return TIMEOUT_OKX_S
     if nazwa == "CoinGecko":
         return TIMEOUT_COINGECKO_S
+    if nazwa == "Kraken":
+        return timeout_kraken()
     return TIMEOUT_POBRANIA_S
 
 
@@ -3743,6 +3769,59 @@ _diagnostyka: deque = deque(maxlen=LIMIT_DIAGNOSTYKI)
 _bledy_od_startu = nowe_bledy_od_startu()
 
 
+def _sekundy_pola(rekord: dict, klucz: str) -> float:
+    try:
+        return max(0.0, float(rekord.get(klucz) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def rozklad_budzetu(rekord: dict) -> dict:
+    """Podział jednego deadline. Nie wykonuje HTTP i nie czyta sieci."""
+    dns = _sekundy_pola(rekord, "dns_s")
+    tcp = _sekundy_pola(rekord, "tcp_s")
+    tls = _sekundy_pola(rekord, "tls_s")
+    przed = _sekundy_pola(rekord, "przed_wyslaniem_s")
+    budzet = _sekundy_pola(rekord, "budzet_s")
+    return {
+        "dns_s": dns,
+        "tcp_s": tcp,
+        "tls_s": tls,
+        "przed_wyslaniem_s": przed,
+        "naglowki_s": _sekundy_pola(rekord, "naglowki_s"),
+        "body_s": _sekundy_pola(rekord, "body_s"),
+        "budzet_s": budzet,
+        "przed_odpowiedzia_s": dns + tcp + tls + przed,
+        "zostalo_na_odpowiedz_s": budzet - dns - tcp - tls - przed,
+    }
+
+
+def _dopisz_skladniki_budzetu(licznik: dict, rekord: dict) -> None:
+    sklad = licznik.setdefault("skladniki", {nazwa: 0.0 for nazwa in _SKLADNIKI_BUDZETU})
+    for nazwa in _SKLADNIKI_BUDZETU:
+        klucz = "budzet_s" if nazwa == "budzet" else nazwa + "_s"
+        sklad[nazwa] = float(sklad.get(nazwa) or 0.0) + _sekundy_pola(rekord, klucz)
+
+
+def _widok_skladnikow(licznik: dict) -> dict:
+    sklad = licznik.get("skladniki") or {}
+    dns = _sekundy_pola(sklad, "dns")
+    tcp = _sekundy_pola(sklad, "tcp")
+    tls = _sekundy_pola(sklad, "tls")
+    przed = _sekundy_pola(sklad, "przed_wyslaniem")
+    budzet = _sekundy_pola(sklad, "budzet")
+    return {
+        "dns_s": round(dns, 3),
+        "tcp_s": round(tcp, 3),
+        "tls_s": round(tls, 3),
+        "przed_wyslaniem_s": round(przed, 3),
+        "naglowki_s": round(_sekundy_pola(sklad, "naglowki"), 3),
+        "body_s": round(_sekundy_pola(sklad, "body"), 3),
+        "budzet_s": round(budzet, 3),
+        "zostalo_na_odpowiedz_s": round(budzet - dns - tcp - tls - przed, 3),
+    }
+
+
 def _dopisz_probe_od_startu(rekord: dict) -> None:
     """Licznik całego pomiaru. Wołane pod _lock, już po HTTP."""
     nazwa = str(rekord.get("zrodlo") or "")
@@ -3750,6 +3829,7 @@ def _dopisz_probe_od_startu(rekord: dict) -> None:
         return
     licznik = _bledy_od_startu[nazwa]
     licznik["proby"] += 1
+    _dopisz_skladniki_budzetu(licznik, rekord)
     if rekord.get("udane"):
         licznik["udane"] += 1
         return
@@ -3795,6 +3875,7 @@ def _widok_bledow_od_startu() -> dict:
                 }
                 for rodzaj, wiersz in (licznik.get("rodzaje") or {}).items()
             ],
+            "skladniki": _widok_skladnikow(licznik),
         })
     return {"zrodla": zrodla}
 
@@ -7077,6 +7158,7 @@ def snapshot() -> dict:
     return {
         "interwal_ms": int(INTERWAL_S * 1000),
         "pobranie_co_ms": int(INTERWAL_POBRANIA_S * 1000),
+        "kraken_deadline_s": timeout_kraken(),
         "jupiter_co_ms": int(INTERWAL_JUPITER_S * 1000),
         "coingecko_co_ms": int(interwal_coingecko() * 1000),
         "swiece_co_ms": int(INTERWAL_POBRANIA_SWIEC_S * 1000),
