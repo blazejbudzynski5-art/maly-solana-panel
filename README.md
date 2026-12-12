@@ -6,9 +6,9 @@ The public build does not connect a wallet, sign transactions, place orders, or 
 
 ## Live demo
 
-https://YOUR-SERVICE.onrender.com
+https://maly-solana-panel.onrender.com
 
-Placeholder. Replace it with the Render URL after the service exists. Until then, run the app locally and open http://127.0.0.1:8766.
+The free Render instance may take up to about a minute to wake after inactivity. The first open of `/` or `/health` can sit on that cold start, then later requests are immediate. Local run stays http://127.0.0.1:8766.
 
 `GET /health` returns JSON with the age of the last good price from Jupiter, Binance, OKX, Kraken, and CoinGecko. It does not include API keys or other environment values.
 
