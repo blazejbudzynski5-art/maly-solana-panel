@@ -221,6 +221,61 @@ class TestHealth(unittest.TestCase):
         self.assertIn("DRY_RUN", html)
         self.assertIn("zablokuj_wyplate", html)
 
+    def test_adres_nasluchu_lokalny_i_port(self):
+        klucze = ("PORT", "PANEL_HOST", "PANEL_PORT")
+        saved = {nazwa: os.environ.get(nazwa) for nazwa in klucze}
+        try:
+            for nazwa in klucze:
+                os.environ.pop(nazwa, None)
+            self.assertEqual(app.adres_nasluchu(), ("127.0.0.1", 8766))
+            os.environ["PANEL_PORT"] = "9001"
+            self.assertEqual(app.adres_nasluchu(), ("127.0.0.1", 9001))
+            os.environ["PORT"] = "10000"
+            self.assertEqual(app.adres_nasluchu(), ("0.0.0.0", 10000))
+            os.environ["PANEL_HOST"] = "127.0.0.1"
+            self.assertEqual(app.adres_nasluchu(), ("127.0.0.1", 10000))
+            os.environ["PORT"] = "0"
+            with self.assertRaises(ValueError):
+                app.adres_nasluchu()
+        finally:
+            for nazwa, wartosc in saved.items():
+                if wartosc is None:
+                    os.environ.pop(nazwa, None)
+                else:
+                    os.environ[nazwa] = wartosc
+
+    def test_post_zlecenia_wylaczony_domyslnie(self):
+        from urllib.request import Request
+
+        poprzedni = os.environ.get("PANEL_TRADING_EXECUTION")
+        os.environ.pop("PANEL_TRADING_EXECUTION", None)
+        port = self._serwer()
+        try:
+            self.assertFalse(stanowisko.wykonanie_dozwolone())
+            for sciezka in ("/api/zlecenie-probne", "/api/wyplata"):
+                req = Request(
+                    f"http://127.0.0.1:{port}{sciezka}",
+                    data=b'{"akcja":"KUP","udzial":0.05}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urlopen(req, timeout=3)
+                except HTTPError as error:
+                    self.assertEqual(error.code, 403)
+                    body = json.loads(error.read().decode("utf-8"))
+                else:
+                    self.fail("oczekiwano 403")
+                self.assertEqual(body["status"], "ODCZYT")
+                self.assertEqual(body["wyslano_on_chain"], "nie")
+                self.assertEqual(body["wyplaty"], "ZAKAZANE")
+                self.assertNotIn("COINGECKO", json.dumps(body))
+        finally:
+            if poprzedni is None:
+                os.environ.pop("PANEL_TRADING_EXECUTION", None)
+            else:
+                os.environ["PANEL_TRADING_EXECUTION"] = poprzedni
+
 
 if __name__ == "__main__":
     unittest.main()

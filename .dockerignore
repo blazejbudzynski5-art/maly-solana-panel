@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.pyc
+.env
+.env.*
+*.env
+telegram.env
+*.pem
+*.key
+id_rsa
+secrets.json
+credentials.json
+portfel.json
+*.portfel.json
