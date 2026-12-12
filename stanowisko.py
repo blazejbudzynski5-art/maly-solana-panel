@@ -151,6 +151,17 @@ SWIEZOSC_S = 2.5
 KAPITAL_DOMYSLNY = 1000.0
 SOL_MINT = "So11111111111111111111111111111111111111112"
 WYSLANO_ON_CHAIN = "nie"
+
+
+def wykonanie_dozwolone() -> bool:
+    """Paper fills and the order endpoint. Off unless PANEL_TRADING_EXECUTION is set.
+
+    Public mode is read-only: no simulated fill and no order endpoint.
+    1, true, yes, or on enables the paper path only. There is still no
+    wallet, signature, on-chain send, or withdrawal.
+    """
+    raw = os.environ.get("PANEL_TRADING_EXECUTION", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 # Własny takt, poza pętlą 400 ms i poza pobieraniem Jupitera oraz giełd.
 # Deadline jest osobny: nie zmienia 0,9 s ani 2,2 s.
 # Plan Analyst zostaje przy 1,5 s. Plan Demo (COINGECKO_DEMO=1) ma 600 s,
@@ -5540,6 +5551,8 @@ def _uzupelnij_sniper_wykonanie(wiersz: dict, wynik: dict | None) -> None:
         stan_w = "BLOKADA"
     elif kontrola == "POMINIETO":
         stan_w = "POMINIETO"
+    elif kontrola == "ODCZYT":
+        stan_w = "ODCZYT"
     else:
         stan_w = "BRAK"
     sniper["wykonanie"] = {
@@ -6897,6 +6910,24 @@ def _obsluz_decyzje_sol(decyzja: dict | None) -> dict | None:
             _ustaw_agenta("Harvest", "BLAD", f"Zapis dziennika nie powiódł się: {error}")
             _uzupelnij_sniper_zapis_blad(str(error))
         return None
+    if not wykonanie_dozwolone():
+        wynik = {
+            "wykonano": False,
+            "akcja": str(zapisana.get("akcja") or ""),
+            "powod": (
+                "Tryb tylko do odczytu. Symulacja portfela jest wyłączona. "
+                "PANEL_TRADING_EXECUTION zostaje puste."
+            ),
+            "id_decyzji": id_decyzji(zapisana),
+            "ilosc_sol": None,
+            "cena_fill": None,
+            "wyslano_on_chain": WYSLANO_ON_CHAIN,
+            "kontrola": "ODCZYT",
+        }
+        with _lock:
+            _ustaw_execution("ODCZYT", wynik["powod"], "CZEKA", wykonano=False)
+            _uzupelnij_sniper_wykonanie(zapisana, wynik)
+        return wynik
     wynik = execution_trader(zapisana)
     with _lock:
         _uzupelnij_sniper_wykonanie(zapisana, wynik)
@@ -7108,12 +7139,21 @@ def snapshot() -> dict:
             "wyplaty": "ZAKAZANE",
             "wyslano_on_chain": WYSLANO_ON_CHAIN,
         })
-        execution = dict(_state.get("execution") or {
-            "kontrola": "CZEKA",
-            "powod": (
+        if wykonanie_dozwolone():
+            domyslna_kontrola = "CZEKA"
+            domyslny_powod = (
                 "Czeka na zatwierdzoną decyzję KUP albo SPRZEDAJ SOL. "
                 "Bez nowych zapytań HTTP. Wypłata zablokowana."
-            ),
+            )
+        else:
+            domyslna_kontrola = "ODCZYT"
+            domyslny_powod = (
+                "Tryb tylko do odczytu. Panel nie składa zleceń, nie łączy portfela "
+                "i nie wysyła transakcji."
+            )
+        execution = dict(_state.get("execution") or {
+            "kontrola": domyslna_kontrola,
+            "powod": domyslny_powod,
             "wykonano": False,
             "wyslano_on_chain": WYSLANO_ON_CHAIN,
             "wyplaty": "ZAKAZANE",

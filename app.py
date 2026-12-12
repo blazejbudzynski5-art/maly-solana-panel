@@ -4,7 +4,7 @@ from telegram_status import get_telegram_status
 from network_status import get_network_status
 from network_history import zapisz_stan, pobierz_historie
 from network_alert import obsluz_alert_sieci
-from stanowisko import snapshot, start, zablokuj_wyplate, zlecenie_probne
+from stanowisko import snapshot, start, wykonanie_dozwolone, zablokuj_wyplate, zlecenie_probne
 from zaufanie_ceny import odczyt as odczyt_zaufania
 from zdrowie import widok_zdrowia
 from raport import odpowiedz_http
@@ -39,9 +39,18 @@ def _port_from_env(name, default):
 
 
 BASE = Path(_from_env("PANEL_BASE_DIR", "/home/maly/trading-bots/solana-scanner"))
-HOST = _from_env("PANEL_HOST", "127.0.0.1")
-PORT = _port_from_env("PANEL_PORT", 8766)
 _START_MONO = time.monotonic()
+
+
+def adres_nasluchu():
+    """Local default is 127.0.0.1:8766. PORT selects 0.0.0.0 and that port."""
+    raw_port = os.environ.get("PORT")
+    if raw_port is not None and raw_port.strip():
+        port = int(raw_port.strip())
+        if port < 1 or port > 65535:
+            raise ValueError("PORT poza zakresem 1-65535")
+        return _from_env("PANEL_HOST", "0.0.0.0"), port
+    return _from_env("PANEL_HOST", "127.0.0.1"), _port_from_env("PANEL_PORT", 8766)
 
 
 def widok_health():
@@ -185,8 +194,9 @@ footer{margin:30px 0;color:#94a3b8}
 <body>
 <main>
 <h1>MALY SOLANA</h1>
-<div class="muted">CONTROL PANEL • Linux Mint • tylko odczyt</div>
-<p><span class="pill">DRY_RUN — zapis próbny, bez wysyłki na sieć</span></p>
+<div class="muted">CONTROL PANEL • public read-only • no wallet, no orders, no withdrawals</div>
+<p class="muted">This public build does not connect a wallet, sign, place orders, or move funds. WYSLANO_ON_CHAIN=nie.</p>
+<p><span class="pill">READ-ONLY — DRY_RUN — zapis próbny wyłączony — bez wysyłki na sieć</span></p>
 <nav class="zakladki" aria-label="Widoki panelu">
 <button type="button" id="zakladka-panel" class="aktywna">Panel</button>
 <button type="button" id="zakladka-zaufanie">Czy tej cenie można ufać?</button>
@@ -1995,6 +2005,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/").lower()
         dane = self._czytaj_json()
+        if not wykonanie_dozwolone():
+            body = json.dumps(
+                {
+                    "status": "ODCZYT",
+                    "wyslano_on_chain": "nie",
+                    "wyplaty": "ZAKAZANE",
+                    "powod": (
+                        "Public read-only mode. Order, withdraw, transfer, "
+                        "and simulated execution endpoints are disabled."
+                    ),
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._write(403, body, "application/json; charset=utf-8")
+            return
         if path == "/api/zlecenie-probne":
             akcja = str(dane.get("akcja") or "KUP")
             if akcja.strip().upper() in ("WYPLATA", "WYPŁATA", "WITHDRAW", "TRANSFER", "PRZELEW"):
@@ -2039,6 +2064,7 @@ def _laduj_plik_env(sciezka: Path) -> None:
 if __name__ == "__main__":
     _laduj_plik_env(Path(__file__).resolve().parent / ".env")
     start()
+    HOST, PORT = adres_nasluchu()
     print(f"MALY SOLANA PANEL: http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 

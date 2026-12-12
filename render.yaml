@@ -1,0 +1,12 @@
+# Render free web service. COINGECKO_API_KEY is a dashboard secret (sync: false).
+# Never commit the key. The panel still starts when the key is absent.
+services:
+  - type: web
+    name: maly-solana-panel
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: COINGECKO_API_KEY
+        sync: false

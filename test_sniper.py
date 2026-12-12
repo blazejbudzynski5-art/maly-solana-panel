@@ -61,6 +61,7 @@ class TestSniperSol(unittest.TestCase):
             "PANEL_PROWIZJA",
             "PANEL_POSLIZG_SYMULACJI",
             "PANEL_KAPITAL_USD",
+            "PANEL_TRADING_EXECUTION",
         ):
             self._saved[nazwa] = os.environ.get(nazwa)
         os.environ["PANEL_DZIENNIK"] = str(self._dziennik)
@@ -68,6 +69,7 @@ class TestSniperSol(unittest.TestCase):
         os.environ["PANEL_PROWIZJA"] = "0"
         os.environ["PANEL_POSLIZG_SYMULACJI"] = "0"
         os.environ["PANEL_KAPITAL_USD"] = "1000"
+        os.environ["PANEL_TRADING_EXECUTION"] = "1"
         stanowisko.reset_sniper()
         stanowisko.reset_quant_candle()
         stanowisko._cooldown.clear()
@@ -106,6 +108,31 @@ class TestSniperSol(unittest.TestCase):
             else:
                 os.environ[nazwa] = wartosc
         self._tmp.cleanup()
+
+    def test_bez_flagi_sciezka_nie_wypelnia_portfela(self):
+        os.environ.pop("PANEL_TRADING_EXECUTION", None)
+        wywolania = []
+        oryginal = stanowisko.execution_trader
+
+        def szpieg(*args, **kwargs):
+            wywolania.append(1)
+            return oryginal(*args, **kwargs)
+
+        stanowisko.execution_trader = szpieg
+        try:
+            wiersz = stanowisko._wiersz_decyzji(
+                "SOL", "KUP", 0.05, 50.0, "ZATWIERDZONA", "sygnal tylko do odczytu",
+            )
+            wynik = stanowisko._obsluz_decyzje_sol(wiersz)
+            self.assertEqual(wywolania, [])
+            self.assertIsNotNone(wynik)
+            self.assertFalse(wynik["wykonano"])
+            self.assertEqual(wynik["kontrola"], "ODCZYT")
+            self.assertEqual(wynik["wyslano_on_chain"], "nie")
+            self.assertAlmostEqual(snapshot()["portfel"]["ilosc_sol"] or 0, 0)
+        finally:
+            stanowisko.execution_trader = oryginal
+            os.environ["PANEL_TRADING_EXECUTION"] = "1"
 
     def _wstaw_ceny(self, jup, cex, wiek=0.1, extra=None):
         teraz = time.monotonic()
